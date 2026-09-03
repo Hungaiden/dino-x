@@ -1,0 +1,21 @@
+from sqlalchemy import Column, String, Text, DateTime, ForeignKey, Enum as SQLEnum
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.sql import func, text
+from geoalchemy2 import Geometry
+from app.db.base_class import Base
+from app.models.enums import PostTypeEnum, PostStatusEnum
+
+class Post(Base):
+    __tablename__ = "posts"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()"))
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"))
+    post_type = Column(SQLEnum(PostTypeEnum, name="post_type_enum"), nullable=False)
+    title = Column(String, nullable=False)
+    description = Column(Text)
+    location_name = Column(String)
+    location_coords = Column(Geometry('POINT')) 
+    event_time = Column(DateTime(timezone=True))
+    status = Column(SQLEnum(PostStatusEnum, name="post_status_enum"), server_default='active')
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
