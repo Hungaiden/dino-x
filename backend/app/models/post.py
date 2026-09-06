@@ -10,6 +10,7 @@ class Post(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()"))
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"))
+    category_id = Column(UUID(as_uuid=True), ForeignKey("categories.id", ondelete="SET NULL"))
     post_type = Column(SQLEnum(PostTypeEnum, name="post_type_enum"), nullable=False)
     title = Column(String, nullable=False)
     description = Column(Text)
