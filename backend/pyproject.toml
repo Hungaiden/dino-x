@@ -15,6 +15,7 @@ dependencies = [
     "pydantic-settings>=2.1.0",
     "python-dotenv>=1.0.1",
     "geoalchemy2>=0.14.7",
+    "python-multipart>=0.0.32",
 ]
 
 [build-system]

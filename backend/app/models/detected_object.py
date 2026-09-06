@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Text, DateTime, ForeignKey, Boolean, Float, BigInteger
+from sqlalchemy import Column, String, Text, DateTime, ForeignKey, Boolean, Float
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.sql import func, text
 from app.db.base_class import Base
@@ -9,7 +9,7 @@ class DetectedObject(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()"))
     post_id = Column(UUID(as_uuid=True), ForeignKey("posts.id", ondelete="CASCADE"))
     image_id = Column(UUID(as_uuid=True), ForeignKey("post_images.id", ondelete="CASCADE"))
-    category_id = Column(BigInteger, ForeignKey("categories.id", ondelete="SET NULL"))
+    category_id = Column(UUID(as_uuid=True), ForeignKey("categories.id", ondelete="SET NULL"))
     label = Column(String)
     confidence = Column(Float)
     bbox = Column(JSONB)

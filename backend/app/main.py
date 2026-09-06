@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from app.api.router import api_router
 
 app = FastAPI(
     title="Lost & Found System API",
@@ -19,3 +20,5 @@ app.add_middleware(
 @app.get("/health")
 def health_check():
     return {"status": "ok", "message": "Lost & Found System Backend is running"}
+
+app.include_router(api_router, prefix="/api")
