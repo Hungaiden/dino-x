@@ -1,8 +1,11 @@
-from sqlalchemy import Column, DateTime, ForeignKey, Float, Enum as SQLEnum
+from sqlalchemy import Column, DateTime, Float, ForeignKey
+from sqlalchemy import Enum as SQLEnum
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.sql import func, text
-from app.db.base_class import Base
+
+from app.models.base import Base
 from app.models.enums import MatchStatusEnum
+
 
 class MatchResult(Base):
     __tablename__ = "match_results"

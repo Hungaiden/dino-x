@@ -1,11 +1,13 @@
 import os
+import uuid
+from typing import BinaryIO
+
 from minio import Minio
 from minio.error import S3Error
-from typing import BinaryIO
-import uuid
 
-from app.storage.base import StorageBackend
 from app.core.config import settings
+from app.infrastructure.storage.base import StorageBackend
+
 
 class MinioStorage(StorageBackend):
     def __init__(self):

@@ -1,8 +1,11 @@
-from sqlalchemy import Column, String, Text, DateTime, ForeignKey, Boolean, Integer, Enum as SQLEnum
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Integer, Text
+from sqlalchemy import Enum as SQLEnum
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.sql import func, text
-from app.db.base_class import Base
+
+from app.models.base import Base
 from app.models.enums import ProcessingStatusEnum
+
 
 class PostImage(Base):
     __tablename__ = "post_images"

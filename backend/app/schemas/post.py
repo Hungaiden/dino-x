@@ -1,16 +1,18 @@
-from pydantic import BaseModel, UUID4
-from typing import Optional
 from datetime import datetime
-from app.models.enums import PostTypeEnum, PostStatusEnum
+
+from pydantic import UUID4, BaseModel
+
+from app.models.enums import PostStatusEnum, PostTypeEnum
+
 
 class PostResponse(BaseModel):
     id: UUID4
     title: str
-    description: Optional[str] = None
+    description: str | None = None
     post_type: PostTypeEnum
-    category_id: Optional[UUID4] = None
-    location_name: Optional[str] = None
-    event_time: Optional[datetime] = None
+    category_id: UUID4 | None = None
+    location_name: str | None = None
+    event_time: datetime | None = None
     status: PostStatusEnum
     created_at: datetime
 

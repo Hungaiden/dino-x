@@ -1,11 +1,12 @@
-from pydantic import BaseModel, UUID4
-from typing import Optional
+
+from pydantic import UUID4, BaseModel
+
 
 class CategoryResponse(BaseModel):
     id: UUID4
     name: str
-    name_vi: Optional[str] = None
-    icon: Optional[str] = None
+    name_vi: str | None = None
+    icon: str | None = None
 
     class Config:
         from_attributes = True
