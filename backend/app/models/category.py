@@ -1,7 +1,9 @@
 from sqlalchemy import Column, String
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.sql import text
-from app.db.base_class import Base
+
+from app.models.base import Base
+
 
 class Category(Base):
     __tablename__ = "categories"

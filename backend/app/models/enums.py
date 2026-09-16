@@ -1,5 +1,6 @@
 import enum
 
+
 class PostTypeEnum(str, enum.Enum):
     lost = 'lost'
     found = 'found'

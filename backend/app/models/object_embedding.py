@@ -1,8 +1,10 @@
-from sqlalchemy import Column, String, DateTime, ForeignKey
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import Column, DateTime, ForeignKey, String
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.sql import func, text
-from pgvector.sqlalchemy import Vector
-from app.db.base_class import Base
+
+from app.models.base import Base
+
 
 class ObjectEmbedding(Base):
     __tablename__ = "object_embeddings"

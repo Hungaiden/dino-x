@@ -1,9 +1,12 @@
-from sqlalchemy import Column, String, Text, DateTime, ForeignKey, Enum as SQLEnum
+from geoalchemy2 import Geometry
+from sqlalchemy import Column, DateTime, ForeignKey, String, Text
+from sqlalchemy import Enum as SQLEnum
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.sql import func, text
-from geoalchemy2 import Geometry
-from app.db.base_class import Base
-from app.models.enums import PostTypeEnum, PostStatusEnum
+
+from app.models.base import Base
+from app.models.enums import PostStatusEnum, PostTypeEnum
+
 
 class Post(Base):
     __tablename__ = "posts"
