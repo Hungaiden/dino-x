@@ -2,8 +2,9 @@ import os
 import uuid
 from typing import BinaryIO
 
-from minio import Minio
-from minio.error import S3Error
+import boto3
+from botocore.exceptions import ClientError
+from botocore.client import Config
 
 from app.core.config import settings
 from app.infrastructure.storage.base import StorageBackend
@@ -11,63 +12,71 @@ from app.infrastructure.storage.base import StorageBackend
 
 class MinioStorage(StorageBackend):
     def __init__(self):
-        # Khởi tạo MinIO client lấy cấu hình từ settings (.env)
-        self.client = Minio(
-            endpoint=settings.MINIO_ENDPOINT,
-            access_key=settings.MINIO_ACCESS_KEY,
-            secret_key=settings.MINIO_SECRET_KEY,
-            secure=settings.MINIO_SECURE,
+        # Determine protocol
+        protocol = "https" if settings.MINIO_SECURE else "http"
+        endpoint_url = f"{protocol}://{settings.MINIO_ENDPOINT}"
+        
+        # Initialize boto3 S3 client
+        self.client = boto3.client(
+            's3',
+            endpoint_url=endpoint_url,
+            aws_access_key_id=settings.MINIO_ACCESS_KEY,
+            aws_secret_access_key=settings.MINIO_SECRET_KEY,
+            config=Config(signature_version='s3v4'),
+            region_name=getattr(settings, "MINIO_REGION", "ap-southeast-1")
         )
         self.bucket_name = settings.MINIO_BUCKET
         self._ensure_bucket_exists()
 
     def _ensure_bucket_exists(self):
-        """Kiểm tra xem bucket đã tồn tại chưa, nếu chưa thì tự động tạo."""
+        """Kiểm tra xem bucket đã tồn tại chưa, nếu chưa thì báo (Supabase thường tạo sẵn trên Web)."""
         try:
-            if not self.client.bucket_exists(self.bucket_name):
-                self.client.make_bucket(self.bucket_name)
-                # Thiết lập policy cho phép đọc file công khai (tùy chọn)
-                policy = f'{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":["*"]}},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::{self.bucket_name}/*"]}}]}}'
-                self.client.set_bucket_policy(self.bucket_name, policy)
-                print(f"✅ Đã tạo bucket mới: {self.bucket_name}")
-        except S3Error as err:
-            print(f"❌ Lỗi MinIO: {err}")
+            self.client.head_bucket(Bucket=self.bucket_name)
+        except ClientError as e:
+            error_code = e.response['Error']['Code']
+            if error_code == '404':
+                print(f"⚠️ Bucket {self.bucket_name} không tồn tại. Hãy tạo trên Dashboard của Supabase!")
+            else:
+                print(f"❌ Lỗi S3: {e}")
 
     def upload_file(self, file: BinaryIO, filename: str, content_type: str) -> str:
-        """Tải file lên MinIO và trả về tên file (đã làm lại tên bằng UUID để tránh trùng)."""
-        # Đổi tên file gốc thành chuỗi UUID ngẫu nhiên để tránh lỗi ghi đè
+        """Tải file lên S3 và trả về tên file (đã làm lại tên bằng UUID để tránh trùng)."""
         ext = os.path.splitext(filename)[1]
         unique_filename = f"{uuid.uuid4()}{ext}"
         
-        # Đưa con trỏ file về đầu
-        file.seek(0, os.SEEK_END)
-        size = file.tell()
         file.seek(0)
         
         try:
-            self.client.put_object(
-                bucket_name=self.bucket_name,
-                object_name=unique_filename,
-                data=file,
-                length=size,
-                content_type=content_type
+            self.client.upload_fileobj(
+                file,
+                self.bucket_name,
+                unique_filename,
+                ExtraArgs={'ContentType': content_type}
             )
             return unique_filename
-        except S3Error as err:
-            raise Exception(f"Failed to upload to MinIO: {err}")
+        except ClientError as err:
+            raise Exception(f"Failed to upload to S3: {err}")
 
     def get_file_url(self, filename: str) -> str:
         """Trả về đường dẫn tĩnh (URL) để xem ảnh."""
-        # Nếu MinIO không có SSL, dùng http://
         protocol = "https" if settings.MINIO_SECURE else "http"
-        return f"{protocol}://{settings.MINIO_ENDPOINT}/{self.bucket_name}/{filename}"
+        endpoint = settings.MINIO_ENDPOINT
+        
+        # Nếu là Supabase, chuyển đổi S3 endpoint thành Public URL
+        if "supabase.co" in endpoint:
+            # Chuyển: xyz.storage.supabase.co/storage/v1/s3 -> xyz.supabase.co/storage/v1/object/public
+            public_endpoint = endpoint.replace(".storage.supabase.co/storage/v1/s3", ".supabase.co/storage/v1/object/public")
+            return f"{protocol}://{public_endpoint}/{self.bucket_name}/{filename}"
+            
+        # Dành cho MinIO local thông thường
+        return f"{protocol}://{endpoint}/{self.bucket_name}/{filename}"
 
     def delete_file(self, filename: str) -> bool:
         """Xóa file khỏi bucket."""
         try:
-            self.client.remove_object(self.bucket_name, filename)
+            self.client.delete_object(Bucket=self.bucket_name, Key=filename)
             return True
-        except S3Error:
+        except ClientError:
             return False
 
 # Tạo sẵn 1 instance để dùng chung trong toàn bộ app
