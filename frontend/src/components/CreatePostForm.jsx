@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { UploadCloud, X, MapPin, Calendar, Type, AlignLeft } from 'lucide-react';
+import { UploadCloud, X, MapPin, Calendar, Type, AlignLeft, Sparkles, ArrowRight } from 'lucide-react';
 import { getCategories, createPost } from '../api';
 
-const CreatePostForm = () => {
+const CreatePostForm = ({ onNavigateToDetection }) => {
   const [categories, setCategories] = useState([]);
   const [formData, setFormData] = useState({
     post_type: 'lost',
@@ -16,7 +16,9 @@ const CreatePostForm = () => {
   const [previews, setPreviews] = useState([]);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState('');
+  const [lastCreatedPost, setLastCreatedPost] = useState(null);
   const fileInputRef = useRef(null);
+
 
   useEffect(() => {
     const fetchCategories = async () => {
@@ -101,7 +103,8 @@ const CreatePostForm = () => {
       });
 
       const response = await createPost(submitData);
-      setMessage('✅ Tạo bài đăng thành công!');
+      setMessage('✅ Tạo bài đăng thành công! AI DINO-X đang tự động quét và crop vật thể trong nền.');
+      setLastCreatedPost(response);
       
       // Reset form
       setFormData(prev => ({ ...prev, title: '', description: '', location_name: '', event_time: '' }));
@@ -116,14 +119,27 @@ const CreatePostForm = () => {
   };
 
   return (
-    <div className="max-w-3xl mx-auto p-6 bg-white rounded-2xl shadow-xl border border-gray-100 my-10">
+    <div className="max-w-3xl mx-auto p-6 bg-white rounded-2xl shadow-xl border border-gray-100 my-6">
       <h2 className="text-3xl font-bold text-gray-800 mb-8 text-center bg-clip-text text-transparent bg-gradient-to-r from-blue-600 to-indigo-600">
         Đăng Tin Đồ Vật
       </h2>
 
       {message && (
-        <div className={`p-4 mb-6 rounded-lg font-medium text-center ${message.includes('✅') ? 'bg-green-50 text-green-700 border border-green-200' : 'bg-red-50 text-red-700 border border-red-200'}`}>
-          {message}
+        <div className={`p-4 mb-6 rounded-2xl font-medium ${message.includes('✅') ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-red-50 text-red-700 border border-red-200'}`}>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <span>{message}</span>
+            {lastCreatedPost && onNavigateToDetection && (
+              <button
+                type="button"
+                onClick={onNavigateToDetection}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl shadow-xs transition-all flex-shrink-0"
+              >
+                <Sparkles size={14} />
+                Xem kết quả AI Crop
+                <ArrowRight size={14} />
+              </button>
+            )}
+          </div>
         </div>
       )}
 

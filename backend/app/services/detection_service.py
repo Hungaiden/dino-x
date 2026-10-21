@@ -1,0 +1,247 @@
+import logging
+import uuid
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from app.ai.crop.cropper import crop_image_bbox
+from app.ai.detection.dino_client import dino_client
+from app.ai.detection.prompt_builder import build_detection_prompt
+from app.core.database import SessionLocal
+from app.infrastructure.storage.minio import minio_storage
+from app.models.category import Category
+from app.models.enums import ProcessingStatusEnum
+from app.models.post import Post
+from app.models.post_image import PostImage
+from app.repositories.detected_object_repo import detected_object_repo
+
+logger = logging.getLogger(__name__)
+
+
+class DetectionService:
+    def process_single_image(
+        self,
+        db: Session,
+        image: PostImage,
+        force_reprocess: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Processes a single PostImage through the DINO-X detection pipeline:
+        1. Checks status (skips if already completed and force_reprocess is False).
+        2. Retrieves post and category to build targeted English prompt.
+        3. Updates status to 'processing'.
+        4. Calls DINO-X Cloud API.
+        5. Handles 0, 1, or multiple objects according to system rules.
+        6. Crops detected bounding box and uploads cropped image to Supabase Storage.
+        7. Saves records in detected_objects table.
+        8. Updates post_images.processing_status to completed or failed.
+        """
+        # Avoid duplicate work if already completed
+        if image.processing_status == ProcessingStatusEnum.completed and not force_reprocess:
+            logger.info("Image %s already completed detection. Skipping.", image.id)
+            return {
+                "image_id": str(image.id),
+                "status": "skipped",
+                "message": "Already completed",
+            }
+
+        post = db.query(Post).filter(Post.id == image.post_id).first()
+        if not post:
+            logger.error("Post %s not found for image %s.", image.post_id, image.id)
+            return {"image_id": str(image.id), "status": "failed", "error": "Post not found"}
+
+        # 1. Category lookup -> English prompt
+        category = None
+        if post.category_id:
+            category = db.query(Category).filter(Category.id == post.category_id).first()
+
+        prompt_text = build_detection_prompt(category)
+        logger.info(
+            "Starting DINO-X detection for Image %s (Post %s, Category %s, Prompt: '%s')",
+            image.id,
+            post.id,
+            category.name if category else "None",
+            prompt_text,
+        )
+
+        # 2. Mark processing
+        image.processing_status = ProcessingStatusEnum.processing
+        db.commit()
+
+        # If re-processing, clear previous detected_objects for this image to prevent duplicates
+        detected_object_repo.delete_by_image_id(db, image.id)
+        db.commit()
+
+        try:
+            # 3. Call DINO-X API
+            detection_results = dino_client.detect_objects(
+                image_url_or_base64=image.original_url,
+                prompt_text=prompt_text,
+                max_retries=2,
+            )
+
+            # 4. Handle detection results
+            detected_count = len(detection_results)
+            created_objects = []
+
+            if detected_count == 0:
+                logger.info(
+                    "No objects detected for Image %s with prompt '%s'. No fake detections created.",
+                    image.id,
+                    prompt_text,
+                )
+                image.processing_status = ProcessingStatusEnum.completed
+                db.commit()
+                return {
+                    "image_id": str(image.id),
+                    "status": "completed",
+                    "detected_count": 0,
+                    "objects": [],
+                }
+
+            # Rule: Exactly 1 object -> is_primary = True.
+            # Rule: Multiple objects -> is_primary = False (requires user confirmation).
+            is_single_match = (detected_count == 1)
+
+            # 5. Download original image for cropping
+            original_bytes = minio_storage.get_file_bytes(image.original_url)
+
+            # 6. Crop and save each detected object
+            for idx, obj in enumerate(detection_results):
+                crop_url = None
+                try:
+                    cropped_bytes = crop_image_bbox(original_bytes, obj.bbox)
+                    crop_filename = minio_storage.upload_bytes(
+                        cropped_bytes,
+                        f"crop_{image.id}_{idx}.jpg",
+                        content_type="image/jpeg",
+                    )
+                    crop_url = minio_storage.get_file_url(crop_filename)
+                except Exception as crop_err:
+                    logger.warning("Failed to crop/upload object %d for image %s: %s", idx, image.id, crop_err)
+
+                is_primary_val = is_single_match
+
+                saved_obj = detected_object_repo.create_detected_object(
+                    db,
+                    post_id=post.id,
+                    image_id=image.id,
+                    category_id=post.category_id,
+                    label=obj.category,
+                    confidence=obj.score,
+                    bbox=obj.bbox,
+                    crop_image_url=crop_url,
+                    is_primary=is_primary_val,
+                )
+                created_objects.append(saved_obj)
+
+            # 7. Update status to completed
+            image.processing_status = ProcessingStatusEnum.completed
+            db.commit()
+
+            logger.info(
+                "Image %s successfully processed. %d objects detected and saved.",
+                image.id,
+                len(created_objects),
+            )
+
+            return {
+                "image_id": str(image.id),
+                "status": "completed",
+                "detected_count": len(created_objects),
+                "objects": [
+                    {
+                        "id": str(o.id),
+                        "label": o.label,
+                        "confidence": o.confidence,
+                        "bbox": o.bbox,
+                        "crop_image_url": o.crop_image_url,
+                        "is_primary": o.is_primary,
+                    }
+                    for o in created_objects
+                ],
+            }
+
+        except Exception as e:
+            logger.exception("Detection error for image %s: %s", image.id, str(e))
+            db.rollback()
+            # Set status to failed without losing the post or images
+            image.processing_status = ProcessingStatusEnum.failed
+            db.commit()
+            return {
+                "image_id": str(image.id),
+                "status": "failed",
+                "error": str(e),
+            }
+
+    def process_post_images(self, post_id: uuid.UUID, force_reprocess: bool = False) -> list[dict[str, Any]]:
+        """
+        Background task / worker method to process all images of a post.
+        Creates an independent session so it can run safely in FastAPI BackgroundTasks.
+        """
+        db = SessionLocal()
+        try:
+            images = (
+                db.query(PostImage)
+                .filter(PostImage.post_id == post_id)
+                .order_by(PostImage.display_order.asc())
+                .all()
+            )
+            results = []
+            for img in images:
+                res = self.process_single_image(db, img, force_reprocess=force_reprocess)
+                results.append(res)
+            return results
+        finally:
+            db.close()
+
+    def backfill_unprocessed_images(
+        self,
+        db: Session,
+        limit: int = 10,
+        force_reprocess: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Backfills detection for previously uploaded images:
+        - Limits number of images per run to control API costs (capped at 50 max).
+        - Skips already completed images unless force_reprocess is True.
+        """
+        # Impose a hard ceiling to protect API credits
+        safe_limit = max(1, min(limit, 50))
+
+        query = db.query(PostImage)
+        if not force_reprocess:
+            query = query.filter(
+                (PostImage.processing_status == ProcessingStatusEnum.pending)
+                | (PostImage.processing_status == ProcessingStatusEnum.failed)
+            )
+
+        images_to_process = query.order_by(PostImage.created_at.desc()).limit(safe_limit).all()
+
+        total = len(images_to_process)
+        logger.info("Backfill running for %d images (limit=%d, force=%s)", total, safe_limit, force_reprocess)
+
+        processed = 0
+        successful = 0
+        failed = 0
+        details = []
+
+        for img in images_to_process:
+            res = self.process_single_image(db, img, force_reprocess=force_reprocess)
+            processed += 1
+            if res.get("status") == "completed":
+                successful += 1
+            elif res.get("status") == "failed":
+                failed += 1
+            details.append(res)
+
+        return {
+            "total_queried": total,
+            "processed": processed,
+            "successful": successful,
+            "failed": failed,
+            "details": details,
+        }
+
+
+detection_service = DetectionService()

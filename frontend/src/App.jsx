@@ -1,18 +1,67 @@
-import React from 'react';
+import React, { useState } from 'react';
+import { PlusCircle, Sparkles, Database } from 'lucide-react';
 import CreatePostForm from './components/CreatePostForm';
+import DetectionGallery from './components/DetectionGallery';
 
 function App() {
+  const [activeTab, setActiveTab] = useState('create'); // 'create' | 'detection'
+
   return (
-    <div className="min-h-screen bg-gray-50 py-10">
-      <header className="text-center mb-10">
-        <h1 className="text-4xl font-extrabold text-transparent bg-clip-text bg-gradient-to-r from-blue-600 to-indigo-600">
-          Lost & Found System
-        </h1>
-        <p className="text-gray-500 mt-2 font-medium">Hệ thống tìm kiếm đồ thất lạc thông minh bằng AI</p>
+    <div className="min-h-screen bg-slate-50 text-slate-900 pb-16">
+      {/* Top Navbar */}
+      <header className="sticky top-0 z-30 bg-white/90 backdrop-blur-md border-b border-gray-200/80 shadow-xs">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center text-white shadow-md shadow-indigo-200">
+              <Database size={22} />
+            </div>
+            <div>
+              <h1 className="text-xl font-extrabold text-transparent bg-clip-text bg-gradient-to-r from-blue-600 to-indigo-600">
+                Lost & Found AI System
+              </h1>
+              <p className="text-xs text-gray-500 font-medium">Hệ thống tìm kiếm đồ thất lạc & Nhận diện vật thể bằng DINO-X</p>
+            </div>
+          </div>
+
+          {/* Navigation Tabs */}
+          <nav className="flex items-center gap-1.5 p-1 bg-gray-100 rounded-2xl">
+            <button
+              onClick={() => setActiveTab('create')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all ${
+                activeTab === 'create'
+                  ? 'bg-white text-indigo-600 shadow-sm'
+                  : 'text-gray-600 hover:text-gray-900 hover:bg-gray-200/60'
+              }`}
+            >
+              <PlusCircle size={16} />
+              Đăng Tin Đồ Vật
+            </button>
+
+            <button
+              onClick={() => setActiveTab('detection')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all ${
+                activeTab === 'detection'
+                  ? 'bg-white text-indigo-600 shadow-sm'
+                  : 'text-gray-600 hover:text-gray-900 hover:bg-gray-200/60'
+              }`}
+            >
+              <Sparkles size={16} />
+              Kết Quả AI Detection (DINO-X)
+            </button>
+          </nav>
+        </div>
       </header>
-      
-      <main>
-        <CreatePostForm />
+
+      {/* Main Content Area */}
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-6">
+        {activeTab === 'create' && (
+          <CreatePostForm onNavigateToDetection={() => setActiveTab('detection')} />
+        )}
+
+        {activeTab === 'detection' && (
+          <DetectionGallery />
+        )}
       </main>
     </div>
   );

@@ -11,6 +11,13 @@ class Settings(BaseSettings):
     MINIO_REGION: str = "ap-southeast-1"
     MINIO_SECURE: bool = False
 
+    # DINO-X API Configuration
+    DINOX_API_TOKEN: str = ""
+    DINOX_MODEL: str = "DINO-X-1.0"
+    DINOX_BBOX_THRESHOLD: float = 0.25
+    DINOX_IOU_THRESHOLD: float = 0.8
+
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
 
 settings = Settings()

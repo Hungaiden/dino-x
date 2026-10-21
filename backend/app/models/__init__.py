@@ -1,6 +1,7 @@
 from app.models.base import Base
 from app.models.category import Category
 from app.models.detected_object import DetectedObject
+from app.models.ground_truth import GroundTruth
 from app.models.match_result import MatchResult
 from app.models.object_embedding import ObjectEmbedding
 from app.models.post import Post
@@ -12,9 +13,11 @@ __all__ = [
     "Base",
     "Category",
     "DetectedObject",
+    "GroundTruth",
     "MatchResult",
     "ObjectEmbedding",
     "Post",
     "PostImage",
     "User",
 ]
+
