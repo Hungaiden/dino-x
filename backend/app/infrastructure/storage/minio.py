@@ -71,6 +71,25 @@ class MinioStorage(StorageBackend):
         # Dành cho MinIO local thông thường
         return f"{protocol}://{endpoint}/{self.bucket_name}/{filename}"
 
+    def get_file_bytes(self, filename_or_url: str) -> bytes:
+        """Lấy nội dung bytes của file từ S3 storage hoặc URL."""
+        key = filename_or_url.split("/")[-1]
+        try:
+            response = self.client.get_object(Bucket=self.bucket_name, Key=key)
+            return response["Body"].read()
+        except Exception as e:
+            if filename_or_url.startswith("http"):
+                import requests
+                resp = requests.get(filename_or_url, timeout=20)
+                resp.raise_for_status()
+                return resp.content
+            raise
+
+    def upload_bytes(self, data: bytes, filename: str, content_type: str = "image/jpeg") -> str:
+        """Tải dữ liệu bytes lên S3 và trả về tên file duy nhất."""
+        import io
+        return self.upload_file(io.BytesIO(data), filename, content_type)
+
     def delete_file(self, filename: str) -> bool:
         """Xóa file khỏi bucket."""
         try:
@@ -81,3 +100,4 @@ class MinioStorage(StorageBackend):
 
 # Tạo sẵn 1 instance để dùng chung trong toàn bộ app
 minio_storage = MinioStorage()
+
