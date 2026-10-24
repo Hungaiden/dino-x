@@ -77,7 +77,7 @@ class MinioStorage(StorageBackend):
         try:
             response = self.client.get_object(Bucket=self.bucket_name, Key=key)
             return response["Body"].read()
-        except Exception as e:
+        except Exception:
             if filename_or_url.startswith("http"):
                 import requests
                 resp = requests.get(filename_or_url, timeout=20)

@@ -1,10 +1,11 @@
 import uuid
-from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.api import dependencies
+from app.models.category import Category
 from app.models.detected_object import DetectedObject
 from app.models.enums import ProcessingStatusEnum
 from app.models.post import Post
@@ -149,9 +150,6 @@ def get_detection_feed(
     db: Session = Depends(dependencies.get_db),
 ):
     """Lấy danh sách các bài đăng kèm trạng thái ảnh và các đối tượng DINO-X đã phát hiện."""
-    from app.models.category import Category
-    from sqlalchemy import or_
-
     query = db.query(Post)
     if category_id:
         query = query.filter(Post.category_id == category_id)
@@ -174,7 +172,6 @@ def get_detection_feed(
         cat = db.query(Category).filter(Category.id == p.category_id).first() if p.category_id else None
 
         has_detected = len(detected_objects) > 0
-        all_completed = len(images) > 0 and all(img.processing_status == ProcessingStatusEnum.completed for img in images)
         has_failed = any(img.processing_status == ProcessingStatusEnum.failed for img in images)
         has_pending = any(img.processing_status == ProcessingStatusEnum.pending for img in images)
 

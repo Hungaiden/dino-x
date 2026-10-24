@@ -52,16 +52,23 @@ class DetectionService:
 
         # 1. Category lookup -> English prompt
         category = None
+        # 1. Category and Title lookup -> English prompt
+        category = None
         if post.category_id:
             category = db.query(Category).filter(Category.id == post.category_id).first()
 
-        prompt_text = build_detection_prompt(category)
+        prompt_text, is_specific_extracted = build_detection_prompt(
+            category,
+            title=post.title,
+            description=post.description,
+        )
         logger.info(
-            "Starting DINO-X detection for Image %s (Post %s, Category %s, Prompt: '%s')",
+            "Starting DINO-X detection for Image %s (Post: '%s', Category: %s, Prompt: '%s', Specific: %s)",
             image.id,
-            post.id,
+            post.title,
             category.name if category else "None",
             prompt_text,
+            is_specific_extracted,
         )
 
         # 2. Mark processing
@@ -99,15 +106,35 @@ class DetectionService:
                     "objects": [],
                 }
 
-            # Rule: Exactly 1 object -> is_primary = True.
-            # Rule: Multiple objects -> is_primary = False (requires user confirmation).
-            is_single_match = (detected_count == 1)
+            # Decision rule:
+            # - If title extracted a specific object (is_specific_extracted is True):
+            #   Take ONLY the single best object (highest confidence score), marked as is_primary = True.
+            #   This eliminates background noise (like mousepads, desks, background items).
+            # - If title is generic (is_specific_extracted is False):
+            #   Take all objects matching the category.
+            #   If count == 1: is_primary = True.
+            #   If count > 1: is_primary = False (awaiting user verification).
+            if is_specific_extracted:
+                sorted_results = sorted(detection_results, key=lambda x: x.score, reverse=True)
+                # Filter out detections with confidence < 0.30 if better ones exist
+                valid_results = [r for r in sorted_results if r.score >= 0.30] or sorted_results
+                top_obj = valid_results[0]
+                objects_to_save = [(top_obj, True)]
+                logger.info(
+                    "Title-guided mode: Selected single primary object '%s' (score=%.3f) out of %d detections.",
+                    top_obj.category,
+                    top_obj.score,
+                    detected_count,
+                )
+            else:
+                is_single = (detected_count == 1)
+                objects_to_save = [(obj, is_single) for obj in detection_results]
 
             # 5. Download original image for cropping
             original_bytes = minio_storage.get_file_bytes(image.original_url)
 
-            # 6. Crop and save each detected object
-            for idx, obj in enumerate(detection_results):
+            # 6. Crop and save selected objects
+            for idx, (obj, is_primary_val) in enumerate(objects_to_save):
                 crop_url = None
                 try:
                     cropped_bytes = crop_image_bbox(original_bytes, obj.bbox)
@@ -119,8 +146,6 @@ class DetectionService:
                     crop_url = minio_storage.get_file_url(crop_filename)
                 except Exception as crop_err:
                     logger.warning("Failed to crop/upload object %d for image %s: %s", idx, image.id, crop_err)
-
-                is_primary_val = is_single_match
 
                 saved_obj = detected_object_repo.create_detected_object(
                     db,
@@ -140,9 +165,10 @@ class DetectionService:
             db.commit()
 
             logger.info(
-                "Image %s successfully processed. %d objects detected and saved.",
+                "Image %s successfully processed. %d object(s) saved (specific_mode=%s).",
                 image.id,
                 len(created_objects),
+                is_specific_extracted,
             )
 
             return {
@@ -162,8 +188,8 @@ class DetectionService:
                 ],
             }
 
-        except Exception as e:
-            logger.exception("Detection error for image %s: %s", image.id, str(e))
+        except Exception as err:
+            logger.exception("Detection error for image %s", image.id)
             db.rollback()
             # Set status to failed without losing the post or images
             image.processing_status = ProcessingStatusEnum.failed
@@ -171,7 +197,7 @@ class DetectionService:
             return {
                 "image_id": str(image.id),
                 "status": "failed",
-                "error": str(e),
+                "error": str(err),
             }
 
     def process_post_images(self, post_id: uuid.UUID, force_reprocess: bool = False) -> list[dict[str, Any]]:
