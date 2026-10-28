@@ -61,7 +61,9 @@ def trigger_single_image_detection(
 
 @router.post("/backfill")
 def backfill_images(
-    limit: int = Query(5, ge=1, le=50, description="Số lượng ảnh tối đa cần xử lý (giới hạn để kiểm soát chi phí)"),
+    limit: int = Query(
+        5, ge=1, le=50, description="Số lượng ảnh tối đa cần xử lý (giới hạn để kiểm soát chi phí)"
+    ),
     force_reprocess: bool = Query(False, description="Xử lý lại cả ảnh đã completed"),
     db: Session = Depends(dependencies.get_db),
 ):
@@ -122,12 +124,30 @@ def get_detection_stats(
 ):
     """Lấy thống kê tổng quan về tiến trình detection của toàn hệ thống."""
     total_images = db.query(PostImage).count()
-    pending = db.query(PostImage).filter(PostImage.processing_status == ProcessingStatusEnum.pending).count()
-    processing = db.query(PostImage).filter(PostImage.processing_status == ProcessingStatusEnum.processing).count()
-    completed = db.query(PostImage).filter(PostImage.processing_status == ProcessingStatusEnum.completed).count()
-    failed = db.query(PostImage).filter(PostImage.processing_status == ProcessingStatusEnum.failed).count()
+    pending = (
+        db.query(PostImage)
+        .filter(PostImage.processing_status == ProcessingStatusEnum.pending)
+        .count()
+    )
+    processing = (
+        db.query(PostImage)
+        .filter(PostImage.processing_status == ProcessingStatusEnum.processing)
+        .count()
+    )
+    completed = (
+        db.query(PostImage)
+        .filter(PostImage.processing_status == ProcessingStatusEnum.completed)
+        .count()
+    )
+    failed = (
+        db.query(PostImage)
+        .filter(PostImage.processing_status == ProcessingStatusEnum.failed)
+        .count()
+    )
     total_detected_objects = db.query(DetectedObject).count()
-    primary_detected_objects = db.query(DetectedObject).filter(DetectedObject.is_primary == True).count()
+    primary_detected_objects = (
+        db.query(DetectedObject).filter(DetectedObject.is_primary.is_(True)).count()
+    )
 
     return {
         "total_images": total_images,
@@ -169,7 +189,11 @@ def get_detection_feed(
     for p in posts:
         images = db.query(PostImage).filter(PostImage.post_id == p.id).all()
         detected_objects = detected_object_repo.get_by_post_id(db, p.id)
-        cat = db.query(Category).filter(Category.id == p.category_id).first() if p.category_id else None
+        cat = (
+            db.query(Category).filter(Category.id == p.category_id).first()
+            if p.category_id
+            else None
+        )
 
         has_detected = len(detected_objects) > 0
         has_failed = any(img.processing_status == ProcessingStatusEnum.failed for img in images)
@@ -182,41 +206,44 @@ def get_detection_feed(
         if status_filter == "failed_only" and not has_failed:
             continue
 
-        items.append({
-            "id": str(p.id),
-            "title": p.title,
-            "post_type": p.post_type,
-            "location_name": p.location_name,
-            "event_time": p.event_time,
-            "category": {
-                "id": str(cat.id),
-                "name": cat.name,
-                "name_vi": cat.name_vi,
-                "icon": cat.icon,
-            } if cat else None,
-            "images": [
-                {
-                    "id": str(img.id),
-                    "original_url": img.original_url,
-                    "processing_status": img.processing_status,
-                    "is_primary": img.is_primary,
+        items.append(
+            {
+                "id": str(p.id),
+                "title": p.title,
+                "post_type": p.post_type,
+                "location_name": p.location_name,
+                "event_time": p.event_time,
+                "category": {
+                    "id": str(cat.id),
+                    "name": cat.name,
+                    "name_vi": cat.name_vi,
+                    "icon": cat.icon,
                 }
-                for img in images
-            ],
-            "detected_objects": [
-                {
-                    "id": str(o.id),
-                    "image_id": str(o.image_id),
-                    "label": o.label,
-                    "confidence": o.confidence,
-                    "bbox": o.bbox,
-                    "crop_image_url": o.crop_image_url,
-                    "is_primary": o.is_primary,
-                    "created_at": o.created_at,
-                }
-                for o in detected_objects
-            ],
-        })
+                if cat
+                else None,
+                "images": [
+                    {
+                        "id": str(img.id),
+                        "original_url": img.original_url,
+                        "processing_status": img.processing_status,
+                        "is_primary": img.is_primary,
+                    }
+                    for img in images
+                ],
+                "detected_objects": [
+                    {
+                        "id": str(o.id),
+                        "image_id": str(o.image_id),
+                        "label": o.label,
+                        "confidence": o.confidence,
+                        "bbox": o.bbox,
+                        "crop_image_url": o.crop_image_url,
+                        "is_primary": o.is_primary,
+                        "created_at": o.created_at,
+                    }
+                    for o in detected_objects
+                ],
+            }
+        )
 
     return items
-

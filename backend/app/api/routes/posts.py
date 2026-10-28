@@ -29,7 +29,7 @@ def create_post(
     """Tạo bài viết mới, lưu ảnh vào Supabase Storage và kích hoạt DINO-X Detection trong background."""
     if not files:
         raise HTTPException(status_code=400, detail="Vui lòng tải lên ít nhất 1 ảnh.")
-    
+
     try:
         new_post = post_service.create_post(
             db=db,
@@ -47,4 +47,4 @@ def create_post(
 
         return new_post
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Lỗi khi lưu dữ liệu: {e!s}")
+        raise HTTPException(status_code=500, detail=f"Lỗi khi lưu dữ liệu: {e!s}") from e

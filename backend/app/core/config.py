@@ -3,7 +3,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     DATABASE_URL: str
-    
+
     MINIO_ENDPOINT: str = "localhost:9000"
     MINIO_ACCESS_KEY: str = "minioadmin"
     MINIO_SECRET_KEY: str = "minioadmin"
@@ -13,6 +13,7 @@ class Settings(BaseSettings):
 
     # DINO-X API Configuration
     DINOX_API_TOKEN: str = ""
+    DINOX_API_TOKENS: str = ""
     DINOX_MODEL: str = "DINO-X-1.0"
     DINOX_BBOX_THRESHOLD: float = 0.25
     DINOX_IOU_THRESHOLD: float = 0.8

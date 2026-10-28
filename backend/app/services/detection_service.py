@@ -127,7 +127,7 @@ class DetectionService:
                     detected_count,
                 )
             else:
-                is_single = (detected_count == 1)
+                is_single = detected_count == 1
                 objects_to_save = [(obj, is_single) for obj in detection_results]
 
             # 5. Download original image for cropping
@@ -145,7 +145,9 @@ class DetectionService:
                     )
                     crop_url = minio_storage.get_file_url(crop_filename)
                 except Exception as crop_err:
-                    logger.warning("Failed to crop/upload object %d for image %s: %s", idx, image.id, crop_err)
+                    logger.warning(
+                        "Failed to crop/upload object %d for image %s: %s", idx, image.id, crop_err
+                    )
 
                 saved_obj = detected_object_repo.create_detected_object(
                     db,
@@ -200,7 +202,9 @@ class DetectionService:
                 "error": str(err),
             }
 
-    def process_post_images(self, post_id: uuid.UUID, force_reprocess: bool = False) -> list[dict[str, Any]]:
+    def process_post_images(
+        self, post_id: uuid.UUID, force_reprocess: bool = False
+    ) -> list[dict[str, Any]]:
         """
         Background task / worker method to process all images of a post.
         Creates an independent session so it can run safely in FastAPI BackgroundTasks.
@@ -245,7 +249,12 @@ class DetectionService:
         images_to_process = query.order_by(PostImage.created_at.desc()).limit(safe_limit).all()
 
         total = len(images_to_process)
-        logger.info("Backfill running for %d images (limit=%d, force=%s)", total, safe_limit, force_reprocess)
+        logger.info(
+            "Backfill running for %d images (limit=%d, force=%s)",
+            total,
+            safe_limit,
+            force_reprocess,
+        )
 
         processed = 0
         successful = 0

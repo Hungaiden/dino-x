@@ -36,7 +36,15 @@ class DinoClient:
         bbox_threshold: float | None = None,
         iou_threshold: float | None = None,
     ):
-        self.token = token or settings.DINOX_API_TOKEN
+        tokens_str = getattr(settings, "DINOX_API_TOKENS", "")
+        if tokens_str:
+            self.tokens = [t.strip() for t in tokens_str.split(",") if t.strip()]
+        elif settings.DINOX_API_TOKEN:
+            self.tokens = [settings.DINOX_API_TOKEN.strip()]
+        else:
+            self.tokens = []
+
+        self.token = token or (self.tokens[0] if self.tokens else "")
         self.model = model or settings.DINOX_MODEL
         self.bbox_threshold = (
             bbox_threshold if bbox_threshold is not None else settings.DINOX_BBOX_THRESHOLD
@@ -47,6 +55,19 @@ class DinoClient:
 
         if not self.token:
             logger.warning("DINOX_API_TOKEN is not configured in settings/environment.")
+
+    def rotate_token(self) -> str:
+        """Rotates to the next available token if multiple tokens exist."""
+        if not self.tokens or len(self.tokens) <= 1:
+            return self.token
+        try:
+            curr_idx = self.tokens.index(self.token)
+            next_idx = (curr_idx + 1) % len(self.tokens)
+        except ValueError:
+            next_idx = 0
+        self.token = self.tokens[next_idx]
+        logger.info("Rotated DINO-X token to index %d (%s...)", next_idx, self.token[:6])
+        return self.token
 
     def detect_objects(
         self,
@@ -60,7 +81,9 @@ class DinoClient:
         Supports bounded retries for network resilience.
         """
         if not self.token:
-            raise ValueError("DINO-X API token is missing. Please check DINOX_API_TOKEN in backend/.env.")
+            raise ValueError(
+                "DINO-X API token is missing. Please check DINOX_API_TOKEN in backend/.env."
+            )
 
         api_path = "/v2/task/dinox/detection"
         api_body = {
@@ -82,7 +105,9 @@ class DinoClient:
                 client.run_task(task)
 
                 if task.status != TaskStatus.Success:
-                    error_msg = f"DINO-X task failed with status {task.status}. Result: {task.result}"
+                    error_msg = (
+                        f"DINO-X task failed with status {task.status}. Result: {task.result}"
+                    )
                     logger.error(error_msg)
                     raise RuntimeError(error_msg)
 

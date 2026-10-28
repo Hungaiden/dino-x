@@ -6,6 +6,7 @@ from app.models.base import Base
 
 ModelType = TypeVar("ModelType", bound=Base)
 
+
 class CRUDBase(Generic[ModelType]):
     def __init__(self, model: type[ModelType]):
         """
@@ -25,9 +26,7 @@ class CRUDBase(Generic[ModelType]):
         db.flush()
         return db_obj
 
-    def update(
-        self, db: Session, *, db_obj: ModelType, obj_in: dict[str, Any] | Any
-    ) -> ModelType:
+    def update(self, db: Session, *, db_obj: ModelType, obj_in: dict[str, Any] | Any) -> ModelType:
         obj_data = db_obj.__dict__
         if isinstance(obj_in, dict):
             update_data = obj_in
