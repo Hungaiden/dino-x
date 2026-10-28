@@ -1,5 +1,6 @@
 import io
 import logging
+
 from PIL import Image
 
 logger = logging.getLogger(__name__)
@@ -39,7 +40,14 @@ def crop_image_bbox(
 
         # Sanity check
         if box_right <= box_left or box_bottom <= box_top:
-            logger.warning("Invalid crop box [%s, %s, %s, %s] for image size %s", box_left, box_top, box_right, box_bottom, img.size)
+            logger.warning(
+                "Invalid crop box [%s, %s, %s, %s] for image size %s",
+                box_left,
+                box_top,
+                box_right,
+                box_bottom,
+                img.size,
+            )
             box_left, box_top = 0, 0
             box_right, box_bottom = img_w, img_h
 

@@ -8,18 +8,10 @@ from app.repositories.base_repo import CRUDBase
 
 class DetectedObjectRepository(CRUDBase[DetectedObject]):
     def get_by_image_id(self, db: Session, image_id: uuid.UUID) -> list[DetectedObject]:
-        return (
-            db.query(DetectedObject)
-            .filter(DetectedObject.image_id == image_id)
-            .all()
-        )
+        return db.query(DetectedObject).filter(DetectedObject.image_id == image_id).all()
 
     def get_by_post_id(self, db: Session, post_id: uuid.UUID) -> list[DetectedObject]:
-        return (
-            db.query(DetectedObject)
-            .filter(DetectedObject.post_id == post_id)
-            .all()
-        )
+        return db.query(DetectedObject).filter(DetectedObject.post_id == post_id).all()
 
     def delete_by_image_id(self, db: Session, image_id: uuid.UUID) -> int:
         deleted_count = (

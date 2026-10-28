@@ -14,14 +14,15 @@ class PostRepository(CRUDBase[Post]):
         # Create Post
         db_post = self.model(**post_in)
         db.add(db_post)
-        db.flush() # Get post ID
-        
+        db.flush()  # Get post ID
+
         # Create Post Images
         for image_data in images_in:
             image_data["post_id"] = db_post.id
             db_image = PostImage(**image_data)
             db.add(db_image)
-            
+
         return db_post
+
 
 post_repo = PostRepository(Post)
