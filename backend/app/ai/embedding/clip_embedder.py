@@ -22,6 +22,19 @@ EMBEDDING_DIM = 512
 _DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[3] / ".cache" / "fastembed"
 
 
+def l2_normalize(vector, eps: float = 1e-12) -> list[float]:
+    """
+    Chuẩn hoá L2 một vector: v / ||v||_2 -> độ dài (norm) = 1.
+    Khi mọi vector đều có norm = 1 thì cosine similarity = dot product,
+    giúp tìm kiếm tương đồng bằng pgvector chính xác và nhanh hơn.
+    """
+    arr = np.asarray(vector, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(arr))
+    if norm < eps:
+        raise ValueError("Embedding vector has zero norm.")
+    return (arr / norm).tolist()
+
+
 class ClipEmbedder:
     """
     Bộ sinh image embedding dùng CLIP ViT-B/32.
@@ -67,11 +80,7 @@ class ClipEmbedder:
         if vector.shape[0] != EMBEDDING_DIM:
             raise ValueError(f"Unexpected embedding dim {vector.shape[0]}, expected {EMBEDDING_DIM}.")
 
-        norm = float(np.linalg.norm(vector))
-        if norm == 0.0:
-            raise ValueError("Embedding vector has zero norm.")
-
-        return (vector / norm).tolist()
+        return l2_normalize(vector)
 
 
 clip_embedder = ClipEmbedder()

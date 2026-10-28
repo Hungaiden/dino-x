@@ -2,6 +2,7 @@ import uuid
 
 from sqlalchemy.orm import Session
 
+from app.ai.embedding.clip_embedder import l2_normalize
 from app.models.object_embedding import ObjectEmbedding
 from app.repositories.base_repo import CRUDBase
 
@@ -23,6 +24,8 @@ class ObjectEmbeddingRepository(CRUDBase[ObjectEmbedding]):
         model_name: str,
     ) -> ObjectEmbedding:
         """Tạo mới hoặc cập nhật embedding của một detected_object (mỗi object chỉ giữ 1 bản ghi)."""
+        # Luôn đảm bảo vector lưu vào DB đã chuẩn hoá L2 (norm = 1), bất kể nguồn sinh vector.
+        embedding = l2_normalize(embedding)
         record = self.get_by_object_id(db, object_id)
         if record:
             record.image_embedding = embedding
