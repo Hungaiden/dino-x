@@ -8,6 +8,7 @@ from app.api import dependencies
 from app.models.category import Category
 from app.models.detected_object import DetectedObject
 from app.models.enums import ProcessingStatusEnum
+from app.models.object_embedding import ObjectEmbedding
 from app.models.post import Post
 from app.models.post_image import PostImage
 from app.repositories.detected_object_repo import detected_object_repo
@@ -88,6 +89,12 @@ def get_post_detection_status(
     images = db.query(PostImage).filter(PostImage.post_id == post_id).all()
     detected_objects = detected_object_repo.get_by_post_id(db, post_id)
 
+    embedded_ids = set()
+    if detected_objects:
+        obj_ids = [o.id for o in detected_objects]
+        emb_records = db.query(ObjectEmbedding.object_id).filter(ObjectEmbedding.object_id.in_(obj_ids)).all()
+        embedded_ids = {r[0] for r in emb_records}
+
     return {
         "post_id": str(post_id),
         "post_title": post.title,
@@ -109,6 +116,7 @@ def get_post_detection_status(
                 "bbox": obj.bbox,
                 "crop_image_url": obj.crop_image_url,
                 "is_primary": obj.is_primary,
+                "has_embedding": obj.id in embedded_ids,
                 "created_at": obj.created_at,
             }
             for obj in detected_objects
@@ -171,6 +179,12 @@ def get_detection_feed(
         detected_objects = detected_object_repo.get_by_post_id(db, p.id)
         cat = db.query(Category).filter(Category.id == p.category_id).first() if p.category_id else None
 
+        embedded_ids = set()
+        if detected_objects:
+            obj_ids = [o.id for o in detected_objects]
+            emb_records = db.query(ObjectEmbedding.object_id).filter(ObjectEmbedding.object_id.in_(obj_ids)).all()
+            embedded_ids = {r[0] for r in emb_records}
+
         has_detected = len(detected_objects) > 0
         has_failed = any(img.processing_status == ProcessingStatusEnum.failed for img in images)
         has_pending = any(img.processing_status == ProcessingStatusEnum.pending for img in images)
@@ -212,6 +226,7 @@ def get_detection_feed(
                     "bbox": o.bbox,
                     "crop_image_url": o.crop_image_url,
                     "is_primary": o.is_primary,
+                    "has_embedding": o.id in embedded_ids,
                     "created_at": o.created_at,
                 }
                 for o in detected_objects

@@ -3,7 +3,7 @@ name = "lost-and-found-backend"
 version = "0.1.0"
 description = "Backend for Lost & Found Object Matching System"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 dependencies = [
     "fastapi>=0.109.2",
     "uvicorn>=0.27.1",
@@ -20,6 +20,7 @@ dependencies = [
     "dds-cloudapi-sdk>=0.5.3",
     "flask>=3.1.3",
     "pycocotools>=2.0.11",
+    "fastembed>=0.5.0",
 ]
 
 [build-system]

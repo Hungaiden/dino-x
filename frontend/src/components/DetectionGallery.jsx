@@ -15,13 +15,24 @@ import {
   Star,
   Layers,
   ChevronRight,
-  Zap
+  Zap,
+  Cpu
 } from 'lucide-react';
-import { getDetectionFeed, getDetectionStats, triggerBackfill, triggerPostDetection, getCategories } from '../api';
+import { 
+  getDetectionFeed, 
+  getDetectionStats, 
+  triggerBackfill, 
+  triggerPostDetection, 
+  getCategories,
+  getEmbeddingStats,
+  triggerEmbeddingBackfill,
+  triggerSingleEmbedding
+} from '../api';
 
 const DetectionGallery = () => {
   const [feed, setFeed] = useState([]);
   const [stats, setStats] = useState(null);
+  const [embeddingStats, setEmbeddingStats] = useState(null);
   const [categories, setCategories] = useState([]);
   const [loading, setLoading] = useState(true);
 
@@ -32,6 +43,7 @@ const DetectionGallery = () => {
 
   // Actions state
   const [backfilling, setBackfilling] = useState(false);
+  const [embeddingBackfilling, setEmbeddingBackfilling] = useState(false);
   const [reprocessingPostId, setReprocessingPostId] = useState(null);
   const [previewImage, setPreviewImage] = useState(null);
   const [message, setMessage] = useState(null);
@@ -44,7 +56,7 @@ const DetectionGallery = () => {
   const loadData = async () => {
     try {
       setLoading(true);
-      const [feedData, statsData, catData] = await Promise.all([
+      const [feedData, statsData, catData, embData] = await Promise.all([
         getDetectionFeed({
           status_filter: statusFilter,
           category_id: selectedCategory || undefined,
@@ -53,11 +65,13 @@ const DetectionGallery = () => {
         }),
         getDetectionStats(),
         getCategories(),
+        getEmbeddingStats().catch(() => null),
       ]);
 
       setFeed(feedData);
       setStats(statsData);
       setCategories(catData);
+      if (embData) setEmbeddingStats(embData);
     } catch (err) {
       console.error(err);
       showNotification(`Lỗi tải dữ liệu: ${err.message}`, 'error');
@@ -82,9 +96,32 @@ const DetectionGallery = () => {
       showNotification(`⚡ Đã xử lý ${res.successful}/${res.processed} ảnh qua DINO-X!`, 'success');
       loadData();
     } catch (err) {
-      showNotification(`Lỗi chạy Backfill: ${err.response?.data?.detail || err.message}`, 'error');
+      showNotification(`Lỗi chạy Backfill DINO-X: ${err.response?.data?.detail || err.message}`, 'error');
     } finally {
       setBackfilling(false);
+    }
+  };
+
+  const handleRunEmbeddingBackfill = async (limit = 200) => {
+    try {
+      setEmbeddingBackfilling(true);
+      const res = await triggerEmbeddingBackfill(limit, false);
+      showNotification(`🧠 CLIP: Đã sinh vector cho ${res.embedded} vật thể (Bỏ qua: ${res.skipped}, Lỗi: ${res.failed})!`, 'success');
+      loadData();
+    } catch (err) {
+      showNotification(`Lỗi chạy Backfill Embedding: ${err.response?.data?.detail || err.message}`, 'error');
+    } finally {
+      setEmbeddingBackfilling(false);
+    }
+  };
+
+  const handleSingleEmbedding = async (objectId) => {
+    try {
+      await triggerSingleEmbedding(objectId, true);
+      showNotification('Đã sinh vector CLIP 512D cho vật thể thành công!', 'success');
+      loadData();
+    } catch (err) {
+      showNotification(`Lỗi sinh vector: ${err.response?.data?.detail || err.message}`, 'error');
     }
   };
 
@@ -117,41 +154,63 @@ const DetectionGallery = () => {
 
       {/* KPI Stats Bar */}
       {stats && (
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-          <div className="bg-white p-4 rounded-2xl border border-gray-100 shadow-xs">
-            <p className="text-xs text-gray-500 font-semibold uppercase">Tổng số ảnh</p>
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3.5">
+          <div className="bg-white p-3.5 rounded-2xl border border-gray-100 shadow-xs">
+            <p className="text-[11px] text-gray-500 font-semibold uppercase">Tổng số ảnh</p>
             <p className="text-2xl font-black text-gray-900 mt-1">{stats.total_images}</p>
             <div className="flex items-center gap-1.5 text-xs text-emerald-600 font-semibold mt-1">
-              <span>Đã hoàn thành: {stats.completed}</span>
+              <span>Đã xong DINO-X: {stats.completed}</span>
             </div>
           </div>
 
-          <div className="bg-white p-4 rounded-2xl border border-gray-100 shadow-xs">
-            <p className="text-xs text-gray-500 font-semibold uppercase">Ảnh chờ xử lý</p>
+          <div className="bg-white p-3.5 rounded-2xl border border-gray-100 shadow-xs">
+            <p className="text-[11px] text-gray-500 font-semibold uppercase">Ảnh chờ DINO-X</p>
             <p className="text-2xl font-black text-amber-600 mt-1">{stats.pending}</p>
-            <p className="text-xs text-gray-400 mt-1">Sẵn sàng chạy Backfill</p>
+            <p className="text-[11px] text-gray-400 mt-1">Sẵn sàng chạy DINO-X</p>
           </div>
 
-          <div className="bg-white p-4 rounded-2xl border border-gray-100 shadow-xs">
-            <p className="text-xs text-gray-500 font-semibold uppercase">Vật thể đã phát hiện</p>
+          <div className="bg-white p-3.5 rounded-2xl border border-gray-100 shadow-xs">
+            <p className="text-[11px] text-gray-500 font-semibold uppercase">Vật thể đã crop</p>
             <p className="text-2xl font-black text-indigo-600 mt-1">{stats.total_detected_objects}</p>
-            <p className="text-xs text-indigo-500 font-medium mt-1">Tự động Crop bằng DINO-X</p>
+            <p className="text-[11px] text-indigo-500 font-medium mt-1">Phát hiện bởi DINO-X</p>
           </div>
 
-          <div className="bg-white p-4 rounded-2xl border border-gray-100 shadow-xs">
-            <p className="text-xs text-gray-500 font-semibold uppercase">Vật thể chính (Primary)</p>
-            <p className="text-2xl font-black text-emerald-600 mt-1">{stats.primary_detected_objects}</p>
-            <p className="text-xs text-emerald-600 font-medium mt-1">Chuẩn bị cho Matching AI</p>
+          <div className="bg-white p-3.5 rounded-2xl border border-purple-100 shadow-xs bg-gradient-to-br from-purple-50/30 to-transparent">
+            <p className="text-[11px] text-purple-700 font-bold uppercase flex items-center gap-1">
+              <Sparkles size={12} /> Đã Embed (CLIP)
+            </p>
+            <p className="text-2xl font-black text-purple-700 mt-1">
+              {embeddingStats ? embeddingStats.embedded_objects : '...'}
+            </p>
+            <p className="text-[11px] text-purple-600 font-medium mt-1">Vector 512D chuẩn hoá</p>
+          </div>
+
+          <div className={`p-3.5 rounded-2xl border shadow-xs transition-all ${
+            embeddingStats && embeddingStats.missing_embeddings > 0
+              ? 'bg-amber-50/70 border-amber-200'
+              : 'bg-white border-gray-100'
+          }`}>
+            <p className="text-[11px] text-amber-800 font-bold uppercase flex items-center gap-1">
+              <Cpu size={12} /> Chờ Embed (CLIP)
+            </p>
+            <p className={`text-2xl font-black mt-1 ${
+              embeddingStats && embeddingStats.missing_embeddings > 0 ? 'text-amber-700' : 'text-gray-400'
+            }`}>
+              {embeddingStats ? embeddingStats.missing_embeddings : '...'}
+            </p>
+            <p className="text-[11px] text-amber-700/80 font-medium mt-1">
+              {embeddingStats && embeddingStats.missing_embeddings > 0 ? 'Cần chạy Backfill CLIP' : 'Đã đồng bộ 100%'}
+            </p>
           </div>
         </div>
       )}
 
       {/* Actions and Filter Toolbar */}
-      <div className="bg-white p-4 rounded-2xl border border-gray-100 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div className="bg-white p-4 rounded-2xl border border-gray-100 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         
         {/* Search & Filters */}
         <div className="flex flex-wrap items-center gap-3 flex-1">
-          <form onSubmit={handleSearchSubmit} className="relative min-w-[220px] flex-1">
+          <form onSubmit={handleSearchSubmit} className="relative min-w-[200px] flex-1">
             <Search size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400" />
             <input 
               type="text" 
@@ -182,21 +241,35 @@ const DetectionGallery = () => {
           >
             <option value="all">🔍 Tất cả trạng thái</option>
             <option value="detected_only">✨ Đã có vật thể crop</option>
-            <option value="pending_only">⏳ Đang chờ xử lý (pending)</option>
+            <option value="pending_only">⏳ Đang chờ xử lý DINO-X</option>
             <option value="failed_only">⚠️ Bị lỗi (failed)</option>
           </select>
         </div>
 
-        {/* Backfill button & refresh */}
-        <div className="flex items-center gap-3 flex-shrink-0">
+        {/* Backfill buttons & refresh */}
+        <div className="flex flex-wrap items-center gap-2.5 flex-shrink-0">
+          {/* DINO-X Backfill */}
           <button
             onClick={() => handleRunBackfill(5)}
             disabled={backfilling}
-            className="flex items-center gap-2 px-4 py-2 bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-700 hover:to-blue-700 text-white text-xs sm:text-sm font-bold rounded-xl shadow-sm transition-all active:scale-95 disabled:opacity-50"
+            className="flex items-center gap-1.5 px-3.5 py-2 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white text-xs sm:text-sm font-bold rounded-xl shadow-xs transition-all active:scale-95 disabled:opacity-50"
             title="Chạy DINO-X nhận diện cho 5 ảnh cũ đang chờ trong DB"
           >
-            <Zap size={16} className={backfilling ? 'animate-bounce' : ''} />
-            {backfilling ? 'Đang chạy DINO-X...' : 'Chạy Backfill (5 ảnh cũ)'}
+            <Zap size={15} className={backfilling ? 'animate-bounce' : ''} />
+            {backfilling ? 'Đang DINO-X...' : 'Backfill DINO-X (5)'}
+          </button>
+
+          {/* CLIP Embedding Backfill */}
+          <button
+            onClick={() => handleRunEmbeddingBackfill(200)}
+            disabled={embeddingBackfilling || (embeddingStats && embeddingStats.missing_embeddings === 0)}
+            className="flex items-center gap-1.5 px-3.5 py-2 bg-gradient-to-r from-purple-600 to-pink-600 hover:from-purple-700 hover:to-pink-700 text-white text-xs sm:text-sm font-bold rounded-xl shadow-xs transition-all active:scale-95 disabled:opacity-40"
+            title="Chạy mô hình CLIP sinh vector 512D cho các vật thể chưa có embedding"
+          >
+            <Cpu size={15} className={embeddingBackfilling ? 'animate-spin' : ''} />
+            {embeddingBackfilling 
+              ? 'Đang Embed CLIP...' 
+              : `Backfill CLIP (${embeddingStats ? embeddingStats.missing_embeddings : 0})`}
           </button>
 
           <button
@@ -375,6 +448,24 @@ const DetectionGallery = () => {
                               <div className="absolute top-1.5 left-1.5 bg-amber-500 text-white text-[9px] font-extrabold px-1.5 py-0.5 rounded shadow-xs flex items-center gap-1 z-10">
                                 <Star size={10} fill="white" /> CHÍNH
                               </div>
+                            )}
+
+                            {/* Embedding Status Badge */}
+                            {obj.has_embedding ? (
+                              <div 
+                                className="absolute top-1.5 right-1.5 bg-purple-600 text-white text-[9px] font-extrabold px-1.5 py-0.5 rounded shadow-xs flex items-center gap-0.5 z-10" 
+                                title="Đã có vector embedding CLIP 512D trong CSDL"
+                              >
+                                <Sparkles size={9} /> 512D
+                              </div>
+                            ) : (
+                              <button 
+                                onClick={(e) => { e.stopPropagation(); handleSingleEmbedding(obj.id); }}
+                                className="absolute top-1.5 right-1.5 bg-amber-500 hover:bg-amber-600 text-white text-[9px] font-bold px-1.5 py-0.5 rounded shadow-xs flex items-center gap-0.5 z-10 transition-all active:scale-95" 
+                                title="Chưa có vector. Bấm vào để sinh vector CLIP 512D ngay!"
+                              >
+                                <Cpu size={9} /> +Embed
+                              </button>
                             )}
 
                             {/* Cropped Image Thumbnail */}

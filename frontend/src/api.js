@@ -44,4 +44,20 @@ export const triggerBackfill = async (limit = 5, forceReprocess = false) => {
   return response.data;
 };
 
+// AI Embedding APIs (CLIP ViT-B/32)
+export const getEmbeddingStats = async () => {
+  const response = await api.get('/embeddings/stats');
+  return response.data;
+};
+
+export const triggerEmbeddingBackfill = async (limit = 200, forceRecompute = false) => {
+  const response = await api.post(`/embeddings/backfill?limit=${limit}&force_recompute=${forceRecompute}`);
+  return response.data;
+};
+
+export const triggerSingleEmbedding = async (objectId, forceRecompute = false) => {
+  const response = await api.post(`/embeddings/generate/${objectId}?force_recompute=${forceRecompute}`);
+  return response.data;
+};
+
 export default api;

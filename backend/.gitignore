@@ -17,6 +17,9 @@ venv.bak/
 /storage/
 *.sqlite3
 
+# AI model cache (CLIP ONNX weights downloaded by fastembed)
+.cache/
+
 # IDEs
 .idea/
 .vscode/
