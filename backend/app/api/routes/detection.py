@@ -8,6 +8,7 @@ from app.api import dependencies
 from app.models.category import Category
 from app.models.detected_object import DetectedObject
 from app.models.enums import ProcessingStatusEnum
+from app.models.object_embedding import ObjectEmbedding
 from app.models.post import Post
 from app.models.post_image import PostImage
 from app.repositories.detected_object_repo import detected_object_repo
@@ -90,6 +91,12 @@ def get_post_detection_status(
     images = db.query(PostImage).filter(PostImage.post_id == post_id).all()
     detected_objects = detected_object_repo.get_by_post_id(db, post_id)
 
+    embedded_ids = set()
+    if detected_objects:
+        obj_ids = [o.id for o in detected_objects]
+        emb_records = db.query(ObjectEmbedding.object_id).filter(ObjectEmbedding.object_id.in_(obj_ids)).all()
+        embedded_ids = {r[0] for r in emb_records}
+
     return {
         "post_id": str(post_id),
         "post_title": post.title,
@@ -111,6 +118,7 @@ def get_post_detection_status(
                 "bbox": obj.bbox,
                 "crop_image_url": obj.crop_image_url,
                 "is_primary": obj.is_primary,
+                "has_embedding": obj.id in embedded_ids,
                 "created_at": obj.created_at,
             }
             for obj in detected_objects
@@ -195,6 +203,12 @@ def get_detection_feed(
             else None
         )
 
+        embedded_ids = set()
+        if detected_objects:
+            obj_ids = [o.id for o in detected_objects]
+            emb_records = db.query(ObjectEmbedding.object_id).filter(ObjectEmbedding.object_id.in_(obj_ids)).all()
+            embedded_ids = {r[0] for r in emb_records}
+
         has_detected = len(detected_objects) > 0
         has_failed = any(img.processing_status == ProcessingStatusEnum.failed for img in images)
         has_pending = any(img.processing_status == ProcessingStatusEnum.pending for img in images)
@@ -206,18 +220,38 @@ def get_detection_feed(
         if status_filter == "failed_only" and not has_failed:
             continue
 
-        items.append(
-            {
-                "id": str(p.id),
-                "title": p.title,
-                "post_type": p.post_type,
-                "location_name": p.location_name,
-                "event_time": p.event_time,
-                "category": {
-                    "id": str(cat.id),
-                    "name": cat.name,
-                    "name_vi": cat.name_vi,
-                    "icon": cat.icon,
+        items.append({
+            "id": str(p.id),
+            "title": p.title,
+            "post_type": p.post_type,
+            "location_name": p.location_name,
+            "event_time": p.event_time,
+            "category": {
+                "id": str(cat.id),
+                "name": cat.name,
+                "name_vi": cat.name_vi,
+                "icon": cat.icon,
+            } if cat else None,
+            "images": [
+                {
+                    "id": str(img.id),
+                    "original_url": img.original_url,
+                    "processing_status": img.processing_status,
+                    "is_primary": img.is_primary,
+                }
+                for img in images
+            ],
+            "detected_objects": [
+                {
+                    "id": str(o.id),
+                    "image_id": str(o.image_id),
+                    "label": o.label,
+                    "confidence": o.confidence,
+                    "bbox": o.bbox,
+                    "crop_image_url": o.crop_image_url,
+                    "is_primary": o.is_primary,
+                    "has_embedding": o.id in embedded_ids,
+                    "created_at": o.created_at,
                 }
                 if cat
                 else None,

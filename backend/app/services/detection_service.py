@@ -14,6 +14,7 @@ from app.models.enums import ProcessingStatusEnum
 from app.models.post import Post
 from app.models.post_image import PostImage
 from app.repositories.detected_object_repo import detected_object_repo
+from app.services.embedding_service import embedding_service
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +167,13 @@ class DetectionService:
             image.processing_status = ProcessingStatusEnum.completed
             db.commit()
 
+            # 8. [Step 3 - Image Embedding] Generate CLIP vectors for the new objects.
+            # Runs after detection is committed; embed_objects_safely never raises,
+            # so embedding errors cannot affect detection results or image status.
+            embedding_summary = embedding_service.embed_objects_safely(
+                db, created_objects, original_bytes=original_bytes
+            )
+
             logger.info(
                 "Image %s successfully processed. %d object(s) saved (specific_mode=%s).",
                 image.id,
@@ -188,6 +196,11 @@ class DetectionService:
                     }
                     for o in created_objects
                 ],
+                "embedding": {
+                    "embedded": embedding_summary["embedded"],
+                    "skipped": embedding_summary["skipped"],
+                    "failed": embedding_summary["failed"],
+                },
             }
 
         except Exception as err:
