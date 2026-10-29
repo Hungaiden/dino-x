@@ -1,0 +1,28 @@
+projectName: dino-x
+prefix: dino
+stack:
+  - FastAPI
+  - Python
+  - React
+  - Vite
+  - TailwindCSS
+  - PostgreSQL
+  - MinIO
+packageManager: uv
+monorepo: true
+ticketTracker: none
+featureFlow:
+  - specify
+  - implement
+  - verify
+  - deliver
+includeOpenSpec: true
+includeClaude: true
+includeHooks: false
+includeCI: false
+optionalSkills: []
+installedSkills:
+  - dino-flow
+  - dino-tdd
+  - dino-bugfix
+  - dino-fastapi-dev

@@ -16,5 +16,7 @@ class PostImage(Base):
     thumbnail_url = Column(Text)
     display_order = Column(Integer, server_default="0")
     is_primary = Column(Boolean, server_default="false")
-    processing_status = Column(SQLEnum(ProcessingStatusEnum, name="processing_status_enum"), server_default='pending')
+    processing_status = Column(
+        SQLEnum(ProcessingStatusEnum, name="processing_status_enum"), server_default="pending"
+    )
     created_at = Column(DateTime(timezone=True), server_default=func.now())
