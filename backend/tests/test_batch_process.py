@@ -1,8 +1,8 @@
 from unittest.mock import MagicMock, patch
 
-from scripts.process_all_images import parse_tokens, query_images, run_batch_process
 from app.models.enums import ProcessingStatusEnum
 from app.models.post_image import PostImage
+from scripts.process_all_images import parse_tokens, query_images, run_batch_process
 
 
 def test_parse_tokens_cli():
@@ -31,7 +31,10 @@ def test_query_images_logic():
     mock_db = MagicMock()
     mock_query = mock_db.query.return_value.join.return_value
     mock_query.filter.return_value.order_by.return_value.limit.return_value.all.return_value = [
-        PostImage(id="11111111-1111-1111-1111-111111111111", processing_status=ProcessingStatusEnum.pending)
+        PostImage(
+            id="11111111-1111-1111-1111-111111111111",
+            processing_status=ProcessingStatusEnum.pending,
+        )
     ]
 
     images = query_images(mock_db, limit=5, all_images=False, force=False)

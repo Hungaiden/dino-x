@@ -56,8 +56,12 @@ class ClipEmbedder:
                     from fastembed import ImageEmbedding
 
                     self.cache_dir.mkdir(parents=True, exist_ok=True)
-                    logger.info("Loading CLIP model '%s' (cache: %s)...", self.model_name, self.cache_dir)
-                    self._model = ImageEmbedding(model_name=self.model_name, cache_dir=str(self.cache_dir))
+                    logger.info(
+                        "Loading CLIP model '%s' (cache: %s)...", self.model_name, self.cache_dir
+                    )
+                    self._model = ImageEmbedding(
+                        model_name=self.model_name, cache_dir=str(self.cache_dir)
+                    )
                     logger.info("CLIP model '%s' loaded.", self.model_name)
         return self._model
 
@@ -78,7 +82,9 @@ class ClipEmbedder:
 
         vector = np.asarray(raw, dtype=np.float32).reshape(-1)
         if vector.shape[0] != EMBEDDING_DIM:
-            raise ValueError(f"Unexpected embedding dim {vector.shape[0]}, expected {EMBEDDING_DIM}.")
+            raise ValueError(
+                f"Unexpected embedding dim {vector.shape[0]}, expected {EMBEDDING_DIM}."
+            )
 
         return l2_normalize(vector)
 

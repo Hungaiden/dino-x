@@ -83,7 +83,13 @@ class EmbeddingService:
         Nếu truyền original_bytes (ảnh gốc đã có sẵn trong RAM từ bước detection), ảnh crop được tạo lại
         bằng đúng hàm crop_image_bbox với cùng bbox -> giống hệt ảnh crop đã upload, không cần tải lại từ Storage.
         """
-        summary: dict[str, Any] = {"total": len(objects), "embedded": 0, "skipped": 0, "failed": 0, "errors": []}
+        summary: dict[str, Any] = {
+            "total": len(objects),
+            "embedded": 0,
+            "skipped": 0,
+            "failed": 0,
+            "errors": [],
+        }
 
         for obj in objects:
             object_id = obj.id
@@ -109,7 +115,10 @@ class EmbeddingService:
         if summary["total"]:
             logger.info(
                 "Embedding summary: total=%d embedded=%d skipped=%d failed=%d",
-                summary["total"], summary["embedded"], summary["skipped"], summary["failed"],
+                summary["total"],
+                summary["embedded"],
+                summary["skipped"],
+                summary["failed"],
             )
         return summary
 
@@ -148,11 +157,18 @@ class EmbeddingService:
 
         query = db.query(DetectedObject)
         if not force_recompute:
-            embedded_ids = db.query(ObjectEmbedding.object_id).filter(ObjectEmbedding.object_id.isnot(None))
+            embedded_ids = db.query(ObjectEmbedding.object_id).filter(
+                ObjectEmbedding.object_id.isnot(None)
+            )
             query = query.filter(~DetectedObject.id.in_(embedded_ids))
 
         objects = query.order_by(DetectedObject.created_at.desc()).limit(safe_limit).all()
-        logger.info("Embedding backfill: %d objects (limit=%d, force=%s)", len(objects), safe_limit, force_recompute)
+        logger.info(
+            "Embedding backfill: %d objects (limit=%d, force=%s)",
+            len(objects),
+            safe_limit,
+            force_recompute,
+        )
 
         summary = self.embed_objects_safely(db, objects, force_recompute=force_recompute)
         summary["limit"] = safe_limit
