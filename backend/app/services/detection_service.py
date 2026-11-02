@@ -15,6 +15,7 @@ from app.models.post import Post
 from app.models.post_image import PostImage
 from app.repositories.detected_object_repo import detected_object_repo
 from app.services.embedding_service import embedding_service
+from app.services.matching_service import matching_service
 
 logger = logging.getLogger(__name__)
 
@@ -51,8 +52,6 @@ class DetectionService:
             logger.error("Post %s not found for image %s.", image.post_id, image.id)
             return {"image_id": str(image.id), "status": "failed", "error": "Post not found"}
 
-        # 1. Category lookup -> English prompt
-        category = None
         # 1. Category and Title lookup -> English prompt
         category = None
         if post.category_id:
@@ -174,6 +173,9 @@ class DetectionService:
                 db, created_objects, original_bytes=original_bytes
             )
 
+            # 9. [Step 4 - Object Matching] Automatically search and score matching posts.
+            matching_summary = matching_service.match_post_safely(db, post.id)
+
             logger.info(
                 "Image %s successfully processed. %d object(s) saved (specific_mode=%s).",
                 image.id,
@@ -200,6 +202,10 @@ class DetectionService:
                     "embedded": embedding_summary["embedded"],
                     "skipped": embedding_summary["skipped"],
                     "failed": embedding_summary["failed"],
+                },
+                "matching": {
+                    "matches_created": matching_summary.get("matches_created", 0),
+                    "matches_updated": matching_summary.get("matches_updated", 0),
                 },
             }
 

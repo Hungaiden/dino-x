@@ -60,4 +60,37 @@ export const triggerSingleEmbedding = async (objectId, forceRecompute = false) =
   return response.data;
 };
 
+// AI Object Matching APIs (4-Signal pgvector Matching)
+export const getMatchingStats = async () => {
+  const response = await api.get('/matching/stats');
+  return response.data;
+};
+
+export const triggerPostMatching = async (postId, topK = 10, minScore = 0.45) => {
+  const response = await api.post(`/matching/post/${postId}?top_k=${topK}&min_score=${minScore}`);
+  return response.data;
+};
+
+export const triggerMatchingBackfill = async (limitPosts = 50, topK = 10, minScore = 0.45) => {
+  const response = await api.post(`/matching/backfill?limit_posts=${limitPosts}&top_k=${topK}&min_score=${minScore}`);
+  return response.data;
+};
+
+export const getPostMatches = async (postId, minScore = 0.0, limit = 20) => {
+  const response = await api.get(`/matching/post/${postId}`, {
+    params: { min_score: minScore, limit },
+  });
+  return response.data;
+};
+
+export const updateMatchStatus = async (matchId, status) => {
+  const response = await api.patch(`/matching/${matchId}/status`, { status });
+  return response.data;
+};
+
+export const evaluateGroundTruths = async () => {
+  const response = await api.get('/matching/evaluate');
+  return response.data;
+};
+
 export default api;

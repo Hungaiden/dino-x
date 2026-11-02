@@ -9,11 +9,7 @@ from app.repositories.base_repo import CRUDBase
 
 class ObjectEmbeddingRepository(CRUDBase[ObjectEmbedding]):
     def get_by_object_id(self, db: Session, object_id: uuid.UUID) -> ObjectEmbedding | None:
-        return (
-            db.query(ObjectEmbedding)
-            .filter(ObjectEmbedding.object_id == object_id)
-            .first()
-        )
+        return db.query(ObjectEmbedding).filter(ObjectEmbedding.object_id == object_id).first()
 
     def upsert_embedding(
         self,

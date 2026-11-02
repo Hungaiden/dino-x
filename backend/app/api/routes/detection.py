@@ -94,7 +94,9 @@ def get_post_detection_status(
     embedded_ids = set()
     if detected_objects:
         obj_ids = [o.id for o in detected_objects]
-        emb_records = db.query(ObjectEmbedding.object_id).filter(ObjectEmbedding.object_id.in_(obj_ids)).all()
+        emb_records = (
+            db.query(ObjectEmbedding.object_id).filter(ObjectEmbedding.object_id.in_(obj_ids)).all()
+        )
         embedded_ids = {r[0] for r in emb_records}
 
     return {
@@ -206,7 +208,11 @@ def get_detection_feed(
         embedded_ids = set()
         if detected_objects:
             obj_ids = [o.id for o in detected_objects]
-            emb_records = db.query(ObjectEmbedding.object_id).filter(ObjectEmbedding.object_id.in_(obj_ids)).all()
+            emb_records = (
+                db.query(ObjectEmbedding.object_id)
+                .filter(ObjectEmbedding.object_id.in_(obj_ids))
+                .all()
+            )
             embedded_ids = {r[0] for r in emb_records}
 
         has_detected = len(detected_objects) > 0
@@ -220,38 +226,20 @@ def get_detection_feed(
         if status_filter == "failed_only" and not has_failed:
             continue
 
-        items.append({
-            "id": str(p.id),
-            "title": p.title,
-            "post_type": p.post_type,
-            "location_name": p.location_name,
-            "event_time": p.event_time,
-            "category": {
-                "id": str(cat.id),
-                "name": cat.name,
-                "name_vi": cat.name_vi,
-                "icon": cat.icon,
-            } if cat else None,
-            "images": [
-                {
-                    "id": str(img.id),
-                    "original_url": img.original_url,
-                    "processing_status": img.processing_status,
-                    "is_primary": img.is_primary,
-                }
-                for img in images
-            ],
-            "detected_objects": [
-                {
-                    "id": str(o.id),
-                    "image_id": str(o.image_id),
-                    "label": o.label,
-                    "confidence": o.confidence,
-                    "bbox": o.bbox,
-                    "crop_image_url": o.crop_image_url,
-                    "is_primary": o.is_primary,
-                    "has_embedding": o.id in embedded_ids,
-                    "created_at": o.created_at,
+        items.append(
+            {
+                "id": str(p.id),
+                "title": p.title,
+                "description": p.description,
+                "post_type": p.post_type,
+                "location_name": p.location_name,
+                "event_time": p.event_time,
+                "created_at": p.created_at,
+                "category": {
+                    "id": str(cat.id),
+                    "name": cat.name,
+                    "name_vi": cat.name_vi,
+                    "icon": cat.icon,
                 }
                 if cat
                 else None,
@@ -273,6 +261,7 @@ def get_detection_feed(
                         "bbox": o.bbox,
                         "crop_image_url": o.crop_image_url,
                         "is_primary": o.is_primary,
+                        "has_embedding": o.id in embedded_ids,
                         "created_at": o.created_at,
                     }
                     for o in detected_objects

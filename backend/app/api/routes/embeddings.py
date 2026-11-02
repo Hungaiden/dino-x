@@ -25,11 +25,11 @@ def generate_embedding(
     """Sinh image embedding (CLIP ViT-B/32, 512 chiều) cho một detected_object."""
     try:
         return embedding_service.embed_by_object_id(db, object_id, force_recompute=force_recompute)
-    except LookupError:
-        raise HTTPException(status_code=404, detail="Không tìm thấy vật thể.")
+    except LookupError as err:
+        raise HTTPException(status_code=404, detail="Không tìm thấy vật thể.") from err
     except Exception as e:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Lỗi khi sinh embedding: {e!s}")
+        raise HTTPException(status_code=500, detail=f"Lỗi khi sinh embedding: {e!s}") from e
 
 
 @router.post("/backfill")
@@ -39,7 +39,9 @@ def backfill_embeddings(
     db: Session = Depends(dependencies.get_db),
 ):
     """Sinh embedding cho các detected_objects cũ chưa có vector."""
-    return embedding_service.backfill_missing_embeddings(db, limit=limit, force_recompute=force_recompute)
+    return embedding_service.backfill_missing_embeddings(
+        db, limit=limit, force_recompute=force_recompute
+    )
 
 
 @router.get("/object/{object_id}")
@@ -53,7 +55,9 @@ def get_object_embedding(
     if record is None:
         raise HTTPException(status_code=404, detail="Vật thể này chưa có embedding.")
 
-    vector = [float(x) for x in record.image_embedding] if record.image_embedding is not None else []
+    vector = (
+        [float(x) for x in record.image_embedding] if record.image_embedding is not None else []
+    )
     result = {
         "embedding_id": str(record.id),
         "object_id": str(record.object_id),
