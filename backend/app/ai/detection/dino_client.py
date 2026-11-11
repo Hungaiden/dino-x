@@ -1,5 +1,8 @@
+import json
 import logging
 import time
+import urllib.error
+import urllib.request
 from typing import Any
 
 from dds_cloudapi_sdk import Client, Config
@@ -35,6 +38,9 @@ class DinoClient:
         model: str | None = None,
         bbox_threshold: float | None = None,
         iou_threshold: float | None = None,
+        provider: str | None = None,
+        gdino_service_url: str | None = None,
+        gdino_timeout: float | None = None,
     ):
         tokens_str = getattr(settings, "DINOX_API_TOKENS", "")
         if tokens_str:
@@ -53,7 +59,19 @@ class DinoClient:
             iou_threshold if iou_threshold is not None else settings.DINOX_IOU_THRESHOLD
         )
 
-        if not self.token:
+        self.provider = (
+            provider or getattr(settings, "DETECTION_PROVIDER", "grounding_dino")
+        ).lower()
+        self.gdino_service_url = (
+            gdino_service_url or getattr(settings, "GDINO_SERVICE_URL", "http://127.0.0.1:8001")
+        ).rstrip("/")
+        self.gdino_timeout = (
+            gdino_timeout
+            if gdino_timeout is not None
+            else float(getattr(settings, "GDINO_TIMEOUT_SECONDS", 30.0))
+        )
+
+        if self.provider == "dinox" and not self.token:
             logger.warning("DINOX_API_TOKEN is not configured in settings/environment.")
 
     def rotate_token(self) -> str:
@@ -76,10 +94,103 @@ class DinoClient:
         max_retries: int = 2,
     ) -> list[DinoDetectionResult]:
         """
-        Calls DINO-X detection API with the specified prompt and image.
-        Returns standardized list of DinoDetectionResult objects.
-        Supports bounded retries for network resilience.
+        Dispatches object detection according to the configured DETECTION_PROVIDER:
+        - 'grounding_dino' (default): Calls local Grounding DINO Microservice (:8001).
+        - 'hybrid': Calls local Grounding DINO first; falls back to DINO-X if offline or 0 objects.
+        - 'dinox': Calls DINO-X Cloud API.
         """
+        if self.provider == "grounding_dino":
+            return self._detect_via_grounding_dino(
+                image_url_or_base64=image_url_or_base64,
+                prompt_text=prompt_text,
+            )
+
+        if self.provider == "hybrid":
+            try:
+                results = self._detect_via_grounding_dino(
+                    image_url_or_base64=image_url_or_base64,
+                    prompt_text=prompt_text,
+                )
+                if results or not self.token:
+                    return results
+                logger.info(
+                    "Grounding DINO returned 0 objects; falling back to DINO-X Cloud API..."
+                )
+            except Exception as gdino_err:
+                if not self.token:
+                    raise
+                logger.warning(
+                    "Grounding DINO service unavailable (%s); falling back to DINO-X Cloud API.",
+                    gdino_err,
+                )
+            return self._detect_via_dinox(
+                image_url_or_base64=image_url_or_base64,
+                prompt_text=prompt_text,
+                max_retries=max_retries,
+            )
+
+        return self._detect_via_dinox(
+            image_url_or_base64=image_url_or_base64,
+            prompt_text=prompt_text,
+            max_retries=max_retries,
+        )
+
+    def _detect_via_grounding_dino(
+        self,
+        image_url_or_base64: str,
+        prompt_text: str,
+    ) -> list[DinoDetectionResult]:
+        """Calls the local MMDetection Grounding DINO microservice (:8001/v1/detect)."""
+        endpoint = f"{self.gdino_service_url}/v1/detect"
+        payload = json.dumps(
+            {
+                "image": image_url_or_base64,
+                "prompt": prompt_text,
+                "bbox_threshold": self.bbox_threshold,
+            }
+        ).encode("utf-8")
+
+        req = urllib.request.Request(
+            endpoint,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.gdino_timeout) as resp:
+                raw_body = resp.read().decode("utf-8")
+                data = json.loads(raw_body)
+        except urllib.error.URLError as err:
+            raise RuntimeError(
+                f"Cannot connect to Grounding DINO service at {endpoint} ({err}). "
+                "Run 'cd backend && make run-gdino' to start the local service."
+            ) from err
+
+        raw_objects = data.get("objects", [])
+        normalized_results: list[DinoDetectionResult] = []
+        for obj in raw_objects:
+            bbox = obj.get("bbox", [])
+            category = obj.get("category", "")
+            score = float(obj.get("score", 0.0))
+            if len(bbox) == 4 and score >= self.bbox_threshold:
+                normalized_results.append(
+                    DinoDetectionResult(category=category, score=score, bbox=bbox)
+                )
+
+        logger.info(
+            "Grounding DINO detection completed. Prompt: '%s', Found %d objects.",
+            prompt_text,
+            len(normalized_results),
+        )
+        return normalized_results
+
+    def _detect_via_dinox(
+        self,
+        image_url_or_base64: str,
+        prompt_text: str,
+        max_retries: int = 2,
+    ) -> list[DinoDetectionResult]:
+        """Calls DINO-X Cloud API with bounded retries (Dormant/Fallback provider)."""
         if not self.token:
             raise ValueError(
                 "DINO-X API token is missing. Please check DINOX_API_TOKEN in backend/.env."
@@ -111,7 +222,6 @@ class DinoClient:
                     logger.error(error_msg)
                     raise RuntimeError(error_msg)
 
-                # Parse and normalize result
                 result = task.result or {}
                 raw_objects = result.get("objects", [])
                 normalized_results: list[DinoDetectionResult] = []

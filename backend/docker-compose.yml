@@ -14,5 +14,16 @@ services:
       - minio_data:/data
     restart: unless-stopped
 
+  gdino:
+    build:
+      context: ./gdino_service
+      dockerfile: Dockerfile
+    container_name: gdino_detection_service
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./gdino_service/weights:/app/weights
+    restart: unless-stopped
+
 volumes:
   minio_data:

@@ -103,7 +103,13 @@ const CreatePostForm = ({ onNavigateToDetection }) => {
       });
 
       const response = await createPost(submitData);
-      setMessage('✅ Tạo bài đăng thành công! AI DINO-X đang tự động quét và crop vật thể trong nền.');
+      const pipeline = response.pipeline_results || [];
+      const totalObjects = pipeline.reduce((acc, r) => acc + (r.detected_count || 0), 0);
+      const totalEmbedded = pipeline.reduce((acc, r) => acc + (r.embedding?.embedded || 0), 0);
+
+      setMessage(
+        `✅ Đã lưu bài đăng, cắt ${totalObjects} vật thể và lưu ${totalEmbedded} vector CLIP 512 chiều thành công!`
+      );
       setLastCreatedPost(response);
       
       // Reset form
@@ -118,6 +124,10 @@ const CreatePostForm = ({ onNavigateToDetection }) => {
     }
   };
 
+  const detectedObjectsList = (lastCreatedPost?.pipeline_results || []).flatMap(
+    (item) => item.objects || []
+  );
+
   return (
     <div className="max-w-3xl mx-auto p-6 bg-white rounded-2xl shadow-xl border border-gray-100 my-6">
       <h2 className="text-3xl font-bold text-gray-800 mb-8 text-center bg-clip-text text-transparent bg-gradient-to-r from-blue-600 to-indigo-600">
@@ -125,7 +135,7 @@ const CreatePostForm = ({ onNavigateToDetection }) => {
       </h2>
 
       {message && (
-        <div className={`p-4 mb-6 rounded-2xl font-medium ${message.includes('✅') ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-red-50 text-red-700 border border-red-200'}`}>
+        <div className={`p-4 mb-6 rounded-2xl font-medium space-y-3 ${message.includes('✅') ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-red-50 text-red-700 border border-red-200'}`}>
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <span>{message}</span>
             {lastCreatedPost && onNavigateToDetection && (
@@ -140,6 +150,33 @@ const CreatePostForm = ({ onNavigateToDetection }) => {
               </button>
             )}
           </div>
+
+          {detectedObjectsList.length > 0 && (
+            <div className="pt-2 border-t border-emerald-200/80 flex flex-wrap gap-3">
+              {detectedObjectsList.map((obj, idx) => (
+                <div
+                  key={obj.id || idx}
+                  className="bg-white rounded-xl p-2.5 border border-emerald-200 flex items-center gap-3 text-xs text-gray-800 shadow-2xs"
+                >
+                  {obj.crop_image_url && (
+                    <img
+                      src={obj.crop_image_url}
+                      alt={obj.label}
+                      className="w-12 h-12 rounded-lg object-cover border border-gray-200"
+                    />
+                  )}
+                  <div>
+                    <p className="font-extrabold uppercase text-gray-900">
+                      {obj.label} ({Math.round((obj.confidence || 0) * 100)}%)
+                    </p>
+                    <p className="text-[11px] font-bold text-purple-700 mt-0.5">
+                      {obj.has_embedding ? '✓ Đã lưu Vector CLIP 512 chiều' : '⏳ Chưa có vector'}
+                    </p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -265,10 +302,13 @@ const CreatePostForm = ({ onNavigateToDetection }) => {
 
         <button 
           type="submit" disabled={loading}
-          className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-4 rounded-xl shadow-lg shadow-indigo-200 transition-all active:scale-[0.98] flex items-center justify-center gap-2"
+          className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-4 rounded-xl shadow-lg shadow-indigo-200 transition-all active:scale-[0.98] flex items-center justify-center gap-2 disabled:opacity-70"
         >
           {loading ? (
-            <span className="w-6 h-6 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+            <>
+              <span className="w-5 h-5 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+              <span>Đang lưu bài, nhận diện vật thể & tạo vector 512 chiều...</span>
+            </>
           ) : 'Đăng Tin Ngay'}
         </button>
       </form>

@@ -11,7 +11,12 @@ class Settings(BaseSettings):
     MINIO_REGION: str = "ap-southeast-1"
     MINIO_SECURE: bool = False
 
-    # DINO-X API Configuration
+    # Object Detection Provider Configuration ("grounding_dino" | "dinox" | "hybrid")
+    DETECTION_PROVIDER: str = "grounding_dino"
+    GDINO_SERVICE_URL: str = "http://127.0.0.1:8001"
+    GDINO_TIMEOUT_SECONDS: float = 30.0
+
+    # DINO-X API Configuration (Dormant fallback)
     DINOX_API_TOKEN: str = ""
     DINOX_API_TOKENS: str = ""
     DINOX_MODEL: str = "DINO-X-1.0"

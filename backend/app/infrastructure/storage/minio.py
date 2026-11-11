@@ -4,7 +4,7 @@ from typing import BinaryIO
 
 import boto3
 from botocore.client import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from app.core.config import settings
 from app.infrastructure.storage.base import StorageBackend
@@ -40,6 +40,8 @@ class MinioStorage(StorageBackend):
                 )
             else:
                 print(f"❌ Lỗi S3: {e}")
+        except BotoCoreError as e:
+            print(f"⚠️ Không thể kết nối S3/MinIO lúc khởi tạo (Offline mode): {e}")
 
     def upload_file(self, file: BinaryIO, filename: str, content_type: str) -> str:
         """Tải file lên S3 và trả về tên file (đã làm lại tên bằng UUID để tránh trùng)."""

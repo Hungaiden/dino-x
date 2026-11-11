@@ -20,6 +20,12 @@ venv.bak/
 # AI model cache (CLIP ONNX weights downloaded by fastembed)
 .cache/
 
+# Grounding DINO local environment, cloned mmdetection repo & model weights
+.venv-gdino/
+gdino_service/mmdetection/
+gdino_service/weights/
+*.pth
+
 # IDEs
 .idea/
 .vscode/

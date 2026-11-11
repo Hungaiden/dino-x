@@ -1,3 +1,4 @@
+import base64
 import logging
 import uuid
 from typing import Any
@@ -26,17 +27,18 @@ class DetectionService:
         db: Session,
         image: PostImage,
         force_reprocess: bool = False,
+        run_matching: bool = False,
     ) -> dict[str, Any]:
         """
         Processes a single PostImage through the DINO-X detection pipeline:
         1. Checks status (skips if already completed and force_reprocess is False).
         2. Retrieves post and category to build targeted English prompt.
         3. Updates status to 'processing'.
-        4. Calls DINO-X Cloud API.
+        4. Calls DINO-X / Grounding DINO API (converts local MinIO bytes to Base64 URI).
         5. Handles 0, 1, or multiple objects according to system rules.
-        6. Crops detected bounding box and uploads cropped image to Supabase Storage.
+        6. Crops detected bounding box and uploads cropped image to Storage.
         7. Saves records in detected_objects table.
-        8. Updates post_images.processing_status to completed or failed.
+        8. Generates 512D CLIP vector in object_embeddings table (stops here unless run_matching=True).
         """
         # Avoid duplicate work if already completed
         if image.processing_status == ProcessingStatusEnum.completed and not force_reprocess:
@@ -80,14 +82,23 @@ class DetectionService:
         db.commit()
 
         try:
-            # 3. Call DINO-X API
+            # 3. Download original image bytes from storage
+            original_bytes = minio_storage.get_file_bytes(image.original_url)
+            image_input = image.original_url
+            if original_bytes and any(
+                host in (image.original_url or "") for host in ("localhost", "127.0.0.1")
+            ):
+                b64_str = base64.b64encode(original_bytes).decode("ascii")
+                image_input = f"data:image/jpeg;base64,{b64_str}"
+
+            # 4. Call DINO-X / Grounding DINO API
             detection_results = dino_client.detect_objects(
-                image_url_or_base64=image.original_url,
+                image_url_or_base64=image_input,
                 prompt_text=prompt_text,
                 max_retries=2,
             )
 
-            # 4. Handle detection results
+            # 5. Handle detection results
             detected_count = len(detection_results)
             created_objects = []
 
@@ -104,6 +115,7 @@ class DetectionService:
                     "status": "completed",
                     "detected_count": 0,
                     "objects": [],
+                    "embedding": {"embedded": 0, "skipped": 0, "failed": 0},
                 }
 
             # Decision rule:
@@ -129,9 +141,6 @@ class DetectionService:
             else:
                 is_single = detected_count == 1
                 objects_to_save = [(obj, is_single) for obj in detection_results]
-
-            # 5. Download original image for cropping
-            original_bytes = minio_storage.get_file_bytes(image.original_url)
 
             # 6. Crop and save selected objects
             for idx, (obj, is_primary_val) in enumerate(objects_to_save):
@@ -172,15 +181,22 @@ class DetectionService:
             embedding_summary = embedding_service.embed_objects_safely(
                 db, created_objects, original_bytes=original_bytes
             )
+            has_emb = (
+                embedding_summary.get("failed", 0) == 0
+                and (embedding_summary.get("embedded", 0) + embedding_summary.get("skipped", 0)) > 0
+            )
 
-            # 9. [Step 4 - Object Matching] Automatically search and score matching posts.
-            matching_summary = matching_service.match_post_safely(db, post.id)
+            # 9. [Optional Step 4 - Object Matching] Only run if explicitly requested.
+            matching_summary = {"matches_created": 0, "matches_updated": 0}
+            if run_matching:
+                matching_summary = matching_service.match_post_safely(db, post.id)
 
             logger.info(
-                "Image %s successfully processed. %d object(s) saved (specific_mode=%s).",
+                "Image %s successfully processed. %d object(s) saved (specific_mode=%s, embedded=%d).",
                 image.id,
                 len(created_objects),
                 is_specific_extracted,
+                embedding_summary.get("embedded", 0),
             )
 
             return {
@@ -195,6 +211,7 @@ class DetectionService:
                         "bbox": o.bbox,
                         "crop_image_url": o.crop_image_url,
                         "is_primary": o.is_primary,
+                        "has_embedding": has_emb,
                     }
                     for o in created_objects
                 ],
@@ -222,27 +239,39 @@ class DetectionService:
             }
 
     def process_post_images(
-        self, post_id: uuid.UUID, force_reprocess: bool = False
+        self,
+        post_id: uuid.UUID,
+        force_reprocess: bool = False,
+        *,
+        run_matching: bool = False,
+        db: Session | None = None,
     ) -> list[dict[str, Any]]:
         """
-        Background task / worker method to process all images of a post.
-        Creates an independent session so it can run safely in FastAPI BackgroundTasks.
+        Worker method to process all images of a post up to 512D CLIP embedding.
+        Uses provided db session when called synchronously, or creates a new SessionLocal() for background tasks.
         """
-        db = SessionLocal()
+        owns_session = db is None
+        session = db if db is not None else SessionLocal()
         try:
             images = (
-                db.query(PostImage)
+                session.query(PostImage)
                 .filter(PostImage.post_id == post_id)
                 .order_by(PostImage.display_order.asc())
                 .all()
             )
             results = []
             for img in images:
-                res = self.process_single_image(db, img, force_reprocess=force_reprocess)
+                res = self.process_single_image(
+                    session,
+                    img,
+                    force_reprocess=force_reprocess,
+                    run_matching=run_matching,
+                )
                 results.append(res)
             return results
         finally:
-            db.close()
+            if owns_session:
+                session.close()
 
     def backfill_unprocessed_images(
         self,

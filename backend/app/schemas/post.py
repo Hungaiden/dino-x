@@ -1,11 +1,14 @@
 from datetime import datetime
+from typing import Any
 
-from pydantic import UUID4, BaseModel
+from pydantic import UUID4, BaseModel, ConfigDict
 
 from app.models.enums import PostStatusEnum, PostTypeEnum
 
 
 class PostResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: UUID4
     title: str
     description: str | None = None
@@ -15,6 +18,4 @@ class PostResponse(BaseModel):
     event_time: datetime | None = None
     status: PostStatusEnum
     created_at: datetime
-
-    class Config:
-        from_attributes = True
+    pipeline_results: list[dict[str, Any]] | None = None
