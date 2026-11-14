@@ -6,10 +6,16 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.ai.matching.scorer import (
-    aggregate_multi_image_scores,
+    MULTI_IMAGE_ALGORITHMS,
+    SIGNAL_COMBINATIONS,
+    VALID_MULTI_IMAGE_ALGORITHMS,
+    VALID_SIGNAL_COMBINATIONS,
     compute_category_score,
     compute_image_score,
-    compute_match_scores,
+    compute_location_score,
+    compute_multi_image_algorithms,
+    compute_signal_combinations,
+    compute_time_score,
     resolve_canonical_group,
 )
 from app.models.category import Category
@@ -60,13 +66,21 @@ def compute_ranking_metrics(
     c5 = sum(1 for r in ranks if r is not None and r <= 5)
     c10 = sum(1 for r in ranks if r is not None and r <= 10)
 
-    mrr_sum = sum((1.0 / r) for r in ranks if r is not None and r >= 1)
-    ndcg5_sum = sum((1.0 / math.log2(r + 1.0)) for r in ranks if r is not None and 1 <= r <= 5)
-    ndcg10_sum = sum((1.0 / math.log2(r + 1.0)) for r in ranks if r is not None and 1 <= r <= 10)
+    rr_sum = sum((1.0 / r) for r in ranks if r is not None and r > 0)
 
-    mean_pos = sum(positive_scores) / len(positive_scores) if positive_scores else 0.0
+    # Với chỉ 1 đáp án chuẩn duy nhất (IDCG = 1.0): DCG@K = 1 / log2(rank + 1) nếu rank <= K
+    ndcg5_sum = sum((1.0 / math.log2(r + 1)) for r in ranks if r is not None and 1 <= r <= 5)
+    ndcg10_sum = sum((1.0 / math.log2(r + 1)) for r in ranks if r is not None and 1 <= r <= 10)
+
+    mean_pos = (
+        sum(positive_scores) / len(positive_scores)
+        if positive_scores and len(positive_scores) > 0
+        else 0.0
+    )
     mean_neg = (
-        sum(hard_negative_scores) / len(hard_negative_scores) if hard_negative_scores else 0.0
+        sum(hard_negative_scores) / len(hard_negative_scores)
+        if hard_negative_scores and len(hard_negative_scores) > 0
+        else 0.0
     )
 
     return {
@@ -79,7 +93,7 @@ def compute_ranking_metrics(
         "count_at_3": c3,
         "count_at_5": c5,
         "count_at_10": c10,
-        "mrr": round(mrr_sum / total, 4),
+        "mrr": round(rr_sum / total, 4),
         "ndcg_at_5": round(ndcg5_sum / total, 4),
         "ndcg_at_10": round(ndcg10_sum / total, 4),
         "mean_positive_score": round(mean_pos, 4),
@@ -90,17 +104,39 @@ def compute_ranking_metrics(
 
 class EvaluationService:
     """
-    Đánh giá định lượng toàn diện hệ thống Matching dựa trên bảng ground_truths:
-    1. Kiểm tra độ sẵn sàng dữ liệu (Data Readiness Audit).
-    2. Đánh giá chiều Lost -> Found, chiều Found -> Lost và Trung bình 2 chiều.
-    3. Thực nghiệm Ablation Study so sánh 4 cấu hình công thức.
-    4. Phân tích chi tiết từng cặp trong ground_truths (Rank, Điểm 4 chỉ số, Đối thủ cạnh tranh).
+    Hệ thống Đánh giá Định lượng (Quantitative Evaluation & Ablation Study) trên bảng ground_truths:
+    - Nhóm A (5 thuật toán ghép đa ảnh từ vector L2 CLIP):
+      1. max_cosine
+      2. mean_embedding
+      3. topk_average
+      4. greedy_bipartite
+      5. greedy_bipartite_bonus
+    - Nhóm B (8 tổ hợp tín hiệu ghép cặp từ Image Only đến Full Model cho từng thuật toán Nhóm A):
+      1. img_only     : Image Only
+      2. img_cat      : Image + Category
+      3. img_loc      : Image + Location
+      4. img_time     : Image + Time
+      5. img_cat_loc  : Image + Category + Location
+      6. img_cat_time : Image + Category + Time
+      7. img_loc_time : Image + Location + Time
+      8. full_model   : Full Model (Image + Category + Location + Time)
     """
 
-    def evaluate_ground_truths(self, db: Session) -> dict[str, Any]:
+    def evaluate_ground_truths(
+        self,
+        db: Session,
+        *,
+        active_algorithm: str = "greedy_bipartite_bonus",
+        active_combo: str = "full_model",
+    ) -> dict[str, Any]:
+        selected_algo = (
+            active_algorithm
+            if active_algorithm in VALID_MULTI_IMAGE_ALGORITHMS
+            else "greedy_bipartite_bonus"
+        )
+        selected_combo = active_combo if active_combo in VALID_SIGNAL_COMBINATIONS else "full_model"
         gt_rows = db.query(GroundTruth).order_by(GroundTruth.created_at.asc()).all()
 
-        # Tải toàn bộ bài đăng, danh mục, detected_objects và embeddings trong 1 lần truy vấn
         all_posts = db.query(Post).all()
         posts_map: dict[uuid.UUID, Post] = {p.id: p for p in all_posts}
 
@@ -123,7 +159,6 @@ class EvaluationService:
             )
             objs_by_post.setdefault(obj.post_id, []).append((obj, vec))
 
-        # Tập bài đăng ứng viên theo từng loại (chỉ lấy các bài đã có ít nhất 1 vector CLIP)
         embedded_lost_posts: list[Post] = []
         embedded_found_posts: list[Post] = []
         for p in all_posts:
@@ -135,7 +170,7 @@ class EvaluationService:
             elif p.post_type == PostTypeEnum.found:
                 embedded_found_posts.append(p)
 
-        # Bộ nhớ đệm tính điểm giữa mọi cặp (lost_post_id, found_post_id) theo 4 cấu hình Ablation
+        # Bộ nhớ đệm tính điểm 5 thuật toán Nhóm A x 8 tổ hợp Nhóm B (40 cấu hình) giữa mọi cặp (lost_p, found_p)
         pair_cache: dict[tuple[uuid.UUID, uuid.UUID], dict[str, Any]] = {}
 
         def evaluate_pair(lost_p: Post, found_p: Post) -> dict[str, Any]:
@@ -151,23 +186,20 @@ class EvaluationService:
             f_vecs = f_primary if f_primary else [(o, v) for o, v in f_all if v is not None]
 
             if not l_vecs or not f_vecs:
+                empty_algos = {k: 0.0 for k, _ in MULTI_IMAGE_ALGORITHMS}
+                empty_combos = {ck: 0.0 for ck, _ in SIGNAL_COMBINATIONS}
+                empty_matrix = {ak: dict(empty_combos) for ak, _ in MULTI_IMAGE_ALGORITHMS}
                 empty_res = {
-                    "c1_baseline": 0.0,
-                    "c2_multi_image": 0.0,
-                    "c3_image_category": 0.0,
-                    "c4_full": 0.0,
-                    "breakdown": {
-                        "total_score": 0.0,
-                        "image_score": 0.0,
-                        "best_pair_image_score": 0.0,
-                        "matched_views_count": 0,
-                        "category_score": 0.0,
-                        "location_score": None,
-                        "time_score": None,
-                        "active_weights_sum": 0.85,
-                        "canonical_lost_group": resolve_canonical_group(None, lost_p.title),
-                        "canonical_found_group": resolve_canonical_group(None, found_p.title),
-                    },
+                    **empty_algos,
+                    "algo_scores": empty_algos,
+                    "combos_by_algo": empty_matrix,
+                    "category_score": 0.0,
+                    "location_score": None,
+                    "time_score": None,
+                    "canonical_lost_group": None,
+                    "canonical_found_group": None,
+                    "best_pair_score": 0.0,
+                    "matched_views_count": 0,
                 }
                 pair_cache[key] = empty_res
                 return empty_res
@@ -175,81 +207,90 @@ class EvaluationService:
             pair_entries = []
             for lo, lv in l_vecs:
                 for fo, fv in f_vecs:
-                    sim = compute_image_score(vec_a=lv, vec_b=fv)
-                    pair_entries.append(
-                        {
-                            "row_id": lo.id,
-                            "col_id": fo.id,
-                            "similarity": sim,
-                            "lost_obj": lo,
-                            "found_obj": fo,
-                        }
-                    )
+                    if lv is not None and fv is not None:
+                        sim = compute_image_score(vec_a=lv, vec_b=fv)
+                        pair_entries.append(
+                            {
+                                "row_id": lo.id,
+                                "col_id": fo.id,
+                                "similarity": sim,
+                                "lost_obj": lo,
+                                "found_obj": fo,
+                            }
+                        )
 
-            agg = aggregate_multi_image_scores(pair_entries)
+            vecs_a_only = [v for _, v in l_vecs if v is not None]
+            vecs_b_only = [v for _, v in f_vecs if v is not None]
+
+            agg = compute_multi_image_algorithms(
+                pair_entries,
+                vecs_a=vecs_a_only,
+                vecs_b=vecs_b_only,
+                algorithm=selected_algo,
+            )
+            algo_scores = agg["algo_scores"]
             best_entry = agg["best_entry"]
-            best_lo: DetectedObject = best_entry["lost_obj"]
-            best_fo: DetectedObject = best_entry["found_obj"]
-
-            s1_raw = float(agg["best_pair_score"])
-            img_multi = float(agg["image_score"])
+            lo_best: DetectedObject = best_entry["lost_obj"]
+            fo_best: DetectedObject = best_entry["found_obj"]
 
             cat_score = compute_category_score(
                 lost_p.category_id,
                 found_p.category_id,
-                best_lo.label,
-                best_fo.label,
+                lo_best.label,
+                fo_best.label,
                 lost_title=lost_p.title,
                 found_title=found_p.title,
             )
-
-            full_breakdown = compute_match_scores(
-                aggregated_image_score=img_multi,
-                best_pair_image_score=s1_raw,
-                matched_views_count=agg["matched_views_count"],
-                lost_category_id=lost_p.category_id,
-                found_category_id=found_p.category_id,
-                lost_label=best_lo.label,
-                found_label=best_fo.label,
-                lost_title=lost_p.title,
-                found_title=found_p.title,
-                lost_location=lost_p.location_name,
-                found_location=found_p.location_name,
-                lost_event_time=lost_p.event_time,
-                found_event_time=found_p.event_time,
+            loc_score = compute_location_score(lost_p.location_name, found_p.location_name)
+            time_score = compute_time_score(
+                lost_p.event_time or lost_p.created_at,
+                found_p.event_time or found_p.created_at,
             )
+            c_lost_grp = resolve_canonical_group(lo_best.label, lost_p.title)
+            c_found_grp = resolve_canonical_group(fo_best.label, found_p.title)
 
-            # Cấu hình 1: Baseline (Chỉ lấy max Cosine 1-1, không gộp, không lọc nhóm)
-            c1_score = s1_raw
-            # Cấu hình 2: Multi-Image (Gộp ma trận ảnh N x M)
-            c2_score = img_multi
-            # Cấu hình 3: Image + Category (Áp dụng Semantic Gate: nếu cat_score == 0 thì = 0)
-            c3_score = (0.60 * img_multi + 0.25 * cat_score) / 0.85 if cat_score > 0.0 else 0.0
-            # Cấu hình 4: Full 4 chỉ số (Áp dụng Semantic Gate)
-            c4_score = float(full_breakdown["total_score"]) if cat_score > 0.0 else 0.0
+            combos_by_algo: dict[str, dict[str, float]] = {}
+            for ak, _ in MULTI_IMAGE_ALGORITHMS:
+                combos_by_algo[ak] = compute_signal_combinations(
+                    image_score=algo_scores[ak],
+                    category_score=cat_score,
+                    location_score=loc_score,
+                    time_score=time_score,
+                    canonical_lost_group=c_lost_grp,
+                    canonical_found_group=c_found_grp,
+                )
 
             res = {
-                "c1_baseline": c1_score,
-                "c2_multi_image": c2_score,
-                "c3_image_category": c3_score,
-                "c4_full": c4_score,
-                "breakdown": full_breakdown,
+                **algo_scores,
+                "algo_scores": algo_scores,
+                "combos_by_algo": combos_by_algo,
+                "category_score": float(cat_score),
+                "location_score": float(loc_score) if loc_score is not None else None,
+                "time_score": float(time_score) if time_score is not None else None,
+                "canonical_lost_group": c_lost_grp,
+                "canonical_found_group": c_found_grp,
+                "best_pair_score": float(agg["best_pair_score"]),
+                "matched_views_count": int(agg["matched_views_count"]),
             }
             pair_cache[key] = res
             return res
 
-        # Danh sách lưu thứ hạng cho 4 cấu hình Ablation
-        ablation_keys = [
-            ("c1_baseline", "1. Baseline (Chỉ Cosine Ảnh 1-1)"),
-            ("c2_multi_image", "2. + Gộp Bài Nhiều Ảnh (Multi-Image Bipartite)"),
-            ("c3_image_category", "3. + Nhóm Đồ Vật ITEM_RULES (Image + Category)"),
-            ("c4_full", "4. Full Model Đề Xuất (Đủ 4 Chỉ Số)"),
-        ]
-
-        ranks_l2f_by_cfg: dict[str, list[int | None]] = {k: [] for k, _ in ablation_keys}
-        ranks_f2l_by_cfg: dict[str, list[int | None]] = {k: [] for k, _ in ablation_keys}
-        pos_scores_by_cfg: dict[str, list[float]] = {k: [] for k, _ in ablation_keys}
-        neg_scores_by_cfg: dict[str, list[float]] = {k: [] for k, _ in ablation_keys}
+        # Dữ liệu tích lũy cho 5 thuật toán Nhóm A x 8 tổ hợp Nhóm B (40 cấu hình)
+        ranks_l2f_matrix: dict[str, dict[str, list[int | None]]] = {
+            ak: {ck: [] for ck, _ in SIGNAL_COMBINATIONS} for ak, _ in MULTI_IMAGE_ALGORITHMS
+        }
+        ranks_f2l_matrix: dict[str, dict[str, list[int | None]]] = {
+            ak: {ck: [] for ck, _ in SIGNAL_COMBINATIONS} for ak, _ in MULTI_IMAGE_ALGORITHMS
+        }
+        pos_scores_matrix: dict[str, dict[str, list[float]]] = {
+            ak: {ck: [] for ck, _ in SIGNAL_COMBINATIONS} for ak, _ in MULTI_IMAGE_ALGORITHMS
+        }
+        neg_l2f_matrix: dict[str, dict[str, list[float]]] = {
+            ak: {ck: [] for ck, _ in SIGNAL_COMBINATIONS} for ak, _ in MULTI_IMAGE_ALGORITHMS
+        }
+        neg_f2l_matrix: dict[str, dict[str, list[float]]] = {
+            ak: {ck: [] for ck, _ in SIGNAL_COMBINATIONS} for ak, _ in MULTI_IMAGE_ALGORITHMS
+        }
 
         pair_details: list[dict[str, Any]] = []
         ready_gt_count = 0
@@ -280,7 +321,6 @@ class EvaluationService:
                             "id": str(lost_p.id),
                             "title": lost_p.title,
                             "category_name": categories_map.get(lost_p.category_id),
-                            "canonical_group": resolve_canonical_group(None, lost_p.title),
                             "location_name": lost_p.location_name,
                             "detected_count": len(l_objs),
                             "embedded_count": l_emb_count,
@@ -289,15 +329,18 @@ class EvaluationService:
                             "id": str(found_p.id),
                             "title": found_p.title,
                             "category_name": categories_map.get(found_p.category_id),
-                            "canonical_group": resolve_canonical_group(None, found_p.title),
                             "location_name": found_p.location_name,
                             "detected_count": len(f_objs),
                             "embedded_count": f_emb_count,
                         },
                         "rank_lost_to_found": None,
                         "rank_found_to_lost": None,
+                        "ranks_by_algo": {},
+                        "ranks_by_combo": {},
+                        "ranks_matrix": {},
                         "scores": None,
                         "top1_competitor": None,
+                        "top1_competitor_f2l": None,
                     }
                 )
                 continue
@@ -305,71 +348,124 @@ class EvaluationService:
             ready_gt_count += 1
             gt_eval = evaluate_pair(lost_p, found_p)
 
-            # Đánh giá chiều Lost -> Found cho từng cấu hình
             l2f_candidates_eval = [
                 (cand_f, evaluate_pair(lost_p, cand_f)) for cand_f in embedded_found_posts
             ]
-            # Đánh giá chiều Found -> Lost cho từng cấu hình
             f2l_candidates_eval = [
                 (cand_l, evaluate_pair(cand_l, found_p)) for cand_l in embedded_lost_posts
             ]
 
-            full_rank_l2f: int | None = None
-            full_rank_f2l: int | None = None
-            top1_competitor_info: dict[str, Any] | None = None
+            ranks_matrix_pair: dict[str, dict[str, dict[str, int | None]]] = {}
+            top1_comp_l2f_by_combo: dict[str, dict[str, Any] | None] = {}
+            top1_comp_f2l_by_combo: dict[str, dict[str, Any] | None] = {}
 
-            for cfg_key, _ in ablation_keys:
-                true_score = float(gt_eval[cfg_key])
-                pos_scores_by_cfg[cfg_key].append(true_score)
+            for ak, _ in MULTI_IMAGE_ALGORITHMS:
+                ranks_matrix_pair[ak] = {}
+                for ck, _ in SIGNAL_COMBINATIONS:
+                    true_sc = float(gt_eval["combos_by_algo"][ak][ck])
+                    pos_scores_matrix[ak][ck].append(true_sc)
 
-                # Chiều Lost -> Found
-                sorted_l2f = sorted(
-                    [
-                        (cand_f, ev[cfg_key])
-                        for cand_f, ev in l2f_candidates_eval
-                        if ev[cfg_key] > 0.0
-                    ],
-                    key=lambda x: (x[1], 1 if x[0].id == found_p.id else 0),
-                    reverse=True,
-                )
-                rank_l2f = next(
-                    (idx + 1 for idx, (cf, _) in enumerate(sorted_l2f) if cf.id == found_p.id),
-                    None,
-                )
-                ranks_l2f_by_cfg[cfg_key].append(rank_l2f)
+                    # Chiều Lost -> Found
+                    sorted_l2f = sorted(
+                        [
+                            (
+                                cand_f,
+                                ev["combos_by_algo"][ak][ck],
+                                ev["algo_scores"][ak],
+                            )
+                            for cand_f, ev in l2f_candidates_eval
+                            if ev["combos_by_algo"][ak][ck] > 0.0
+                        ],
+                        key=lambda x: (x[1], x[2], 1 if x[0].id == found_p.id else 0),
+                        reverse=True,
+                    )
+                    rk_l2f = next(
+                        (
+                            idx + 1
+                            for idx, (cf, _, _) in enumerate(sorted_l2f)
+                            if cf.id == found_p.id
+                        ),
+                        None,
+                    )
+                    ranks_l2f_matrix[ak][ck].append(rk_l2f)
 
-                neg_l2f = [sc for cf, sc in sorted_l2f if cf.id != found_p.id]
-                if neg_l2f:
-                    neg_scores_by_cfg[cfg_key].append(neg_l2f[0])
+                    neg_l2f = [sc for cf, sc, _ in sorted_l2f if cf.id != found_p.id]
+                    if neg_l2f:
+                        neg_l2f_matrix[ak][ck].append(neg_l2f[0])
 
-                # Chiều Found -> Lost
-                sorted_f2l = sorted(
-                    [
-                        (cand_l, ev[cfg_key])
-                        for cand_l, ev in f2l_candidates_eval
-                        if ev[cfg_key] > 0.0
-                    ],
-                    key=lambda x: (x[1], 1 if x[0].id == lost_p.id else 0),
-                    reverse=True,
-                )
-                rank_f2l = next(
-                    (idx + 1 for idx, (cl, _) in enumerate(sorted_f2l) if cl.id == lost_p.id),
-                    None,
-                )
-                ranks_f2l_by_cfg[cfg_key].append(rank_f2l)
+                    # Chiều Found -> Lost
+                    sorted_f2l = sorted(
+                        [
+                            (
+                                cand_l,
+                                ev["combos_by_algo"][ak][ck],
+                                ev["algo_scores"][ak],
+                            )
+                            for cand_l, ev in f2l_candidates_eval
+                            if ev["combos_by_algo"][ak][ck] > 0.0
+                        ],
+                        key=lambda x: (x[1], x[2], 1 if x[0].id == lost_p.id else 0),
+                        reverse=True,
+                    )
+                    rk_f2l = next(
+                        (
+                            idx + 1
+                            for idx, (cl, _, _) in enumerate(sorted_f2l)
+                            if cl.id == lost_p.id
+                        ),
+                        None,
+                    )
+                    ranks_f2l_matrix[ak][ck].append(rk_f2l)
 
-                if cfg_key == "c4_full":
-                    full_rank_l2f = rank_l2f
-                    full_rank_f2l = rank_f2l
-                    if sorted_l2f and sorted_l2f[0][0].id != found_p.id:
-                        comp_post, comp_score = sorted_l2f[0]
-                        top1_competitor_info = {
-                            "id": str(comp_post.id),
-                            "title": comp_post.title,
-                            "score": round(float(comp_score), 4),
-                        }
+                    neg_f2l = [sc for cl, sc, _ in sorted_f2l if cl.id != lost_p.id]
+                    if neg_f2l:
+                        neg_f2l_matrix[ak][ck].append(neg_f2l[0])
 
-            bd = gt_eval["breakdown"]
+                    ranks_matrix_pair[ak][ck] = {
+                        "lost_to_found": rk_l2f,
+                        "found_to_lost": rk_f2l,
+                    }
+
+                    if ak == selected_algo:
+                        if sorted_l2f and sorted_l2f[0][0].id != found_p.id:
+                            comp_p, comp_sc, _ = sorted_l2f[0]
+                            top1_comp_l2f_by_combo[ck] = {
+                                "id": str(comp_p.id),
+                                "title": comp_p.title,
+                                "score": round(float(comp_sc), 4),
+                            }
+                        else:
+                            top1_comp_l2f_by_combo[ck] = None
+
+                        if sorted_f2l and sorted_f2l[0][0].id != lost_p.id:
+                            comp_lp, comp_lsc, _ = sorted_f2l[0]
+                            top1_comp_f2l_by_combo[ck] = {
+                                "id": str(comp_lp.id),
+                                "title": comp_lp.title,
+                                "score": round(float(comp_lsc), 4),
+                            }
+                        else:
+                            top1_comp_f2l_by_combo[ck] = None
+
+            ranks_by_algo_pure = {
+                ak: ranks_matrix_pair[ak]["img_only"] for ak, _ in MULTI_IMAGE_ALGORITHMS
+            }
+            ranks_by_combo_selected = ranks_matrix_pair[selected_algo]
+
+            active_rank_l2f = ranks_matrix_pair[selected_algo][selected_combo]["lost_to_found"]
+            active_rank_f2l = ranks_matrix_pair[selected_algo][selected_combo]["found_to_lost"]
+            active_total_score = float(gt_eval["combos_by_algo"][selected_algo][selected_combo])
+            active_image_score = float(gt_eval["algo_scores"][selected_algo])
+
+            algo_scores_rounded = {k: round(float(v), 4) for k, v in gt_eval["algo_scores"].items()}
+            combo_scores_rounded = {
+                ck: round(float(v), 4) for ck, v in gt_eval["combos_by_algo"][selected_algo].items()
+            }
+            matrix_scores_rounded = {
+                ak: {ck: round(float(v), 4) for ck, v in gt_eval["combos_by_algo"][ak].items()}
+                for ak, _ in MULTI_IMAGE_ALGORITHMS
+            }
+
             pair_details.append(
                 {
                     "ground_truth_id": str(gt.id),
@@ -379,7 +475,7 @@ class EvaluationService:
                         "id": str(lost_p.id),
                         "title": lost_p.title,
                         "category_name": categories_map.get(lost_p.category_id),
-                        "canonical_group": bd["canonical_lost_group"],
+                        "canonical_group": gt_eval["canonical_lost_group"],
                         "location_name": lost_p.location_name,
                         "detected_count": len(l_objs),
                         "embedded_count": l_emb_count,
@@ -388,63 +484,137 @@ class EvaluationService:
                         "id": str(found_p.id),
                         "title": found_p.title,
                         "category_name": categories_map.get(found_p.category_id),
-                        "canonical_group": bd["canonical_found_group"],
+                        "canonical_group": gt_eval["canonical_found_group"],
                         "location_name": found_p.location_name,
                         "detected_count": len(f_objs),
                         "embedded_count": f_emb_count,
                     },
-                    "rank_lost_to_found": full_rank_l2f,
-                    "rank_found_to_lost": full_rank_f2l,
+                    "rank_lost_to_found": active_rank_l2f,
+                    "rank_found_to_lost": active_rank_f2l,
+                    "ranks_by_algo": ranks_by_algo_pure,
+                    "ranks_by_combo": ranks_by_combo_selected,
+                    "ranks_matrix": ranks_matrix_pair,
                     "scores": {
-                        "total_score": round(float(bd["total_score"]), 4),
-                        "image_score": round(float(bd["image_score"]), 4),
-                        "best_pair_image_score": round(float(bd["best_pair_image_score"]), 4),
-                        "matched_views_count": int(bd["matched_views_count"]),
-                        "category_score": round(float(bd["category_score"]), 4),
-                        "location_score": round(float(bd["location_score"]), 4)
-                        if bd["location_score"] is not None
-                        else None,
-                        "time_score": round(float(bd["time_score"]), 4)
-                        if bd["time_score"] is not None
-                        else None,
-                        "active_weights_sum": bd["active_weights_sum"],
-                        "canonical_lost_group": bd["canonical_lost_group"],
-                        "canonical_found_group": bd["canonical_found_group"],
+                        "total_score": round(active_total_score, 4),
+                        "image_score": round(active_image_score, 4),
+                        "category_score": round(float(gt_eval["category_score"]), 4),
+                        "location_score": (
+                            round(float(gt_eval["location_score"]), 4)
+                            if gt_eval["location_score"] is not None
+                            else None
+                        ),
+                        "time_score": (
+                            round(float(gt_eval["time_score"]), 4)
+                            if gt_eval["time_score"] is not None
+                            else None
+                        ),
+                        "selected_algorithm": selected_algo,
+                        "selected_combo": selected_combo,
+                        "algo_scores": algo_scores_rounded,
+                        "combo_scores": combo_scores_rounded,
+                        "matrix_scores": matrix_scores_rounded,
+                        "best_pair_image_score": round(float(gt_eval["best_pair_score"]), 4),
+                        "matched_views_count": int(gt_eval["matched_views_count"]),
                     },
-                    "top1_competitor": top1_competitor_info,
+                    "top1_competitor": top1_comp_l2f_by_combo.get(selected_combo),
+                    "top1_competitor_f2l": top1_comp_f2l_by_combo.get(selected_combo),
+                    "top1_competitor_by_combo": top1_comp_l2f_by_combo,
+                    "top1_competitor_f2l_by_combo": top1_comp_f2l_by_combo,
                 }
             )
 
-        # Tổng hợp bảng Ablation Study (Chiều chính Lost -> Found và Trung bình 2 chiều)
+        # 1. Tổng hợp Bảng Nhóm A (5 thuật toán ghép đa ảnh thuần thị giác: img_only)
         ablation_table = []
-        for cfg_key, cfg_label in ablation_keys:
+        for ak, alabel in MULTI_IMAGE_ALGORITHMS:
             m_l2f = compute_ranking_metrics(
-                ranks_l2f_by_cfg[cfg_key],
-                positive_scores=pos_scores_by_cfg[cfg_key],
-                hard_negative_scores=neg_scores_by_cfg[cfg_key],
+                ranks_l2f_matrix[ak]["img_only"],
+                positive_scores=pos_scores_matrix[ak]["img_only"],
+                hard_negative_scores=neg_l2f_matrix[ak]["img_only"],
             )
             m_f2l = compute_ranking_metrics(
-                ranks_f2l_by_cfg[cfg_key],
-                positive_scores=pos_scores_by_cfg[cfg_key],
-                hard_negative_scores=neg_scores_by_cfg[cfg_key],
+                ranks_f2l_matrix[ak]["img_only"],
+                positive_scores=pos_scores_matrix[ak]["img_only"],
+                hard_negative_scores=neg_f2l_matrix[ak]["img_only"],
             )
             m_combined = compute_ranking_metrics(
-                ranks_l2f_by_cfg[cfg_key] + ranks_f2l_by_cfg[cfg_key],
-                positive_scores=pos_scores_by_cfg[cfg_key],
-                hard_negative_scores=neg_scores_by_cfg[cfg_key],
+                ranks_l2f_matrix[ak]["img_only"] + ranks_f2l_matrix[ak]["img_only"],
+                positive_scores=pos_scores_matrix[ak]["img_only"] * 2,
+                hard_negative_scores=neg_l2f_matrix[ak]["img_only"]
+                + neg_f2l_matrix[ak]["img_only"],
             )
             ablation_table.append(
                 {
-                    "config_key": cfg_key,
-                    "config_name": cfg_label,
+                    "config_key": ak,
+                    "config_name": alabel,
                     "lost_to_found": m_l2f,
                     "found_to_lost": m_f2l,
                     "bidirectional": m_combined,
                 }
             )
 
-        # Kết quả của mô hình đề xuất đầy đủ (c4_full)
-        full_entry = ablation_table[-1]
+        best_algo_row = max(
+            ablation_table,
+            key=lambda row: (
+                row["bidirectional"]["mrr"],
+                row["bidirectional"]["hit_at_1"],
+                row["bidirectional"]["hit_at_3"],
+                row["bidirectional"]["ndcg_at_5"],
+                row["bidirectional"]["score_gap"],
+            ),
+        )
+        for row in ablation_table:
+            row["is_best"] = row["config_key"] == best_algo_row["config_key"]
+
+        # 2. Tổng hợp Bảng Nhóm B (8 tổ hợp tín hiệu cho TỪNG thuật toán trong 5 thuật toán Nhóm A)
+        group_b_by_algorithm: dict[str, list[dict[str, Any]]] = {}
+        for ak, _ in MULTI_IMAGE_ALGORITHMS:
+            combo_rows = []
+            for ck, clabel in SIGNAL_COMBINATIONS:
+                m_l2f = compute_ranking_metrics(
+                    ranks_l2f_matrix[ak][ck],
+                    positive_scores=pos_scores_matrix[ak][ck],
+                    hard_negative_scores=neg_l2f_matrix[ak][ck],
+                )
+                m_f2l = compute_ranking_metrics(
+                    ranks_f2l_matrix[ak][ck],
+                    positive_scores=pos_scores_matrix[ak][ck],
+                    hard_negative_scores=neg_f2l_matrix[ak][ck],
+                )
+                m_combined = compute_ranking_metrics(
+                    ranks_l2f_matrix[ak][ck] + ranks_f2l_matrix[ak][ck],
+                    positive_scores=pos_scores_matrix[ak][ck] * 2,
+                    hard_negative_scores=neg_l2f_matrix[ak][ck] + neg_f2l_matrix[ak][ck],
+                )
+                combo_rows.append(
+                    {
+                        "combo_key": ck,
+                        "combo_name": clabel,
+                        "lost_to_found": m_l2f,
+                        "found_to_lost": m_f2l,
+                        "bidirectional": m_combined,
+                    }
+                )
+
+            best_combo_row = max(
+                combo_rows,
+                key=lambda r: (
+                    r["bidirectional"]["mrr"],
+                    r["bidirectional"]["hit_at_1"],
+                    r["bidirectional"]["hit_at_3"],
+                    r["bidirectional"]["ndcg_at_5"],
+                    r["bidirectional"]["score_gap"],
+                ),
+            )
+            for r in combo_rows:
+                r["is_best"] = r["combo_key"] == best_combo_row["combo_key"]
+
+            group_b_by_algorithm[ak] = combo_rows
+
+        active_group_b_table = group_b_by_algorithm[selected_algo]
+        active_combo_entry = next(
+            (r for r in active_group_b_table if r["combo_key"] == selected_combo),
+            active_group_b_table[-1],
+        )
 
         return {
             "summary": {
@@ -453,11 +623,17 @@ class EvaluationService:
                 "missing_data_pairs": missing_data_gt_count,
                 "candidate_lost_posts_pool": len(embedded_lost_posts),
                 "candidate_found_posts_pool": len(embedded_found_posts),
+                "active_algorithm": selected_algo,
+                "active_combo": selected_combo,
+                "best_algorithm_key": best_algo_row["config_key"],
+                "best_algorithm_name": best_algo_row["config_name"],
             },
-            "metrics_lost_to_found": full_entry["lost_to_found"],
-            "metrics_found_to_lost": full_entry["found_to_lost"],
-            "metrics_bidirectional": full_entry["bidirectional"],
+            "metrics_lost_to_found": active_combo_entry["lost_to_found"],
+            "metrics_found_to_lost": active_combo_entry["found_to_lost"],
+            "metrics_bidirectional": active_combo_entry["bidirectional"],
             "ablation_study": ablation_table,
+            "group_b_study": active_group_b_table,
+            "group_b_by_algorithm": group_b_by_algorithm,
             "pair_details": pair_details,
         }
 

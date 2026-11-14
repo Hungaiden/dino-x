@@ -2,41 +2,57 @@ import logging
 import uuid
 from typing import Any
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.ai.matching.scorer import (
-    WEIGHT_CATEGORY,
-    WEIGHT_IMAGE,
-    WEIGHT_LOCATION,
-    WEIGHT_TIME,
-    aggregate_multi_image_scores,
+    VALID_MULTI_IMAGE_ALGORITHMS,
     compute_image_score,
-    compute_location_score,
-    compute_match_scores,
-    compute_time_score,
-    resolve_canonical_group,
+    compute_multi_image_algorithms,
 )
 from app.models.category import Category
 from app.models.detected_object import DetectedObject
 from app.models.enums import MatchStatusEnum, PostStatusEnum, PostTypeEnum
+from app.models.match_result import MatchResult
 from app.models.object_embedding import ObjectEmbedding
 from app.models.post import Post
 from app.models.post_image import PostImage
 from app.repositories.detected_object_repo import detected_object_repo
 from app.repositories.match_result_repo import match_result_repo
-from app.repositories.object_embedding_repo import object_embedding_repo
 
 logger = logging.getLogger(__name__)
 
 
 class MatchingService:
     """
-    Bước 4 của pipeline (v2):
-    - Tìm kiếm tương đồng vector (pgvector) giữa bài đăng Lost và Found.
-    - Gom ứng viên theo cấp Bài đăng (Post-Level Multi-Image Bipartite Aggregation: Chọn Max s1 + Gạch Hàng/Cột).
-    - Chấm điểm 4 chỉ số (image_score, category_score theo 24 nhóm ITEM_RULES, location_score, time_score).
-    - Chặn ghép chéo khác nhóm đồ vật (category_score == 0.0) và lưu khử trùng lặp 1 dòng / cặp bài đăng.
+    Bước 4 của pipeline (Ngay sau bước trích xuất vector CLIP 512D và chuẩn hóa L2):
+    - So sánh trực tiếp tập vector đã chuẩn hóa L2 của bài đăng Lost (N ảnh) và Found (M ảnh).
+    - Hỗ trợ thử nghiệm và đối sánh 5 thuật toán ghép đa ảnh (Nhóm A):
+      1. max_cosine (Max Cosine 1-1)
+      2. mean_embedding (Mean Embedding / Centroid Cosine)
+      3. topk_average (Top-K Average)
+      4. greedy_bipartite (Greedy Bipartite - Trung bình các cặp độc lập)
+      5. greedy_bipartite_bonus (Greedy Bipartite có Consensus Bonus)
+    - Ở giai đoạn này: total_score = image_score (thuần thị giác từ vector L2 CLIP, chưa trộn Category/Location/Time).
     """
+
+    def _get_post_embedded_objects(
+        self,
+        db: Session,
+        post_id: uuid.UUID,
+    ) -> list[tuple[DetectedObject, list[float]]]:
+        rows = (
+            db.query(DetectedObject, ObjectEmbedding)
+            .join(ObjectEmbedding, ObjectEmbedding.object_id == DetectedObject.id)
+            .filter(
+                DetectedObject.post_id == post_id,
+                ObjectEmbedding.image_embedding.isnot(None),
+            )
+            .all()
+        )
+        all_pairs = [(obj, [float(x) for x in emb.image_embedding]) for obj, emb in rows]
+        primary_pairs = [(obj, vec) for obj, vec in all_pairs if obj.is_primary]
+        return primary_pairs if primary_pairs else all_pairs
 
     def match_post(
         self,
@@ -44,67 +60,91 @@ class MatchingService:
         post_id: uuid.UUID,
         *,
         top_k: int = 10,
-        min_score: float = 0.45,
+        min_score: float = 0.30,
+        algorithm: str = "greedy_bipartite_bonus",
     ) -> dict[str, Any]:
         post = db.query(Post).filter(Post.id == post_id).first()
         if post is None:
             raise LookupError(f"Post {post_id} not found.")
 
+        selected_algo = (
+            algorithm if algorithm in VALID_MULTI_IMAGE_ALGORITHMS else "greedy_bipartite_bonus"
+        )
         target_post_type = (
             PostTypeEnum.found if post.post_type == PostTypeEnum.lost else PostTypeEnum.lost
         )
 
         all_objects = detected_object_repo.get_by_post_id(db, post.id)
-        primary_objects = [o for o in all_objects if o.is_primary]
-        source_objects = primary_objects if primary_objects else all_objects
+        src_objs_vecs = self._get_post_embedded_objects(db, post.id)
+        embedded_source_count = len(src_objs_vecs)
 
-        # Bước 1: Thu thập các cặp (src_obj, cand_obj) và gom nhóm theo bài đăng ứng viên cand_post.id
-        candidates_by_post: dict[uuid.UUID, dict[str, Any]] = {}
-        embedded_source_count = 0
+        if not src_objs_vecs:
+            return {
+                "post_id": str(post.id),
+                "post_type": post.post_type,
+                "algorithm": selected_algo,
+                "source_objects_total": len(all_objects),
+                "source_objects_embedded": 0,
+                "matches_created": 0,
+                "matches_updated": 0,
+            }
 
-        for src_obj in source_objects:
-            emb_record = object_embedding_repo.get_by_object_id(db, src_obj.id)
-            if emb_record is None or emb_record.image_embedding is None:
-                continue
+        # Bước 1: Lấy tất cả bài đăng đối ứng đang active có vector L2 CLIP trong 1 query
+        cand_rows = (
+            db.query(DetectedObject, Post, ObjectEmbedding)
+            .join(Post, Post.id == DetectedObject.post_id)
+            .join(ObjectEmbedding, ObjectEmbedding.object_id == DetectedObject.id)
+            .filter(
+                Post.post_type == target_post_type,
+                Post.status == PostStatusEnum.active,
+                Post.id != post.id,
+                ObjectEmbedding.image_embedding.isnot(None),
+            )
+            .all()
+        )
 
-            embedded_source_count += 1
-            query_vec = [float(x) for x in emb_record.image_embedding]
-
-            candidates = match_result_repo.search_similar_candidates(
-                db,
-                query_embedding=query_vec,
-                target_post_type=target_post_type,
-                exclude_post_id=post.id,
-                limit=max(top_k * 4, 40),
+        cand_posts_map: dict[uuid.UUID, Post] = {}
+        cand_objs_by_post: dict[uuid.UUID, list[tuple[DetectedObject, list[float]]]] = {}
+        for c_obj, c_post, c_emb in cand_rows:
+            cand_posts_map[c_post.id] = c_post
+            cand_objs_by_post.setdefault(c_post.id, []).append(
+                (c_obj, [float(x) for x in c_emb.image_embedding])
             )
 
-            for cand_obj, cand_post, cosine_dist in candidates:
-                pair_sim = compute_image_score(cosine_distance=cosine_dist)
-                bucket = candidates_by_post.setdefault(
-                    cand_post.id,
-                    {
-                        "cand_post": cand_post,
-                        "pair_entries": [],
-                    },
-                )
-                bucket["pair_entries"].append(
-                    {
-                        "row_id": src_obj.id,
-                        "col_id": cand_obj.id,
-                        "similarity": pair_sim,
-                        "src_obj": src_obj,
-                        "cand_obj": cand_obj,
-                    }
-                )
-
-        # Bước 2: Với mỗi bài đăng ứng viên, gộp ma trận N x M ảnh và chấm điểm 4 tiêu chí
+        # Bước 2: Tính ma trận N x M từ các vector L2 và chạy thuật toán Nhóm A được chọn
+        src_vecs_only = [v for _, v in src_objs_vecs]
         scored_post_candidates: list[
             tuple[Post, DetectedObject, DetectedObject, dict[str, Any]]
         ] = []
 
-        for bucket in candidates_by_post.values():
-            cand_post: Post = bucket["cand_post"]
-            agg = aggregate_multi_image_scores(bucket["pair_entries"])
+        for cand_post_id, cand_post in cand_posts_map.items():
+            c_all = cand_objs_by_post.get(cand_post_id, [])
+            c_primary = [(o, v) for o, v in c_all if o.is_primary]
+            cand_objs_vecs = c_primary if c_primary else c_all
+            if not cand_objs_vecs:
+                continue
+
+            cand_vecs_only = [v for _, v in cand_objs_vecs]
+            pair_entries = []
+            for s_obj, s_vec in src_objs_vecs:
+                for c_obj, c_vec in cand_objs_vecs:
+                    sim = compute_image_score(vec_a=s_vec, vec_b=c_vec)
+                    pair_entries.append(
+                        {
+                            "row_id": s_obj.id,
+                            "col_id": c_obj.id,
+                            "similarity": sim,
+                            "src_obj": s_obj,
+                            "cand_obj": c_obj,
+                        }
+                    )
+
+            agg = compute_multi_image_algorithms(
+                pair_entries,
+                vecs_a=src_vecs_only,
+                vecs_b=cand_vecs_only,
+                algorithm=selected_algo,
+            )
             best_entry = agg["best_entry"]
             if best_entry is None:
                 continue
@@ -113,37 +153,42 @@ class MatchingService:
             best_cand_obj: DetectedObject = best_entry["cand_obj"]
 
             if post.post_type == PostTypeEnum.lost:
-                lost_post, found_post = post, cand_post
                 lost_obj, found_obj = best_src_obj, best_cand_obj
             else:
-                lost_post, found_post = cand_post, post
                 lost_obj, found_obj = best_cand_obj, best_src_obj
 
-            scores = compute_match_scores(
-                aggregated_image_score=agg["image_score"],
-                best_pair_image_score=agg["best_pair_score"],
-                matched_views_count=agg["matched_views_count"],
-                lost_category_id=lost_post.category_id,
-                found_category_id=found_post.category_id,
-                lost_label=lost_obj.label,
-                found_label=found_obj.label,
-                lost_title=lost_post.title,
-                found_title=found_post.title,
-                lost_location=lost_post.location_name,
-                found_location=found_post.location_name,
-                lost_event_time=lost_post.event_time,
-                found_event_time=found_post.event_time,
-            )
+            img_score = float(agg["image_score"])
+            if img_score >= min_score:
+                scored_post_candidates.append(
+                    (
+                        cand_post,
+                        lost_obj,
+                        found_obj,
+                        {
+                            "total_score": img_score,
+                            "image_score": img_score,
+                            "algo_scores": agg["algo_scores"],
+                        },
+                    )
+                )
 
-            # Chốt chặn ngữ nghĩa (Semantic Gate): Loại bỏ ngay nếu khác loại đồ vật (category_score == 0.0)
-            if scores["category_score"] <= 0.0:
-                continue
-
-            if scores["total_score"] >= min_score:
-                scored_post_candidates.append((cand_post, lost_obj, found_obj, scores))
-
-        # Bước 3: Sắp xếp giảm dần theo total_score và lưu Top-K bài viết đối ứng
+        # Bước 3: Sắp xếp giảm dần theo điểm của thuật toán được chọn và lưu Top-K trong 1 batch
         scored_post_candidates.sort(key=lambda item: item[3]["total_score"], reverse=True)
+
+        existing_rows = (
+            db.query(MatchResult)
+            .filter(
+                or_(
+                    MatchResult.lost_post_id == post.id,
+                    MatchResult.found_post_id == post.id,
+                )
+            )
+            .all()
+        )
+        existing_by_pair: dict[tuple[uuid.UUID, uuid.UUID], list[MatchResult]] = {}
+        for r in existing_rows:
+            if r.lost_post_id and r.found_post_id:
+                existing_by_pair.setdefault((r.lost_post_id, r.found_post_id), []).append(r)
 
         created_count = 0
         updated_count = 0
@@ -155,30 +200,44 @@ class MatchingService:
             else:
                 lost_post_id, found_post_id = cand_post.id, post.id
 
-            record, is_new = match_result_repo.upsert_match_result(
-                db,
-                lost_post_id=lost_post_id,
-                found_post_id=found_post_id,
-                lost_object_id=lost_obj.id,
-                found_object_id=found_obj.id,
-                total_score=scores["total_score"],
-                image_score=scores["image_score"],
-                category_score=scores["category_score"],
-            )
-            kept_match_ids.add(record.id)
-            if is_new:
-                created_count += 1
-            else:
+            pair_key = (lost_post_id, found_post_id)
+            existing_list = existing_by_pair.get(pair_key, [])
+            if existing_list:
+                existing_list.sort(key=lambda r: 0 if r.status != MatchStatusEnum.pending else 1)
+                primary_rec = existing_list[0]
+                for extra in existing_list[1:]:
+                    db.delete(extra)
+                primary_rec.lost_object_id = lost_obj.id
+                primary_rec.found_object_id = found_obj.id
+                primary_rec.total_score = scores["total_score"]
+                primary_rec.image_score = scores["image_score"]
+                primary_rec.category_score = 0.0
+                kept_match_ids.add(primary_rec.id)
                 updated_count += 1
+            else:
+                new_rec = MatchResult(
+                    lost_post_id=lost_post_id,
+                    found_post_id=found_post_id,
+                    lost_object_id=lost_obj.id,
+                    found_object_id=found_obj.id,
+                    total_score=scores["total_score"],
+                    image_score=scores["image_score"],
+                    category_score=0.0,
+                    status=MatchStatusEnum.pending,
+                )
+                db.add(new_rec)
+                created_count += 1
 
-        # Dọn dẹp các bản ghi pending cũ không còn hợp lệ của bài đăng này
-        match_result_repo.delete_stale_pending_for_post(db, post.id, keep_match_ids=kept_match_ids)
+        for rec in existing_rows:
+            if rec.status == MatchStatusEnum.pending and rec.id not in kept_match_ids:
+                db.delete(rec)
 
         db.commit()
         return {
             "post_id": str(post.id),
             "post_type": post.post_type,
-            "source_objects_total": len(source_objects),
+            "algorithm": selected_algo,
+            "source_objects_total": len(all_objects),
             "source_objects_embedded": embedded_source_count,
             "matches_created": created_count,
             "matches_updated": updated_count,
@@ -190,16 +249,20 @@ class MatchingService:
         post_id: uuid.UUID,
         *,
         top_k: int = 10,
-        min_score: float = 0.45,
+        min_score: float = 0.30,
+        algorithm: str = "greedy_bipartite_bonus",
     ) -> dict[str, Any]:
         try:
-            return self.match_post(db, post_id, top_k=top_k, min_score=min_score)
+            return self.match_post(
+                db, post_id, top_k=top_k, min_score=min_score, algorithm=algorithm
+            )
         except Exception as err:
             db.rollback()
             logger.error("Failed to match post %s: %s", post_id, err)
             return {
                 "post_id": str(post_id),
                 "post_type": "unknown",
+                "algorithm": algorithm,
                 "source_objects_total": 0,
                 "source_objects_embedded": 0,
                 "matches_created": 0,
@@ -212,33 +275,152 @@ class MatchingService:
         *,
         limit_posts: int = 200,
         top_k: int = 10,
-        min_score: float = 0.45,
-    ) -> dict[str, int]:
-        post_ids_rows = (
-            db.query(DetectedObject.post_id)
-            .join(ObjectEmbedding, ObjectEmbedding.object_id == DetectedObject.id)
+        min_score: float = 0.30,
+        algorithm: str = "greedy_bipartite_bonus",
+    ) -> dict[str, Any]:
+        """
+        Tối ưu hóa Batch In-Memory: Tải toàn bộ bài đăng active + vector L2 CLIP trong 1 truy vấn,
+        tính toán điểm theo thuật toán Nhóm A được chọn và đồng bộ vào bảng match_results trong 1 transaction.
+        """
+        selected_algo = (
+            algorithm if algorithm in VALID_MULTI_IMAGE_ALGORITHMS else "greedy_bipartite_bonus"
+        )
+
+        rows = (
+            db.query(DetectedObject, Post, ObjectEmbedding)
             .join(Post, Post.id == DetectedObject.post_id)
+            .join(ObjectEmbedding, ObjectEmbedding.object_id == DetectedObject.id)
             .filter(
                 Post.status == PostStatusEnum.active,
                 ObjectEmbedding.image_embedding.isnot(None),
             )
-            .distinct()
-            .limit(limit_posts)
             .all()
         )
 
-        posts_processed = 0
+        posts_map: dict[uuid.UUID, Post] = {}
+        objs_by_post: dict[uuid.UUID, list[tuple[DetectedObject, list[float]]]] = {}
+        for obj, post, emb in rows:
+            posts_map[post.id] = post
+            objs_by_post.setdefault(post.id, []).append(
+                (obj, [float(x) for x in emb.image_embedding])
+            )
+
+        lost_posts = [p for p in posts_map.values() if p.post_type == PostTypeEnum.lost]
+        found_posts = [p for p in posts_map.values() if p.post_type == PostTypeEnum.found]
+
+        # Tải sẵn toàn bộ MatchResult hiện có để upsert nhanh trong bộ nhớ
+        existing_all = db.query(MatchResult).all()
+        existing_by_pair: dict[tuple[uuid.UUID, uuid.UUID], list[MatchResult]] = {}
+        for r in existing_all:
+            if r.lost_post_id and r.found_post_id:
+                existing_by_pair.setdefault((r.lost_post_id, r.found_post_id), []).append(r)
+
+        # Tính điểm cho mọi cặp (lost_post, found_post)
+        pair_eval_cache: dict[tuple[uuid.UUID, uuid.UUID], dict[str, Any]] = {}
+        for lp in lost_posts:
+            l_all = objs_by_post.get(lp.id, [])
+            l_prim = [(o, v) for o, v in l_all if o.is_primary]
+            l_vecs = l_prim if l_prim else l_all
+            l_vecs_only = [v for _, v in l_vecs]
+
+            for fp in found_posts:
+                f_all = objs_by_post.get(fp.id, [])
+                f_prim = [(o, v) for o, v in f_all if o.is_primary]
+                f_vecs = f_prim if f_prim else f_all
+                f_vecs_only = [v for _, v in f_vecs]
+
+                pair_entries = []
+                for lo, lv in l_vecs:
+                    for fo, fv in f_vecs:
+                        sim = compute_image_score(vec_a=lv, vec_b=fv)
+                        pair_entries.append(
+                            {
+                                "row_id": lo.id,
+                                "col_id": fo.id,
+                                "similarity": sim,
+                                "lost_obj": lo,
+                                "found_obj": fo,
+                            }
+                        )
+                agg = compute_multi_image_algorithms(
+                    pair_entries,
+                    vecs_a=l_vecs_only,
+                    vecs_b=f_vecs_only,
+                    algorithm=selected_algo,
+                )
+                if agg["best_entry"] is not None:
+                    pair_eval_cache[(lp.id, fp.id)] = agg
+
+        # Chọn các cặp nằm trong Top-K của mỗi bài Lost hoặc mỗi bài Found
+        selected_pairs: set[tuple[uuid.UUID, uuid.UUID]] = set()
+        for lp in lost_posts[:limit_posts]:
+            cands = [
+                (fp.id, pair_eval_cache[(lp.id, fp.id)]["image_score"])
+                for fp in found_posts
+                if (lp.id, fp.id) in pair_eval_cache
+                and pair_eval_cache[(lp.id, fp.id)]["image_score"] >= min_score
+            ]
+            cands.sort(key=lambda x: x[1], reverse=True)
+            for fp_id, _ in cands[:top_k]:
+                selected_pairs.add((lp.id, fp_id))
+
+        for fp in found_posts[:limit_posts]:
+            cands = [
+                (lp.id, pair_eval_cache[(lp.id, fp.id)]["image_score"])
+                for lp in lost_posts
+                if (lp.id, fp.id) in pair_eval_cache
+                and pair_eval_cache[(lp.id, fp.id)]["image_score"] >= min_score
+            ]
+            cands.sort(key=lambda x: x[1], reverse=True)
+            for lp_id, _ in cands[:top_k]:
+                selected_pairs.add((lp_id, fp.id))
+
         total_created = 0
         total_updated = 0
+        kept_ids: set[uuid.UUID] = set()
 
-        for (p_id,) in post_ids_rows:
-            summary = self.match_post_safely(db, p_id, top_k=top_k, min_score=min_score)
-            posts_processed += 1
-            total_created += summary.get("matches_created", 0)
-            total_updated += summary.get("matches_updated", 0)
+        for lp_id, fp_id in selected_pairs:
+            agg = pair_eval_cache[(lp_id, fp_id)]
+            best_entry = agg["best_entry"]
+            lost_obj: DetectedObject = best_entry["lost_obj"]
+            found_obj: DetectedObject = best_entry["found_obj"]
+            score_val = float(agg["image_score"])
 
+            existing_list = existing_by_pair.get((lp_id, fp_id), [])
+            if existing_list:
+                existing_list.sort(key=lambda r: 0 if r.status != MatchStatusEnum.pending else 1)
+                primary_rec = existing_list[0]
+                for extra in existing_list[1:]:
+                    db.delete(extra)
+                primary_rec.lost_object_id = lost_obj.id
+                primary_rec.found_object_id = found_obj.id
+                primary_rec.total_score = score_val
+                primary_rec.image_score = score_val
+                primary_rec.category_score = 0.0
+                kept_ids.add(primary_rec.id)
+                total_updated += 1
+            else:
+                new_rec = MatchResult(
+                    lost_post_id=lp_id,
+                    found_post_id=fp_id,
+                    lost_object_id=lost_obj.id,
+                    found_object_id=found_obj.id,
+                    total_score=score_val,
+                    image_score=score_val,
+                    category_score=0.0,
+                    status=MatchStatusEnum.pending,
+                )
+                db.add(new_rec)
+                total_created += 1
+
+        # Xóa các bản ghi pending cũ không còn nằm trong selected_pairs
+        for rec in existing_all:
+            if rec.status == MatchStatusEnum.pending and rec.id not in kept_ids:
+                db.delete(rec)
+
+        db.commit()
         return {
-            "posts_processed": posts_processed,
+            "posts_processed": min(len(posts_map), limit_posts),
             "matches_created": total_created,
             "matches_updated": total_updated,
         }
@@ -248,15 +430,28 @@ class MatchingService:
         db: Session,
         post_id: uuid.UUID,
         *,
-        min_score: float = 0.45,
+        min_score: float = 0.0,
         limit: int = 20,
+        algorithm: str = "greedy_bipartite_bonus",
     ) -> dict[str, Any]:
         post = db.query(Post).filter(Post.id == post_id).first()
         if post is None:
             raise LookupError(f"Post {post_id} not found.")
 
-        records = match_result_repo.get_matches_for_post(
-            db, post.id, min_score=min_score, limit=limit
+        selected_algo = (
+            algorithm if algorithm in VALID_MULTI_IMAGE_ALGORITHMS else "greedy_bipartite_bonus"
+        )
+
+        records = (
+            db.query(MatchResult)
+            .filter(
+                or_(
+                    MatchResult.lost_post_id == post.id,
+                    MatchResult.found_post_id == post.id,
+                )
+            )
+            .order_by(MatchResult.total_score.desc())
+            .all()
         )
         if not records:
             return {
@@ -267,13 +462,17 @@ class MatchingService:
             }
 
         is_source_lost = post.post_type == PostTypeEnum.lost
-        cand_post_ids = [
-            (r.found_post_id if is_source_lost else r.lost_post_id)
-            for r in records
-            if (r.found_post_id if is_source_lost else r.lost_post_id) is not None
-        ]
+        deduped_records: list[MatchResult] = []
+        seen_counterparts: set[uuid.UUID] = set()
+        for r in records:
+            cp_id = r.found_post_id if is_source_lost else r.lost_post_id
+            if cp_id is None or cp_id in seen_counterparts:
+                continue
+            seen_counterparts.add(cp_id)
+            deduped_records.append(r)
 
-        # Batch load Posts, Categories, PostImages, DetectedObjects & Embeddings
+        cand_post_ids = list(seen_counterparts)
+
         cand_posts_map = {p.id: p for p in db.query(Post).filter(Post.id.in_(cand_post_ids)).all()}
         cat_ids = {p.category_id for p in cand_posts_map.values() if p.category_id is not None}
         if post.category_id:
@@ -312,14 +511,14 @@ class MatchingService:
             )
             objs_by_post.setdefault(obj.post_id, []).append((obj, vec))
 
-        src_objs_vecs = [(o, v) for o, v in objs_by_post.get(post.id, []) if v is not None]
+        s_all = [(o, v) for o, v in objs_by_post.get(post.id, []) if v is not None]
+        s_primary = [(o, v) for o, v in s_all if o.is_primary]
+        src_objs_vecs = s_primary if s_primary else s_all
+        src_vecs_only = [v for _, v in src_objs_vecs if v is not None]
 
         items: list[dict[str, Any]] = []
 
-        for r in records:
-            if r.category_score is not None and float(r.category_score) <= 0.0:
-                continue
-
+        for r in deduped_records:
             cand_post_id = r.found_post_id if is_source_lost else r.lost_post_id
             src_obj_id = r.lost_object_id if is_source_lost else r.found_object_id
             cand_obj_id = r.found_object_id if is_source_lost else r.lost_object_id
@@ -331,41 +530,37 @@ class MatchingService:
             src_obj = objs_by_id.get(src_obj_id) if src_obj_id else None
             cand_obj = objs_by_id.get(cand_obj_id) if cand_obj_id else None
 
-            lost_post = post if is_source_lost else cand_post
-            found_post = cand_post if is_source_lost else post
-            lost_obj = src_obj if is_source_lost else cand_obj
-            found_obj = cand_obj if is_source_lost else src_obj
+            c_all = [(o, v) for o, v in objs_by_post.get(cand_post.id, []) if v is not None]
+            c_primary = [(o, v) for o, v in c_all if o.is_primary]
+            cand_objs_vecs = c_primary if c_primary else c_all
+            cand_vecs_only = [v for _, v in cand_objs_vecs if v is not None]
 
-            canonical_lost = resolve_canonical_group(
-                lost_obj.label if lost_obj else None, lost_post.title
-            )
-            canonical_found = resolve_canonical_group(
-                found_obj.label if found_obj else None, found_post.title
-            )
-            if (
-                canonical_lost is not None
-                and canonical_found is not None
-                and canonical_lost != canonical_found
-            ):
-                continue
-
-            # Tính lại ma trận N x M giữa post và cand_post để lấy chính xác s1 và số góc chụp khớp
-            cand_objs_vecs = [
-                (o, v) for o, v in objs_by_post.get(cand_post.id, []) if v is not None
-            ]
             pair_entries = []
             for s_o, s_v in src_objs_vecs:
                 for c_o, c_v in cand_objs_vecs:
-                    sim = compute_image_score(vec_a=s_v, vec_b=c_v)
-                    pair_entries.append({"row_id": s_o.id, "col_id": c_o.id, "similarity": sim})
+                    if s_v is not None and c_v is not None:
+                        sim = compute_image_score(vec_a=s_v, vec_b=c_v)
+                        pair_entries.append({"row_id": s_o.id, "col_id": c_o.id, "similarity": sim})
 
             if pair_entries:
-                agg = aggregate_multi_image_scores(pair_entries)
-                best_pair_sim = agg["best_pair_score"]
-                views_count = agg["matched_views_count"]
+                agg = compute_multi_image_algorithms(
+                    pair_entries,
+                    vecs_a=src_vecs_only,
+                    vecs_b=cand_vecs_only,
+                    algorithm=selected_algo,
+                )
+                algo_score = float(agg["image_score"])
+                best_pair_sim = float(agg["best_pair_score"])
+                views_count = int(agg["matched_views_count"])
+                algo_scores = {k: round(float(v), 4) for k, v in agg["algo_scores"].items()}
             else:
-                best_pair_sim = float(r.image_score or 0.0)
+                algo_score = float(r.image_score or r.total_score or 0.0)
+                best_pair_sim = algo_score
                 views_count = 1
+                algo_scores = {}
+
+            if algo_score < min_score:
+                continue
 
             cat_name = None
             if cand_post.category_id and cand_post.category_id in categories_map:
@@ -376,35 +571,24 @@ class MatchingService:
             image_urls = [img.original_url for img in cand_images if img.original_url]
             primary_img_url = image_urls[0] if image_urls else None
 
-            loc_score = compute_location_score(lost_post.location_name, found_post.location_name)
-            t_score = compute_time_score(lost_post.event_time, found_post.event_time)
-
-            active_w = WEIGHT_IMAGE + WEIGHT_CATEGORY
-            if loc_score is not None:
-                active_w += WEIGHT_LOCATION
-            if t_score is not None:
-                active_w += WEIGHT_TIME
-
-            cand_canonical = canonical_found if is_source_lost else canonical_lost
-
             items.append(
                 {
                     "match_id": str(r.id),
                     "status": r.status,
                     "created_at": r.created_at,
                     "scores": {
-                        "total_score": round(float(r.total_score or 0.0), 4),
-                        "image_score": round(float(r.image_score or 0.0), 4),
-                        "best_pair_image_score": round(float(best_pair_sim), 4),
-                        "matched_views_count": int(views_count),
-                        "category_score": round(float(r.category_score or 0.0), 4),
-                        "location_score": round(float(loc_score), 4)
-                        if loc_score is not None
-                        else None,
-                        "time_score": round(float(t_score), 4) if t_score is not None else None,
-                        "active_weights_sum": round(float(active_w), 4),
-                        "canonical_lost_group": canonical_lost,
-                        "canonical_found_group": canonical_found,
+                        "total_score": round(algo_score, 4),
+                        "image_score": round(algo_score, 4),
+                        "selected_algorithm": selected_algo,
+                        "algo_scores": algo_scores,
+                        "best_pair_image_score": round(best_pair_sim, 4),
+                        "matched_views_count": views_count,
+                        "category_score": None,
+                        "location_score": None,
+                        "time_score": None,
+                        "active_weights_sum": 1.0,
+                        "canonical_lost_group": None,
+                        "canonical_found_group": None,
                     },
                     "source_object": {
                         "id": str(src_obj.id),
@@ -431,7 +615,7 @@ class MatchingService:
                         if cand_post.category_id
                         else None,
                         "category_name": cat_name,
-                        "canonical_group": cand_canonical,
+                        "canonical_group": None,
                         "location_name": cand_post.location_name,
                         "event_time": cand_post.event_time,
                         "created_at": cand_post.created_at,
@@ -440,6 +624,9 @@ class MatchingService:
                     },
                 }
             )
+
+        items.sort(key=lambda item: item["scores"]["total_score"], reverse=True)
+        items = items[:limit]
 
         return {
             "post_id": str(post.id),

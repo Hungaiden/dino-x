@@ -19,9 +19,9 @@ Usage:
 import argparse
 import logging
 import os
-from pathlib import Path
 import sys
 import time
+from pathlib import Path
 
 # Ensure backend root is on sys.path
 backend_root = Path(__file__).resolve().parent.parent
@@ -106,7 +106,9 @@ def run_batch_process(
     """Core batch execution logic."""
     resolved_tokens = tokens or parse_tokens(None)
     if not resolved_tokens and not dry_run:
-        logger.error("No DINO-X API token configured! Pass --tokens or set DINOX_API_TOKEN in .env.")
+        logger.error(
+            "No DINO-X API token configured! Pass --tokens or set DINOX_API_TOKEN in .env."
+        )
         sys.exit(1)
 
     db = SessionLocal()
@@ -138,7 +140,9 @@ def run_batch_process(
                     if post and post.category_id
                     else None
                 )
-                cat_name = str(category.name) if category and getattr(category, "name", None) else "None"
+                cat_name = (
+                    str(category.name) if category and getattr(category, "name", None) else "None"
+                )
                 status_val = str(getattr(img.processing_status, "value", img.processing_status))
                 print(
                     f"  [{idx}/{total_images}] Image ID: {img.id} | Status: {status_val:<9} | "
@@ -169,7 +173,7 @@ def run_batch_process(
                 else current_token
             )
             print(
-                f"[{idx}/{total_images}] Post: \"{post_title[:35]}\" (Img: {str(img.id)[:8]}) | Token: {masked_token}",
+                f'[{idx}/{total_images}] Post: "{post_title[:35]}" (Img: {str(img.id)[:8]}) | Token: {masked_token}',
                 end="",
                 flush=True,
             )
