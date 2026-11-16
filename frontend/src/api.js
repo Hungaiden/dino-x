@@ -60,25 +60,44 @@ export const triggerSingleEmbedding = async (objectId, forceRecompute = false) =
   return response.data;
 };
 
-// AI Object Matching APIs (4-Signal pgvector Matching)
+// AI Object Matching APIs (Nhóm A — 5 Thuật Toán Ghép Đa Ảnh từ Vector L2 CLIP)
 export const getMatchingStats = async () => {
   const response = await api.get('/matching/stats');
   return response.data;
 };
 
-export const triggerPostMatching = async (postId, topK = 10, minScore = 0.45) => {
-  const response = await api.post(`/matching/post/${postId}?top_k=${topK}&min_score=${minScore}`);
+export const triggerPostMatching = async (
+  postId,
+  topK = 10,
+  minScore = 0.3,
+  algorithm = 'greedy_bipartite_bonus'
+) => {
+  const response = await api.post(
+    `/matching/post/${postId}?top_k=${topK}&min_score=${minScore}&algorithm=${algorithm}`
+  );
   return response.data;
 };
 
-export const triggerMatchingBackfill = async (limitPosts = 50, topK = 10, minScore = 0.45) => {
-  const response = await api.post(`/matching/backfill?limit_posts=${limitPosts}&top_k=${topK}&min_score=${minScore}`);
+export const triggerMatchingBackfill = async (
+  limitPosts = 200,
+  topK = 10,
+  minScore = 0.3,
+  algorithm = 'greedy_bipartite_bonus'
+) => {
+  const response = await api.post(
+    `/matching/backfill?limit_posts=${limitPosts}&top_k=${topK}&min_score=${minScore}&algorithm=${algorithm}`
+  );
   return response.data;
 };
 
-export const getPostMatches = async (postId, minScore = 0.0, limit = 20) => {
+export const getPostMatches = async (
+  postId,
+  minScore = 0.0,
+  limit = 20,
+  algorithm = 'greedy_bipartite_bonus'
+) => {
   const response = await api.get(`/matching/post/${postId}`, {
-    params: { min_score: minScore, limit },
+    params: { min_score: minScore, limit, algorithm },
   });
   return response.data;
 };
@@ -88,8 +107,13 @@ export const updateMatchStatus = async (matchId, status) => {
   return response.data;
 };
 
-export const evaluateGroundTruths = async () => {
-  const response = await api.get('/matching/evaluate');
+export const evaluateGroundTruths = async (
+  algorithm = 'greedy_bipartite_bonus',
+  combo = 'full_model'
+) => {
+  const response = await api.get('/matching/evaluate', {
+    params: { algorithm, combo },
+  });
   return response.data;
 };
 

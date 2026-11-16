@@ -8,9 +8,11 @@ from app.models.enums import MatchStatusEnum
 class MatchScoreBreakdown(BaseModel):
     total_score: float
     image_score: float
+    selected_algorithm: str = "greedy_bipartite_bonus"
+    algo_scores: dict[str, float] = {}
     best_pair_image_score: float | None = None
     matched_views_count: int = 1
-    category_score: float
+    category_score: float | None = None
     location_score: float | None = None
     time_score: float | None = None
     active_weights_sum: float = 1.0
@@ -55,21 +57,6 @@ class PostMatchesResponse(BaseModel):
     post_type: str
     total: int
     items: list[MatchingSuggestionItem]
-
-
-class MatchRunResponse(BaseModel):
-    post_id: str
-    post_type: str
-    source_objects_total: int
-    source_objects_embedded: int
-    matches_created: int
-    matches_updated: int
-
-
-class MatchBackfillResponse(BaseModel):
-    posts_processed: int
-    matches_created: int
-    matches_updated: int
 
 
 class MatchStatusUpdateRequest(BaseModel):

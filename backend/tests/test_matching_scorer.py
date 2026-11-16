@@ -5,12 +5,23 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.ai.matching.scorer import (
+    MULTI_IMAGE_ALGORITHMS,
+    SEMANTIC_MISMATCH_PENALTY,
+    SIGNAL_COMBINATIONS,
+    WEIGHT_CATEGORY,
+    WEIGHT_IMAGE,
+    WEIGHT_LOCATION,
+    WEIGHT_TIME,
     aggregate_multi_image_scores,
     compute_category_score,
     compute_image_score,
     compute_location_score,
     compute_match_scores,
+    compute_mean_embedding_score,
+    compute_multi_image_algorithms,
+    compute_signal_combinations,
     compute_time_score,
+    is_semantic_mismatch,
     resolve_canonical_group,
 )
 from app.services.evaluation_service import compute_ranking_metrics
@@ -36,21 +47,50 @@ def test_resolve_canonical_group_and_category_score_cases():
     assert resolve_canonical_group("electronic accessory") is None
     assert resolve_canonical_group("object") is None
 
+    # Kiểm tra trọng số chuẩn và hệ số phạt Semantic Gate
+    assert WEIGHT_IMAGE == pytest.approx(0.55)
+    assert WEIGHT_CATEGORY == pytest.approx(0.25)
+    assert WEIGHT_LOCATION == pytest.approx(0.12)
+    assert WEIGHT_TIME == pytest.approx(0.08)
+    assert SEMANTIC_MISMATCH_PENALTY == pytest.approx(0.35)
+
     # TH 1: Cùng nhóm đồ vật ("tai nghe": earbuds vs earphones) và cùng category_id -> 1.0
     assert compute_category_score(cat_a, cat_a, "earbuds", "earphones") == pytest.approx(1.0)
 
-    # TH 2: Cùng nhóm đồ vật nhưng khác category_id -> 0.8
-    assert compute_category_score(cat_a, cat_b, "earbuds", "headphones") == pytest.approx(0.8)
+    # TH 2: Cùng nhóm đồ vật nhưng khác category_id -> 0.75
+    assert compute_category_score(cat_a, cat_b, "earbuds", "headphones") == pytest.approx(0.75)
 
-    # TH 3: 1 bên chưa rõ nhóm con ("electronic accessory" -> group=None) nhưng cùng category_id -> 0.5
+    # TH 3: 1 bên chưa rõ nhóm con ("electronic accessory" -> group=None) nhưng cùng category_id -> 0.50
     assert compute_category_score(cat_a, cat_a, "earbuds", "electronic accessory") == pytest.approx(
-        0.5
+        0.50
     )
 
-    # TH 4: Khác nhóm đồ vật cụ thể ("tai nghe" vs "usb/ổ cứng" hoặc "chuột" vs "bàn phím")
-    # dù cùng category_id cũng phải trả về 0.0 để chặn ghép chéo!
-    assert compute_category_score(cat_a, cat_a, "earbuds", "hard drive") == pytest.approx(0.0)
-    assert compute_category_score(cat_a, cat_a, "computer mouse", "keyboard") == pytest.approx(0.0)
+    # TH 4: Cùng category_id (danh mục lớn) nhưng khác nhóm đồ vật cụ thể -> 0.15
+    # (và is_semantic_mismatch = True để Semantic Gate nhân phạt x0.35 trên tổng điểm)
+    assert compute_category_score(cat_a, cat_a, "earbuds", "hard drive") == pytest.approx(0.15)
+    assert compute_category_score(cat_a, cat_a, "computer mouse", "keyboard") == pytest.approx(0.15)
+    assert is_semantic_mismatch("tai nghe", "usb/ổ cứng") is True
+    assert is_semantic_mismatch("tai nghe", "tai nghe") is False
+    assert is_semantic_mismatch("tai nghe", None) is False
+
+    # TH 5: Khác cả category_id lẫn nhóm đồ vật cụ thể -> 0.00
+    assert compute_category_score(cat_a, cat_b, "earbuds", "hard drive") == pytest.approx(0.0)
+
+    # Kiểm tra tách chi tiết canonical_group từ post_title phục vụ Semantic Gate:
+    assert (
+        resolve_canonical_group("wallet", "Nhặt được bóp đựng bút màu đen có dây kéo")
+        == "bút/hộp bút"
+    )
+    assert (
+        resolve_canonical_group("hard drive", "Làm rơi ổ cứng ngoài ORICO có dây USB") == "ổ cứng"
+    )
+    assert resolve_canonical_group("hard drive", "Nhặt được USB màu bạc") == "usb"
+    assert resolve_canonical_group("student card", "Làm rơi thẻ căn cước công dân") == "cccd/cmnd"
+    assert resolve_canonical_group("card", "Nhặt được thẻ sinh viên") == "thẻ sinh viên"
+    assert resolve_canonical_group("card", "Làm rơi sổ hộ chiếu bìa màu xanh") == "hộ chiếu"
+    assert resolve_canonical_group("charger", "Mất cục sạc dự phòng màu đen") == "sạc dự phòng"
+    assert resolve_canonical_group("power bank", "Sạc laptop Asus") == "sạc laptop"
+    assert resolve_canonical_group("power bank", "Tôi bị mất bộ sạc nhanh điện thoại") == "sạc/cáp"
 
 
 def test_aggregate_multi_image_scores_bipartite_row_col_elimination():
@@ -87,6 +127,54 @@ def test_aggregate_multi_image_scores_bipartite_row_col_elimination():
     assert res_overlap["best_pair_score"] == pytest.approx(0.88)
     assert res_overlap["independent_scores"] == pytest.approx([0.88, 0.64])
     assert res_overlap["image_score"] == pytest.approx(0.88)
+
+
+def test_compute_multi_image_algorithms_group_a():
+    # Kiểm tra đủ 5 thuật toán Nhóm A:
+    # max_cosine, mean_embedding, topk_average, greedy_bipartite, greedy_bipartite_bonus
+    assert len(MULTI_IMAGE_ALGORITHMS) == 5
+
+    # Hai bài đăng với các vector 2D đã chuẩn hóa L2:
+    # Bài A có 2 ảnh: u1 = [1.0, 0.0], u2 = [0.0, 1.0]
+    # Bài B có 2 ảnh: v1 = [1.0, 0.0], v2 = [0.8, 0.6]
+    vecs_a = [[1.0, 0.0], [0.0, 1.0]]
+    vecs_b = [[1.0, 0.0], [0.8, 0.6]]
+
+    # Ma trận S_ij:
+    # (a1, b1) = 1.0, (a1, b2) = 0.8
+    # (a2, b1) = 0.0, (a2, b2) = 0.6
+    entries = [
+        {"row_id": "a1", "col_id": "b1", "similarity": 1.0},
+        {"row_id": "a1", "col_id": "b2", "similarity": 0.8},
+        {"row_id": "a2", "col_id": "b1", "similarity": 0.0},
+        {"row_id": "a2", "col_id": "b2", "similarity": 0.6},
+    ]
+
+    res = compute_multi_image_algorithms(entries, vecs_a=vecs_a, vecs_b=vecs_b, top_k=3)
+    scores = res["algo_scores"]
+
+    # 1. Max Cosine = max(1.0, 0.8, 0.6, 0.0) = 1.0
+    assert scores["max_cosine"] == pytest.approx(1.0)
+
+    # 2. Mean Embedding:
+    # u_sum = [1.0, 1.0] -> u_bar = [1/sqrt(2), 1/sqrt(2)]
+    # v_sum = [1.8, 0.6] -> norm = sqrt(3.24 + 0.36) = sqrt(3.6)
+    # dot(u_bar, v_bar) = (1.8 + 0.6) / sqrt(2 * 3.6) = 2.4 / sqrt(7.2)
+    expected_mean_emb = 2.4 / math.sqrt(7.2)
+    assert compute_mean_embedding_score(vecs_a, vecs_b) == pytest.approx(expected_mean_emb)
+    assert scores["mean_embedding"] == pytest.approx(expected_mean_emb)
+
+    # 3. Top-K Average (K=3): trung bình 3 ô lớn nhất (1.0, 0.8, 0.6) = 0.8
+    assert scores["topk_average"] == pytest.approx((1.0 + 0.8 + 0.6) / 3.0)
+
+    # 4. Greedy Bipartite (không bonus):
+    # Vòng 1 chọn (a1, b1)=1.0, gạch a1 và b1 -> Vòng 2 chọn (a2, b2)=0.6
+    # Trung bình 2 cặp độc lập = (1.0 + 0.6) / 2 = 0.8
+    assert scores["greedy_bipartite"] == pytest.approx(0.8)
+
+    # 5. Greedy Bipartite có Consensus Bonus:
+    # s1 = 1.0, s2 = 0.6 (< 0.70 nên bonus = 0) -> 1.0
+    assert scores["greedy_bipartite_bonus"] == pytest.approx(1.0)
 
 
 def test_compute_location_score():
@@ -135,7 +223,7 @@ def test_compute_match_scores_adaptive_weights():
     assert breakdown_partial["category_score"] == pytest.approx(1.0)
     assert breakdown_partial["location_score"] is None
     assert breakdown_partial["time_score"] is None
-    assert breakdown_partial["total_score"] == pytest.approx((0.60 * 0.8 + 0.25 * 1.0) / 0.85)
+    assert breakdown_partial["total_score"] == pytest.approx((0.55 * 0.8 + 0.25 * 1.0) / 0.80)
 
     breakdown_full = compute_match_scores(
         cosine_distance=0.2,
@@ -150,7 +238,26 @@ def test_compute_match_scores_adaptive_weights():
     )
     assert breakdown_full["location_score"] == pytest.approx(1.0)
     assert breakdown_full["time_score"] == pytest.approx(1.0)
-    assert breakdown_full["total_score"] == pytest.approx(0.88)
+    assert breakdown_full["total_score"] == pytest.approx(
+        0.55 * 0.8 + 0.25 * 1.0 + 0.12 * 1.0 + 0.08 * 1.0
+    )
+
+    # Kiểm tra Semantic Gate (x0.35) khi khác nhóm vật thể cụ thể (wallet vs keys)
+    breakdown_mismatch = compute_match_scores(
+        cosine_distance=0.2,
+        lost_category_id=cat_id,
+        found_category_id=cat_id,
+        lost_label="wallet",
+        found_label="keys",
+        lost_location="Tòa B1 Phòng 302",
+        found_location="Phòng 302 Tòa B1",
+        lost_event_time=t_lost,
+        found_event_time=t_found,
+    )
+    raw_mismatch = 0.55 * 0.8 + 0.25 * 0.15 + 0.12 * 1.0 + 0.08 * 1.0
+    assert breakdown_mismatch["category_score"] == pytest.approx(0.15)
+    assert breakdown_mismatch["semantic_mismatch"] is True
+    assert breakdown_mismatch["total_score"] == pytest.approx(0.35 * raw_mismatch)
 
 
 def test_compute_ranking_metrics():
@@ -169,3 +276,61 @@ def test_compute_ranking_metrics():
     assert metrics["mean_positive_score"] == pytest.approx(0.75)
     assert metrics["mean_hard_negative_score"] == pytest.approx(0.6875)
     assert metrics["score_gap"] == pytest.approx(0.0625)
+
+
+def test_compute_signal_combinations_group_b():
+    assert len(SIGNAL_COMBINATIONS) == 8
+    combo_keys = [k for k, _ in SIGNAL_COMBINATIONS]
+    assert combo_keys == [
+        "img_only",
+        "img_cat",
+        "img_loc",
+        "img_time",
+        "img_cat_loc",
+        "img_cat_time",
+        "img_loc_time",
+        "full_model",
+    ]
+
+    combos = compute_signal_combinations(
+        image_score=0.80,
+        category_score=1.00,
+        location_score=0.50,
+        time_score=0.60,
+        canonical_lost_group="tai nghe",
+        canonical_found_group="tai nghe",
+    )
+    assert combos["img_only"] == pytest.approx(0.80)
+    assert combos["img_cat"] == pytest.approx((0.55 * 0.80 + 0.25 * 1.00) / (0.55 + 0.25))
+    assert combos["img_loc"] == pytest.approx((0.55 * 0.80 + 0.12 * 0.50) / (0.55 + 0.12))
+    assert combos["img_time"] == pytest.approx((0.55 * 0.80 + 0.08 * 0.60) / (0.55 + 0.08))
+    assert combos["img_cat_loc"] == pytest.approx(
+        (0.55 * 0.80 + 0.25 * 1.00 + 0.12 * 0.50) / (0.55 + 0.25 + 0.12)
+    )
+    assert combos["img_cat_time"] == pytest.approx(
+        (0.55 * 0.80 + 0.25 * 1.00 + 0.08 * 0.60) / (0.55 + 0.25 + 0.08)
+    )
+    assert combos["img_loc_time"] == pytest.approx(
+        (0.55 * 0.80 + 0.12 * 0.50 + 0.08 * 0.60) / (0.55 + 0.12 + 0.08)
+    )
+    assert combos["full_model"] == pytest.approx(
+        (0.55 * 0.80 + 0.25 * 1.00 + 0.12 * 0.50 + 0.08 * 0.60) / 1.00
+    )
+
+    # Kiểm tra Semantic Gate (x0.35) khi lệch nhóm vật thể chuẩn ("tai nghe" vs "chuột")
+    combos_mismatch = compute_signal_combinations(
+        image_score=0.80,
+        category_score=0.15,
+        location_score=0.50,
+        time_score=0.60,
+        canonical_lost_group="tai nghe",
+        canonical_found_group="chuột",
+    )
+    assert combos_mismatch["img_only"] == pytest.approx(0.80)
+    assert combos_mismatch["img_loc"] == pytest.approx((0.55 * 0.80 + 0.12 * 0.50) / (0.55 + 0.12))
+    assert combos_mismatch["img_cat"] == pytest.approx(
+        0.35 * ((0.55 * 0.80 + 0.25 * 0.15) / (0.55 + 0.25))
+    )
+    assert combos_mismatch["full_model"] == pytest.approx(
+        0.35 * ((0.55 * 0.80 + 0.25 * 0.15 + 0.12 * 0.50 + 0.08 * 0.60) / 1.00)
+    )
