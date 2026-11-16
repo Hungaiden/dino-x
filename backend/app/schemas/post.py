@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Any
 
 from pydantic import UUID4, BaseModel, ConfigDict
 
@@ -17,3 +18,4 @@ class PostResponse(BaseModel):
     event_time: datetime | None = None
     status: PostStatusEnum
     created_at: datetime
+    pipeline_results: list[dict[str, Any]] | None = None

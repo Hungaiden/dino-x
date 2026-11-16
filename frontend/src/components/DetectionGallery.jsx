@@ -195,10 +195,10 @@ const DetectionGallery = () => {
     try {
       setBackfilling(true);
       const res = await triggerBackfill(limit, false);
-      showNotification(`⚡ Đã xử lý ${res.successful}/${res.processed} ảnh qua DINO-X!`, 'success');
+      showNotification(`⚡ Đã cắt vật thể AI cho ${res.successful}/${res.processed} ảnh đang chờ!`, 'success');
       loadData();
     } catch (err) {
-      showNotification(`Lỗi chạy Backfill DINO-X: ${err.response?.data?.detail || err.message}`, 'error');
+      showNotification(`Lỗi xử lý ảnh chờ: ${err.response?.data?.detail || err.message}`, 'error');
     } finally {
       setBackfilling(false);
     }
@@ -208,10 +208,10 @@ const DetectionGallery = () => {
     try {
       setEmbeddingBackfilling(true);
       const res = await triggerEmbeddingBackfill(limit, false);
-      showNotification(`🧠 CLIP: Đã sinh vector cho ${res.embedded} vật thể (Bỏ qua: ${res.skipped}, Lỗi: ${res.failed})!`, 'success');
+      showNotification(`🧠 Đã tạo Vector CLIP cho ${res.embedded} vật thể (Bỏ qua: ${res.skipped}, Lỗi: ${res.failed})!`, 'success');
       loadData();
     } catch (err) {
-      showNotification(`Lỗi chạy Backfill Embedding: ${err.response?.data?.detail || err.message}`, 'error');
+      showNotification(`Lỗi tạo bù Vector CLIP: ${err.response?.data?.detail || err.message}`, 'error');
     } finally {
       setEmbeddingBackfilling(false);
     }
@@ -222,12 +222,12 @@ const DetectionGallery = () => {
       setMatchingBackfilling(true);
       const res = await triggerMatchingBackfill(200, 10, 0.3, selectedAlgorithm);
       showNotification(
-        `🔗 Matching (${selectedAlgorithm}): Đã quét ${res.posts_processed} bài đăng (Tạo mới: ${res.matches_created}, Cập nhật: ${res.matches_updated})!`,
+        `🔗 Đã ghép cặp lại ${res.posts_processed} bài đăng (${selectedAlgorithm} — Tạo mới: ${res.matches_created}, Cập nhật: ${res.matches_updated})!`,
         'success'
       );
       loadData();
     } catch (err) {
-      showNotification(`Lỗi chạy Backfill Matching: ${err.response?.data?.detail || err.message}`, 'error');
+      showNotification(`Lỗi ghép cặp toàn kho bài: ${err.response?.data?.detail || err.message}`, 'error');
     } finally {
       setMatchingBackfilling(false);
     }
@@ -236,7 +236,7 @@ const DetectionGallery = () => {
   const handleSingleEmbedding = async (objectId) => {
     try {
       await triggerSingleEmbedding(objectId, true);
-      showNotification('Đã sinh vector CLIP 512D cho vật thể thành công!', 'success');
+      showNotification('Đã tạo Vector CLIP 512 chiều cho vật thể thành công!', 'success');
       loadData();
     } catch (err) {
       showNotification(`Lỗi sinh vector: ${err.response?.data?.detail || err.message}`, 'error');
@@ -247,7 +247,7 @@ const DetectionGallery = () => {
     try {
       setReprocessingPostId(postId);
       await triggerPostDetection(postId, true);
-      showNotification('Đã phân tích lại bài đăng bằng DINO-X thành công!', 'success');
+      showNotification('Đã phân tích & cắt lại ảnh bằng Grounding DINO thành công!', 'success');
       loadData();
     } catch (err) {
       showNotification(`Lỗi phân tích: ${err.response?.data?.detail || err.message}`, 'error');
@@ -308,33 +308,35 @@ const DetectionGallery = () => {
       {stats && (
         <div className="grid grid-cols-2 sm:grid-cols-6 gap-3.5">
           <div className="bg-white p-3.5 rounded-2xl border border-gray-100 shadow-xs">
-            <p className="text-[11px] text-gray-500 font-semibold uppercase">Tổng số ảnh</p>
+            <p className="text-[11px] text-gray-500 font-semibold uppercase">1. Tổng số ảnh</p>
             <p className="text-2xl font-black text-gray-900 mt-1">{stats.total_images}</p>
             <div className="flex items-center gap-1.5 text-xs text-emerald-600 font-semibold mt-1">
-              <span>Đã xong DINO-X: {stats.completed}</span>
+              <span>Đã quét AI: {stats.completed}</span>
             </div>
           </div>
 
           <div className="bg-white p-3.5 rounded-2xl border border-gray-100 shadow-xs">
-            <p className="text-[11px] text-gray-500 font-semibold uppercase">Ảnh chờ DINO-X</p>
+            <p className="text-[11px] text-gray-500 font-semibold uppercase">2. Ảnh chờ cắt AI</p>
             <p className="text-2xl font-black text-amber-600 mt-1">{stats.pending}</p>
-            <p className="text-[11px] text-gray-400 mt-1">Sẵn sàng chạy DINO-X</p>
+            <p className="text-[11px] text-gray-400 mt-1">
+              {stats.pending > 0 ? 'Bấm nút Xử lý bù bên dưới' : 'Không có ảnh tồn đọng'}
+            </p>
           </div>
 
           <div className="bg-white p-3.5 rounded-2xl border border-gray-100 shadow-xs">
-            <p className="text-[11px] text-gray-500 font-semibold uppercase">Vật thể đã crop</p>
+            <p className="text-[11px] text-gray-500 font-semibold uppercase">3. Vật thể đã cắt (Crop)</p>
             <p className="text-2xl font-black text-indigo-600 mt-1">{stats.total_detected_objects}</p>
-            <p className="text-[11px] text-indigo-500 font-medium mt-1">Phát hiện bởi DINO-X</p>
+            <p className="text-[11px] text-indigo-500 font-medium mt-1">Tách nền bởi Grounding DINO</p>
           </div>
 
           <div className="bg-white p-3.5 rounded-2xl border border-purple-100 shadow-xs bg-gradient-to-br from-purple-50/30 to-transparent">
             <p className="text-[11px] text-purple-700 font-bold uppercase flex items-center gap-1">
-              <Sparkles size={12} /> Đã Embed (CLIP)
+              <Sparkles size={12} /> 4. Đã tạo Vector CLIP
             </p>
             <p className="text-2xl font-black text-purple-700 mt-1">
               {embeddingStats ? embeddingStats.embedded_objects : '...'}
             </p>
-            <p className="text-[11px] text-purple-600 font-medium mt-1">Vector 512D chuẩn hoá</p>
+            <p className="text-[11px] text-purple-600 font-medium mt-1">Sẵn sàng tìm kiếm hình ảnh</p>
           </div>
 
           <div className={`p-3.5 rounded-2xl border shadow-xs transition-all ${
@@ -343,7 +345,7 @@ const DetectionGallery = () => {
               : 'bg-white border-gray-100'
           }`}>
             <p className="text-[11px] text-amber-800 font-bold uppercase flex items-center gap-1">
-              <Cpu size={12} /> Chờ Embed (CLIP)
+              <Cpu size={12} /> 5. Vật thể thiếu Vector
             </p>
             <p className={`text-2xl font-black mt-1 ${
               embeddingStats && embeddingStats.missing_embeddings > 0 ? 'text-amber-700' : 'text-gray-400'
@@ -351,23 +353,30 @@ const DetectionGallery = () => {
               {embeddingStats ? embeddingStats.missing_embeddings : '...'}
             </p>
             <p className="text-[11px] text-amber-700/80 font-medium mt-1">
-              {embeddingStats && embeddingStats.missing_embeddings > 0 ? 'Cần chạy Backfill CLIP' : 'Đã đồng bộ 100%'}
+              {embeddingStats && embeddingStats.missing_embeddings > 0 ? 'Bấm Tạo bù Vector bên dưới' : '✓ Đã đủ Vector 100%'}
             </p>
           </div>
 
           <div className="bg-white p-3.5 rounded-2xl border border-emerald-100 shadow-xs bg-gradient-to-br from-emerald-50/40 to-transparent">
             <p className="text-[11px] text-emerald-700 font-bold uppercase flex items-center gap-1">
-              <GitCompare size={12} /> Cặp Bài Khớp
+              <GitCompare size={12} /> 6. Cặp Gợi Ý Khớp Đồ
             </p>
             <p className="text-2xl font-black text-emerald-700 mt-1">
               {matchingStats ? matchingStats.total_matches : '...'}
             </p>
             <p className="text-[11px] text-emerald-600 font-medium mt-1">
-              Đã xác nhận: {matchingStats ? matchingStats.confirmed : 0}
+              Đã xác nhận đúng đồ: {matchingStats ? matchingStats.confirmed : 0}
             </p>
           </div>
         </div>
       )}
+
+      {/* Quick User Guide Banner */}
+      <div className="bg-indigo-50/80 border border-indigo-200/80 rounded-2xl px-4 py-3 text-xs text-indigo-950 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div>
+          <strong>💡 Hướng dẫn thao tác:</strong> Ở mỗi bài đăng bên dưới, bấm nút màu xanh lá <strong>&ldquo;🔍 Tìm Bài Nhặt Được / Báo Mất Khớp Nhất&rdquo;</strong> để tìm đồ thất lạc, hoặc bấm nút màu cam <strong>&ldquo;📊 Chấm Điểm Độ Chính Xác AI&rdquo;</strong> ở góc phải để xem báo cáo thực nghiệm.
+        </div>
+      </div>
 
       {/* Actions and Filter Toolbar */}
       <div className="bg-white p-4 rounded-2xl border border-gray-100 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -401,10 +410,10 @@ const DetectionGallery = () => {
             onChange={(e) => setStatusFilter(e.target.value)}
             className="px-3 py-2 text-xs sm:text-sm border border-gray-200 rounded-xl bg-white focus:outline-none focus:ring-2 focus:ring-indigo-300 font-medium"
           >
-            <option value="all">🔍 Tất cả trạng thái</option>
-            <option value="detected_only">✨ Đã có vật thể AI</option>
-            <option value="pending_only">⏳ Đang chờ xử lý DINO-X</option>
-            <option value="failed_only">⚠️ Bị lỗi (failed)</option>
+            <option value="all">🔍 Tất cả bài đăng</option>
+            <option value="detected_only">✨ Bài đã cắt được vật thể AI</option>
+            <option value="pending_only">⏳ Bài đang chờ cắt ảnh AI</option>
+            <option value="failed_only">⚠️ Bài bị lỗi xử lý ảnh</option>
           </select>
 
           <select
@@ -426,49 +435,49 @@ const DetectionGallery = () => {
             onClick={() => handleRunBackfill(5)}
             disabled={backfilling}
             className="flex items-center gap-1.5 px-3.5 py-2 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white text-xs sm:text-sm font-bold rounded-xl shadow-xs transition-all active:scale-95 disabled:opacity-50"
-            title="Chạy DINO-X nhận diện cho 5 ảnh cũ đang chờ trong DB"
+            title="Chạy AI Grounding DINO cắt vật thể bù cho các ảnh cũ đang ở trạng thái chờ (pending/failed)"
           >
             <Zap size={15} className={backfilling ? 'animate-bounce' : ''} />
-            {backfilling ? 'Đang DINO-X...' : 'Backfill DINO-X (5)'}
+            {backfilling ? 'Đang cắt ảnh AI...' : `⚡ Xử Lý Bù Ảnh Chờ (${stats?.pending || 0})`}
           </button>
 
           <button
             onClick={() => handleRunEmbeddingBackfill(200)}
             disabled={embeddingBackfilling || (embeddingStats && embeddingStats.missing_embeddings === 0)}
             className="flex items-center gap-1.5 px-3.5 py-2 bg-gradient-to-r from-purple-600 to-pink-600 hover:from-purple-700 hover:to-pink-700 text-white text-xs sm:text-sm font-bold rounded-xl shadow-xs transition-all active:scale-95 disabled:opacity-40"
-            title="Chạy mô hình CLIP sinh vector 512D cho các vật thể chưa có embedding"
+            title="Tạo bù Vector CLIP 512 chiều cho các vật thể đã cắt ảnh nhưng chưa có vector"
           >
             <Cpu size={15} className={embeddingBackfilling ? 'animate-spin' : ''} />
             {embeddingBackfilling
-              ? 'Đang Embed CLIP...'
-              : `Backfill CLIP (${embeddingStats ? embeddingStats.missing_embeddings : 0})`}
+              ? 'Đang tạo Vector...'
+              : `🧠 Tạo Bù Vector Thiếu (${embeddingStats ? embeddingStats.missing_embeddings : 0})`}
           </button>
 
           <button
             onClick={handleRunMatchingBackfill}
             disabled={matchingBackfilling}
             className="flex items-center gap-1.5 px-3.5 py-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white text-xs sm:text-sm font-bold rounded-xl shadow-xs transition-all active:scale-95 disabled:opacity-50"
-            title="Chạy so khớp trực tiếp từ vector L2 CLIP bằng thuật toán Nhóm A đang chọn"
+            title="Tính toán và cập nhật lại toàn bộ các cặp ghép đôi Mất - Nhặt bằng thuật toán Nhóm A đang chọn"
           >
             <GitCompare size={15} className={matchingBackfilling ? 'animate-spin' : ''} />
-            {matchingBackfilling ? 'Đang Matching...' : 'Chạy Tất Cả Matching'}
+            {matchingBackfilling ? 'Đang ghép cặp...' : '🔗 Ghép Cặp Lại Toàn Kho Bài'}
           </button>
 
           <button
             onClick={() => handleRunEvaluation(selectedAlgorithm)}
             disabled={evaluating}
             className="flex items-center gap-1.5 px-3.5 py-2 bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-600 hover:to-orange-700 text-white text-xs sm:text-sm font-extrabold rounded-xl shadow-xs transition-all active:scale-95 disabled:opacity-50"
-            title="So sánh 5 thuật toán ghép đa ảnh (Nhóm A) trên bảng ground_truths ngay sau bước CLIP Embedding + L2"
+            title="Chấm điểm độ chính xác 5 thuật toán (Nhóm A) × 8 tổ hợp (Nhóm B) trên 37 cặp đáp án chuẩn (Hit@1, MRR, NDCG)"
           >
             <Star size={15} className={evaluating ? 'animate-spin' : ''} fill="currentColor" />
-            {evaluating ? 'Đang chấm 5 thuật toán...' : '📊 So Sánh 5 Thuật Toán (GT)'}
+            {evaluating ? 'Đang chấm điểm...' : '📊 Chấm Điểm Độ Chính Xác AI'}
           </button>
 
           <button
             onClick={loadData}
             disabled={loading}
             className="p-2 text-gray-500 hover:text-indigo-600 hover:bg-indigo-50 rounded-xl transition-all"
-            title="Làm mới danh sách"
+            title="Tải lại danh sách bài đăng"
           >
             <RefreshCw size={18} className={loading ? 'animate-spin text-indigo-600' : ''} />
           </button>
@@ -1358,7 +1367,7 @@ const DetectionGallery = () => {
                       {uniqueLabels.length > 0 && (
                         <span className="text-[11px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200/80 px-2.5 py-0.5 rounded-full flex items-center gap-1">
                           <Sparkles size={11} />
-                          Nhãn DINO-X: {uniqueLabels.join(', ')}
+                          Vật thể AI cắt: {uniqueLabels.join(', ')}
                         </span>
                       )}
 
@@ -1368,7 +1377,7 @@ const DetectionGallery = () => {
                           : 'bg-amber-50 text-amber-700 border-amber-200'
                       }`}>
                         {embeddedCount > 0
-                          ? `✓ ${embeddedCount}/${detectedObjects.length} vector CLIP (${images.length} ảnh)`
+                          ? `✓ Đã có ${embeddedCount}/${detectedObjects.length} Vector CLIP (${images.length} ảnh)`
                           : `⏳ ${images.length} ảnh (chưa có vector)`}
                       </span>
 
@@ -1410,10 +1419,14 @@ const DetectionGallery = () => {
                       onClick={() => handleFindMatchesForPost(post.id)}
                       disabled={isMatching}
                       className="flex items-center gap-1.5 px-4 py-2 text-xs sm:text-sm font-extrabold text-white bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 rounded-xl shadow-xs transition-all active:scale-95 disabled:opacity-50"
-                      title="So khớp bài đăng này và hiển thị Top-K bài viết tương đồng nhất kèm toàn bộ chỉ số"
+                      title="So sánh hình ảnh + danh mục + vị trí + thời gian để tìm các bài đăng đối ứng khớp nhất"
                     >
                       <GitCompare size={15} className={isMatching ? 'animate-spin' : ''} />
-                      {isMatching ? 'Đang tính điểm...' : 'Tìm Top-K Bài Tương Đồng'}
+                      {isMatching
+                        ? 'Đang tìm bài khớp...'
+                        : isLost
+                        ? '🔍 Tìm Bài Nhặt Được Khớp Nhất'
+                        : '🔍 Tìm Người Báo Mất Khớp Nhất'}
                     </button>
 
                     <button
@@ -1425,30 +1438,31 @@ const DetectionGallery = () => {
                           ? 'bg-gray-800 text-white border-gray-800'
                           : 'bg-gray-50 hover:bg-gray-100 text-gray-700 border-gray-200'
                       }`}
+                      title="Mở xem ảnh vật thể đã được Grounding DINO cắt rời khỏi nền và thông số tọa độ BBox"
                     >
                       {isVisualsOpen
-                        ? 'Ẩn chi tiết AI & Ảnh'
-                        : `Chi tiết AI (${images.length} ảnh)`}
+                        ? 'Ẩn Ảnh AI Đã Cắt ▲'
+                        : `🖼️ Xem Ảnh AI Đã Cắt (${images.length} ảnh)`}
                     </button>
 
                     <button
                       onClick={() => handleReprocessPost(post.id)}
                       disabled={isReprocessing}
                       className="flex items-center gap-1 px-3 py-2 text-xs font-semibold text-indigo-600 hover:text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-xl transition-all border border-indigo-200/60 disabled:opacity-50"
-                      title="Gọi lại DINO-X nhận diện lại bài đăng này"
+                      title="Gọi lại Grounding DINO cắt lại ảnh và tạo lại Vector CLIP cho bài đăng này"
                     >
                       <RefreshCw size={13} className={isReprocessing ? 'animate-spin' : ''} />
-                      {isReprocessing ? 'Đang quét...' : 'Chạy lại AI'}
+                      {isReprocessing ? 'Đang cắt lại...' : '🔄 Phân Tích Lại Ảnh Này'}
                     </button>
                   </div>
                 </div>
 
-                {/* Collapsible AI Detection Details (Chỉ mở khi bấm nút "Chi tiết AI") */}
+                {/* Collapsible AI Detection Details */}
                 {isVisualsOpen && (
                   <div className="px-5 py-4 bg-gray-50 border-t border-gray-200/70 space-y-3">
                     <div className="flex items-center justify-between">
                       <p className="text-xs font-bold text-gray-700 uppercase">
-                        Chi tiết vật thể DINO-X phát hiện ({detectedObjects.length} vật thể từ {images.length} ảnh)
+                        Ảnh vật thể Grounding DINO đã tách khỏi nền ({detectedObjects.length} vật thể từ {images.length} ảnh gốc)
                       </p>
                       <button
                         onClick={() => setExpandedVisualsPostId(null)}

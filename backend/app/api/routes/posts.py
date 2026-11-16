@@ -1,7 +1,16 @@
 import uuid
 from datetime import datetime
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    UploadFile,
+)
 from sqlalchemy.orm import Session
 
 from app.api import dependencies
@@ -23,10 +32,14 @@ def create_post(
     description: str | None = Form(None),
     location_name: str | None = Form(None),
     event_time: datetime | None = Form(None),
+    run_async: bool = Query(
+        False,
+        description="Nếu False (mặc định), chạy đồng bộ đến hết bước lưu Vector CLIP 512 chiều rồi mới trả về.",
+    ),
     files: list[UploadFile] = File(...),
     db: Session = Depends(dependencies.get_db),
 ):
-    """Tạo bài viết mới, lưu ảnh vào Supabase Storage và kích hoạt DINO-X Detection trong background."""
+    """Tạo bài viết mới, lưu ảnh lên MinIO, chạy AI Detection & Crop và lưu Vector CLIP 512 chiều (chưa tính Matching)."""
     if not files:
         raise HTTPException(status_code=400, detail="Vui lòng tải lên ít nhất 1 ảnh.")
 
@@ -42,9 +55,31 @@ def create_post(
             files=files,
         )
 
-        # Trigger DINO-X detection asynchronously so user doesn't wait
-        background_tasks.add_task(detection_service.process_post_images, new_post.id)
+        pipeline_results = None
+        if run_async:
+            background_tasks.add_task(
+                detection_service.process_post_images,
+                new_post.id,
+                run_matching=False,
+            )
+        else:
+            pipeline_results = detection_service.process_post_images(
+                new_post.id,
+                run_matching=False,
+                db=db,
+            )
 
-        return new_post
+        return {
+            "id": new_post.id,
+            "title": new_post.title,
+            "description": new_post.description,
+            "post_type": new_post.post_type,
+            "category_id": new_post.category_id,
+            "location_name": new_post.location_name,
+            "event_time": new_post.event_time,
+            "status": new_post.status,
+            "created_at": new_post.created_at,
+            "pipeline_results": pipeline_results,
+        }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Lỗi khi lưu dữ liệu: {e!s}") from e

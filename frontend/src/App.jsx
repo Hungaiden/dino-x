@@ -20,7 +20,7 @@ function App() {
               <h1 className="text-xl font-extrabold text-transparent bg-clip-text bg-gradient-to-r from-blue-600 to-indigo-600">
                 Lost & Found AI System
               </h1>
-              <p className="text-xs text-gray-500 font-medium">Hệ thống tìm kiếm đồ thất lạc & Nhận diện vật thể bằng DINO-X</p>
+              <p className="text-xs text-gray-500 font-medium">Hệ thống tìm kiếm đồ thất lạc & Nhận diện vật thể bằng Grounding DINO + CLIP</p>
             </div>
           </div>
 
@@ -35,7 +35,7 @@ function App() {
               }`}
             >
               <PlusCircle size={16} />
-              Đăng Tin Đồ Vật
+              1. Đăng Tin Mới (Mất / Nhặt)
             </button>
 
             <button
@@ -47,7 +47,7 @@ function App() {
               }`}
             >
               <Sparkles size={16} />
-              Kết Quả AI Detection (DINO-X)
+              2. Kho Bài Đăng & Tìm Kiếm AI (Grounding DINO)
             </button>
           </nav>
         </div>
