@@ -7,14 +7,41 @@ from typing import Any
 from app.ai.detection.prompt_builder import ITEM_RULES, extract_object_from_title
 
 # Trọng số chuẩn cho 4 chỉ số (tổng = 1.00)
-WEIGHT_IMAGE = 0.60
+WEIGHT_IMAGE = 0.55
 WEIGHT_CATEGORY = 0.25
-WEIGHT_LOCATION = 0.08
-WEIGHT_TIME = 0.07
+WEIGHT_LOCATION = 0.12
+WEIGHT_TIME = 0.08
+
+# Hệ số phạt cổng ngữ nghĩa (Semantic Gate) khi 2 bài đã xác định rõ nhóm vật thể chuẩn nhưng khác loại
+SEMANTIC_MISMATCH_PENALTY = 0.35
 
 # Ngưỡng và hệ số thưởng đồng thuận đa góc chụp (Multi-Image Bonus)
 MULTI_VIEW_THRESHOLD = 0.70
 MULTI_VIEW_BONUS_WEIGHT = 0.15
+TOPK_AVERAGE_K = 3
+
+# Danh sách 5 thuật toán Nhóm A (Ghép đa ảnh từ vector L2 CLIP)
+MULTI_IMAGE_ALGORITHMS: list[tuple[str, str]] = [
+    ("max_cosine", "1. Max Cosine (Cặp ảnh lớn nhất 1-1)"),
+    ("mean_embedding", "2. Mean Embedding (Vector trung bình L2)"),
+    ("topk_average", "3. Top-K Average (Trung bình Top-3 cặp cao nhất)"),
+    ("greedy_bipartite", "4. Greedy Bipartite (Gạch Hàng/Cột - Trung bình cặp độc lập)"),
+    ("greedy_bipartite_bonus", "5. Greedy Bipartite + Consensus Bonus (Đề xuất)"),
+]
+VALID_MULTI_IMAGE_ALGORITHMS = {k for k, _ in MULTI_IMAGE_ALGORITHMS}
+
+# Danh sách 8 tổ hợp tín hiệu ghép cặp Nhóm B (từ Image Only đến Full Model)
+SIGNAL_COMBINATIONS: list[tuple[str, str]] = [
+    ("img_only", "1. Image Only (Thuần hình ảnh)"),
+    ("img_cat", "2. Image + Category (Ảnh + Danh mục)"),
+    ("img_loc", "3. Image + Location (Ảnh + Địa điểm)"),
+    ("img_time", "4. Image + Time (Ảnh + Thời gian)"),
+    ("img_cat_loc", "5. Image + Category + Location (Ảnh + Danh mục + Địa điểm)"),
+    ("img_cat_time", "6. Image + Category + Time (Ảnh + Danh mục + Thời gian)"),
+    ("img_loc_time", "7. Image + Location + Time (Ảnh + Địa điểm + Thời gian)"),
+    ("full_model", "8. Full Model (Image + Category + Location + Time)"),
+]
+VALID_SIGNAL_COMBINATIONS = {k for k, _ in SIGNAL_COMBINATIONS}
 
 # Các nhãn DINO-X chung chung (chưa xác định rõ loại đồ vật cụ thể -> group = None)
 GENERIC_DINO_LABELS = {
@@ -49,6 +76,24 @@ LOCATION_STOPWORDS = {
     "ngoài",
     "sân",
     "đường",
+    "vỉa",
+    "hè",
+    "trạm",
+    "xe",
+    "buýt",
+    "chờ",
+    "đoạn",
+    "tp",
+    "hcm",
+    "thành",
+    "phố",
+    "quận",
+    "lối",
+    "đi",
+    "bộ",
+    "sảnh",
+    "khuôn",
+    "viên",
 }
 
 
@@ -105,14 +150,34 @@ def resolve_canonical_group(
 ) -> str | None:
     """
     Quy nhãn DINO-X (label) và tiêu đề bài đăng về Nhóm đồ vật chuẩn (canonical_group)
-    trong 24 nhóm ITEM_RULES.
-    Ưu tiên từ khóa đồ vật cụ thể trong tiêu đề bài đăng (tránh trường hợp DINO-X gán nhầm nhãn
-    do thương hiệu trùng tên như 'ổ SSD Samsung'), sau đó đối chiếu nhãn DINO-X.
+    phục vụ Semantic Gate.
+    Ưu tiên từ khóa đồ vật cụ thể trong tiêu đề bài đăng (tách chi tiết hộp bút, ổ cứng vs USB,
+    CCCD vs thẻ sinh viên vs hộ chiếu, sạc dự phòng vs sạc laptop), sau đó đối chiếu ITEM_RULES
+    và nhãn DINO-X.
     """
     if post_title:
         norm_title = _normalize_label(post_title)
-        if re.search(r"(?<!\w)(ssd|hdd|ổ cứng|usb|thẻ nhớ)(?!\w)", norm_title):
-            return "usb/ổ cứng"
+        # 1. Hộp bút / bóp đựng bút (tránh bắt nhầm chữ 'bóp' vào nhóm 'ví/bóp')
+        if re.search(r"(?<!\w)(bóp đựng bút|bóp viết|hộp bút|hộp đựng bút)(?!\w)", norm_title):
+            return "bút/hộp bút"
+        # 2. Tách riêng Ổ cứng (SSD/HDD) và USB nhỏ
+        if re.search(r"(?<!\w)(ssd|hdd|ổ cứng)(?!\w)", norm_title):
+            return "ổ cứng"
+        if re.search(r"(?<!\w)(usb|flash drive|thẻ nhớ)(?!\w)", norm_title):
+            return "usb"
+        # 3. Tách riêng các loại giấy tờ tùy thân phổ biến: CCCD/CMND vs Thẻ sinh viên vs Hộ chiếu
+        if re.search(r"(?<!\w)(căn cước|cccd|cmnd|chứng minh nhân dân)(?!\w)", norm_title):
+            return "cccd/cmnd"
+        if re.search(r"(?<!\w)(thẻ sinh viên|thẻ học sinh|thẻ sv)(?!\w)", norm_title):
+            return "thẻ sinh viên"
+        if re.search(r"(?<!\w)(hộ chiếu|passport)(?!\w)", norm_title):
+            return "hộ chiếu"
+        # 4. Tách riêng Sạc dự phòng và Sạc laptop khỏi Sạc/cáp điện thoại
+        if re.search(r"(?<!\w)(sạc dự phòng|pin dự phòng)(?!\w)", norm_title):
+            return "sạc dự phòng"
+        if re.search(r"(?<!\w)(sạc laptop|bộ sạc laptop|cục sạc laptop)(?!\w)", norm_title):
+            return "sạc laptop"
+
         _, title_group = extract_object_from_title(post_title)
         if title_group:
             return title_group
@@ -157,29 +222,54 @@ def compute_image_score(
     return max(0.0, min(1.0, raw_sim))
 
 
-def aggregate_multi_image_scores(
+def compute_mean_embedding_score(
+    vecs_a: list[list[float]] | None,
+    vecs_b: list[list[float]] | None,
+) -> float:
+    """
+    Thuật toán A2 (Mean Embedding):
+    Tính vector trung bình (Centroid) của các vector L2 thuộc Bài A và Bài B,
+    chuẩn hóa lại L2 cho từng vector trung bình rồi tính Cosine Similarity.
+    """
+    if not vecs_a or not vecs_b:
+        return 0.0
+
+    dim = len(vecs_a[0])
+    if dim == 0 or any(len(v) != dim for v in vecs_a) or any(len(v) != dim for v in vecs_b):
+        return 0.0
+
+    mean_a = [0.0] * dim
+    for v in vecs_a:
+        for i, val in enumerate(v):
+            mean_a[i] += float(val)
+
+    mean_b = [0.0] * dim
+    for v in vecs_b:
+        for i, val in enumerate(v):
+            mean_b[i] += float(val)
+
+    return compute_image_score(vec_a=mean_a, vec_b=mean_b)
+
+
+def compute_multi_image_algorithms(
     pair_entries: list[dict[str, Any]],
     *,
+    vecs_a: list[list[float]] | None = None,
+    vecs_b: list[list[float]] | None = None,
+    top_k: int = TOPK_AVERAGE_K,
     bonus_threshold: float = MULTI_VIEW_THRESHOLD,
     base_bonus_weight: float = MULTI_VIEW_BONUS_WEIGHT,
+    algorithm: str = "greedy_bipartite_bonus",
 ) -> dict[str, Any]:
     """
-    Thuật toán gộp ma trận N x M ảnh giữa 2 bài đăng (Chọn Max & Gạch Hàng/Cột):
-    - pair_entries: danh sách các dict chứa:
-        {
-            "row_id": ID vật thể bài A (hoặc chỉ số hàng),
-            "col_id": ID vật thể bài B (hoặc chỉ số cột),
-            "similarity": Điểm S_ij của cặp ảnh (float trong [0, 1]),
-            ... (các trường metadata tùy chọn)
-        }
-    - Thực hiện tối đa K = min(N, M) vòng:
-      + Vòng 1: Chọn ô có similarity cao nhất toàn bảng làm s_1 (cặp đại diện).
-        Gạch bỏ hàng row_id và cột col_id của ô đó.
-      + Vòng k (k >= 2): Trên các hàng và cột chưa bị gạch, chọn ô lớn nhất làm s_k,
-        rồi gạch bỏ hàng và cột của ô đó.
-    - Công thức tổng quát:
-      image_score(A, B) = min(1.0, s_1 + sum_{k=2..K} (0.15 / 2^(k-2)) * max(0, s_k - 0.70))
+    Tính điểm ghép đa ảnh theo cả 5 thuật toán Nhóm A ngay sau bước CLIP Embedding + L2:
+    1. max_cosine: Max Cosine 1-1 trên toàn ma trận N x M (s_1)
+    2. mean_embedding: Cosine giữa 2 vector trung bình đã chuẩn hóa L2 của 2 bài đăng
+    3. topk_average: Trung bình cộng của min(top_k, N*M) cặp điểm lớn nhất trong ma trận N x M
+    4. greedy_bipartite: Gạch Hàng/Cột lấy K = min(N, M) cặp độc lập rồi tính trung bình cộng
+    5. greedy_bipartite_bonus: Gạch Hàng/Cột lấy s_1 cộng thưởng đồng thuận đa góc chụp (s_k > 0.70)
     """
+    empty_scores = {k: 0.0 for k, _ in MULTI_IMAGE_ALGORITHMS}
     if not pair_entries:
         return {
             "image_score": 0.0,
@@ -187,6 +277,8 @@ def aggregate_multi_image_scores(
             "independent_scores": [],
             "matched_views_count": 0,
             "best_entry": None,
+            "selected_algorithm": algorithm,
+            "algo_scores": empty_scores,
         }
 
     sorted_entries = sorted(
@@ -194,7 +286,9 @@ def aggregate_multi_image_scores(
         key=lambda item: float(item.get("similarity", 0.0)),
         reverse=True,
     )
+    all_sims = [max(0.0, min(1.0, float(e.get("similarity", 0.0)))) for e in sorted_entries]
 
+    # Rút trích các cặp độc lập bằng Greedy Bipartite (Chọn Max & Gạch Hàng/Cột)
     used_rows: set[Any] = set()
     used_cols: set[Any] = set()
     independent_entries: list[dict[str, Any]] = []
@@ -213,24 +307,112 @@ def aggregate_multi_image_scores(
     ]
     s1 = independent_scores[0]
 
+    # 1. Max Cosine
+    score_max_cosine = float(s1)
+
+    # 2. Mean Embedding (Nếu truyền vecs_a, vecs_b thì tính chuẩn L2 Centroid; nếu không có thì trích từ pair_entries)
+    resolved_vecs_a = vecs_a
+    resolved_vecs_b = vecs_b
+    if resolved_vecs_a is None or resolved_vecs_b is None:
+        row_vec_map: dict[Any, list[float]] = {}
+        col_vec_map: dict[Any, list[float]] = {}
+        for entry in pair_entries:
+            if entry.get("row_vec") is not None and entry.get("row_id") not in row_vec_map:
+                row_vec_map[entry["row_id"]] = entry["row_vec"]
+            if entry.get("col_vec") is not None and entry.get("col_id") not in col_vec_map:
+                col_vec_map[entry["col_id"]] = entry["col_vec"]
+        if row_vec_map and col_vec_map:
+            resolved_vecs_a = list(row_vec_map.values())
+            resolved_vecs_b = list(col_vec_map.values())
+
+    if resolved_vecs_a and resolved_vecs_b:
+        score_mean_embedding = float(compute_mean_embedding_score(resolved_vecs_a, resolved_vecs_b))
+    else:
+        score_mean_embedding = float(sum(all_sims) / len(all_sims))
+
+    # 3. Top-K Average
+    k_limit = max(1, min(int(top_k), len(all_sims)))
+    score_topk_average = float(sum(all_sims[:k_limit]) / k_limit)
+
+    # 4. Greedy Bipartite (Mean of independent pairs)
+    score_greedy_bipartite = float(sum(independent_scores) / len(independent_scores))
+
+    # 5. Greedy Bipartite + Consensus Bonus
     bonus = 0.0
     for idx, sk in enumerate(independent_scores[1:], start=2):
         if sk > bonus_threshold:
             weight_k = base_bonus_weight / (2.0 ** (idx - 2))
             bonus += weight_k * (sk - bonus_threshold)
 
-    final_image_score = min(1.0, max(0.0, s1 + bonus))
+    score_greedy_bipartite_bonus = float(min(1.0, max(0.0, s1 + bonus)))
+
+    algo_scores = {
+        "max_cosine": score_max_cosine,
+        "mean_embedding": score_mean_embedding,
+        "topk_average": score_topk_average,
+        "greedy_bipartite": score_greedy_bipartite,
+        "greedy_bipartite_bonus": score_greedy_bipartite_bonus,
+    }
+
+    selected_algo = (
+        algorithm if algorithm in VALID_MULTI_IMAGE_ALGORITHMS else "greedy_bipartite_bonus"
+    )
+    selected_score = algo_scores[selected_algo]
+
     matched_views_count = sum(1 for s in independent_scores if s >= bonus_threshold)
     if matched_views_count == 0 and independent_scores:
         matched_views_count = 1
 
     return {
-        "image_score": float(final_image_score),
+        "image_score": float(selected_score),
         "best_pair_score": float(s1),
         "independent_scores": independent_scores,
         "matched_views_count": matched_views_count,
         "best_entry": independent_entries[0],
+        "selected_algorithm": selected_algo,
+        "algo_scores": algo_scores,
     }
+
+
+def aggregate_multi_image_scores(
+    pair_entries: list[dict[str, Any]],
+    *,
+    vecs_a: list[list[float]] | None = None,
+    vecs_b: list[list[float]] | None = None,
+    top_k: int = TOPK_AVERAGE_K,
+    bonus_threshold: float = MULTI_VIEW_THRESHOLD,
+    base_bonus_weight: float = MULTI_VIEW_BONUS_WEIGHT,
+    algorithm: str = "greedy_bipartite_bonus",
+) -> dict[str, Any]:
+    """
+    Hàm tổng hợp điểm đa ảnh cho cặp bài đăng (mặc định dùng greedy_bipartite_bonus,
+    hoặc chọn bất kỳ thuật toán nào trong 5 thuật toán Nhóm A).
+    """
+    return compute_multi_image_algorithms(
+        pair_entries,
+        vecs_a=vecs_a,
+        vecs_b=vecs_b,
+        top_k=top_k,
+        bonus_threshold=bonus_threshold,
+        base_bonus_weight=base_bonus_weight,
+        algorithm=algorithm,
+    )
+
+
+def is_semantic_mismatch(
+    canonical_lost_group: str | None,
+    canonical_found_group: str | None,
+) -> bool:
+    """
+    Kiểm tra Cổng Ngữ Nghĩa (Semantic Gate):
+    Trả về True khi cả 2 bài đăng đều đã xác định rõ nhóm vật thể chuẩn (canonical_group != None)
+    nhưng khác bản chất vật thể (ví dụ: "tai nghe" != "chuột", "ổ cứng" != "usb").
+    """
+    return (
+        canonical_lost_group is not None
+        and canonical_found_group is not None
+        and canonical_lost_group != canonical_found_group
+    )
 
 
 def compute_category_score(
@@ -243,11 +425,12 @@ def compute_category_score(
     found_title: str | None = None,
 ) -> float:
     """
-    Tính điểm tương đồng danh mục & nhóm đồ vật chuẩn hóa (ITEM_RULES) theo 4 trường hợp:
-    - TH 1 (1.0): Cùng nhóm đồ vật cụ thể (group_A == group_B != None) và cùng category_id
-    - TH 2 (0.8): Cùng nhóm đồ vật cụ thể (group_A == group_B != None) nhưng khác category_id
-    - TH 3 (0.5): Chưa rõ nhóm con ở 1 hoặc cả 2 bên (group is None) và cùng category_id
-    - TH 4 (0.0): Khác nhóm đồ vật cụ thể (group_A != group_B khi cả 2 != None) hoặc khác cả hai
+    Tính điểm tương đồng danh mục & nhóm đồ vật chuẩn hóa (ITEM_RULES) theo 5 mức:
+    - TH 1 (1.00): Cùng nhóm đồ vật cụ thể (group_A == group_B != None) và cùng category_id
+    - TH 2 (0.75): Cùng nhóm đồ vật cụ thể (group_A == group_B != None) nhưng khác category_id
+    - TH 3 (0.50): Chưa rõ nhóm con ở 1 hoặc cả 2 bên (group is None) và cùng category_id
+    - TH 4 (0.15): Cùng category_id (danh mục lớn) nhưng khác nhóm đồ vật cụ thể (group_A != group_B)
+    - TH 5 (0.00): Khác cả danh mục lớn lẫn nhóm đồ vật cụ thể
     """
     same_category = (
         lost_category_id is not None
@@ -260,13 +443,15 @@ def compute_category_score(
     # Khi cả 2 bài đều xác định rõ nhóm đồ vật cụ thể
     if group_lost is not None and group_found is not None:
         if group_lost == group_found:
-            return 1.0 if same_category else 0.8
-        # Đã rõ nhóm đồ vật nhưng khác loại nhau (VD: "tai nghe" != "usb/ổ cứng") -> 0.0
-        return 0.0
+            return 1.0 if same_category else 0.75
+        # Đã rõ nhóm đồ vật nhưng khác loại nhau (VD: "tai nghe" != "chuột"):
+        # Nếu cùng danh mục lớn trả về 0.15, khác danh mục lớn trả về 0.0
+        # (Sau đó Semantic Gate sẽ nhân phạt x0.35 vào tổng điểm)
+        return 0.15 if same_category else 0.0
 
     # Khi 1 trong 2 (hoặc cả 2) chỉ có nhãn chung chung (group is None)
     if same_category:
-        return 0.5
+        return 0.50
     return 0.0
 
 
@@ -309,8 +494,8 @@ def compute_time_score(
     """
     Tính độ hợp lý về thời gian (Exponential Time Decay):
     - Trả về None nếu 1 trong 2 bài đăng không có event_time.
-    - Nếu found_event_time >= lost_event_time - 1 ngày: exp(-0.05 * |delta_days|)
-    - Nếu found_event_time xảy ra trước lost_event_time quá 1 ngày: 0.1
+    - Nếu found_event_time >= lost_event_time - 4.5 ngày (dung sai khi người mất nhớ lệch ngày): exp(-0.05 * |delta_days|)
+    - Nếu found_event_time xảy ra trước lost_event_time quá 4.5 ngày: 0.1
     """
     if lost_event_time is None or found_event_time is None:
         return None
@@ -319,9 +504,87 @@ def compute_time_score(
     t_found = _to_utc(found_event_time)
     delta_days = (t_found - t_lost).total_seconds() / 86400.0
 
-    if delta_days < -1.0:
+    if delta_days < -4.5:
         return 0.1
     return float(math.exp(-decay_rate * abs(delta_days)))
+
+
+def compute_signal_combinations(
+    *,
+    image_score: float,
+    category_score: float | None = None,
+    location_score: float | None = None,
+    time_score: float | None = None,
+    canonical_lost_group: str | None = None,
+    canonical_found_group: str | None = None,
+) -> dict[str, float]:
+    """
+    Tính điểm cho cả 8 tổ hợp tín hiệu ghép cặp Nhóm B (từ Image Only đến Full Model)
+    dựa trên Trọng số thích nghi (Adaptive Weighted Sum) và Cổng Ngữ Nghĩa (Semantic Gate x0.35):
+    1. img_only     : Image
+    2. img_cat      : Image + Category (+ Semantic Gate)
+    3. img_loc      : Image + Location
+    4. img_time     : Image + Time
+    5. img_cat_loc  : Image + Category + Location (+ Semantic Gate)
+    6. img_cat_time : Image + Category + Time (+ Semantic Gate)
+    7. img_loc_time : Image + Location + Time
+    8. full_model   : Image + Category + Location + Time (+ Semantic Gate)
+    """
+    img_val = max(0.0, min(1.0, float(image_score)))
+    mismatch = is_semantic_mismatch(canonical_lost_group, canonical_found_group)
+    gate_factor = SEMANTIC_MISMATCH_PENALTY if mismatch else 1.0
+
+    def _adaptive_sum(
+        items: list[tuple[float | None, float]], *, apply_gate: bool = False
+    ) -> float:
+        active = [(float(s), w) for s, w in items if s is not None]
+        w_sum = sum(w for _, w in active)
+        if w_sum <= 0.0:
+            return 0.0
+        raw_score = float(sum(s * w for s, w in active) / w_sum)
+        return float(raw_score * gate_factor) if apply_gate else raw_score
+
+    return {
+        "img_only": img_val,
+        "img_cat": _adaptive_sum(
+            [(img_val, WEIGHT_IMAGE), (category_score, WEIGHT_CATEGORY)],
+            apply_gate=True,
+        ),
+        "img_loc": _adaptive_sum([(img_val, WEIGHT_IMAGE), (location_score, WEIGHT_LOCATION)]),
+        "img_time": _adaptive_sum([(img_val, WEIGHT_IMAGE), (time_score, WEIGHT_TIME)]),
+        "img_cat_loc": _adaptive_sum(
+            [
+                (img_val, WEIGHT_IMAGE),
+                (category_score, WEIGHT_CATEGORY),
+                (location_score, WEIGHT_LOCATION),
+            ],
+            apply_gate=True,
+        ),
+        "img_cat_time": _adaptive_sum(
+            [
+                (img_val, WEIGHT_IMAGE),
+                (category_score, WEIGHT_CATEGORY),
+                (time_score, WEIGHT_TIME),
+            ],
+            apply_gate=True,
+        ),
+        "img_loc_time": _adaptive_sum(
+            [
+                (img_val, WEIGHT_IMAGE),
+                (location_score, WEIGHT_LOCATION),
+                (time_score, WEIGHT_TIME),
+            ]
+        ),
+        "full_model": _adaptive_sum(
+            [
+                (img_val, WEIGHT_IMAGE),
+                (category_score, WEIGHT_CATEGORY),
+                (location_score, WEIGHT_LOCATION),
+                (time_score, WEIGHT_TIME),
+            ],
+            apply_gate=True,
+        ),
+    }
 
 
 def compute_match_scores(
@@ -344,8 +607,8 @@ def compute_match_scores(
     found_event_time: datetime | None = None,
 ) -> dict[str, Any]:
     """
-    Tính toàn bộ 4 chỉ số (image_score, category_score, location_score, time_score)
-    và tổng hợp total_score theo Trọng số thích nghi (Adaptive Weighted Sum).
+    Tính toàn bộ 4 chỉ số (image_score, category_score, location_score, time_score),
+    tổng hợp total_score theo Trọng số thích nghi (Adaptive Weighted Sum) và áp dụng Semantic Gate (x0.35).
     """
     if aggregated_image_score is not None:
         image_score = max(0.0, min(1.0, float(aggregated_image_score)))
@@ -369,6 +632,10 @@ def compute_match_scores(
     location_score = compute_location_score(lost_location, found_location)
     time_score = compute_time_score(lost_event_time, found_event_time)
 
+    c_lost_grp = resolve_canonical_group(lost_label, lost_title)
+    c_found_grp = resolve_canonical_group(found_label, found_title)
+    mismatch = is_semantic_mismatch(c_lost_grp, c_found_grp)
+
     signals: list[tuple[float | None, float]] = [
         (image_score, WEIGHT_IMAGE),
         (category_score, WEIGHT_CATEGORY),
@@ -376,13 +643,16 @@ def compute_match_scores(
         (time_score, WEIGHT_TIME),
     ]
 
-    active_signals = [(score, weight) for score, weight in signals if score is not None]
+    active_signals: list[tuple[float, float]] = [
+        (float(score), float(weight)) for score, weight in signals if score is not None
+    ]
     weight_sum = sum(weight for _, weight in active_signals)
-    total_score = (
+    raw_total = (
         sum(score * weight for score, weight in active_signals) / weight_sum
         if weight_sum > 0
         else 0.0
     )
+    total_score = raw_total * SEMANTIC_MISMATCH_PENALTY if mismatch else raw_total
 
     return {
         "image_score": float(image_score),
@@ -391,8 +661,10 @@ def compute_match_scores(
         "category_score": float(category_score),
         "location_score": float(location_score) if location_score is not None else None,
         "time_score": float(time_score) if time_score is not None else None,
+        "raw_total_score": float(raw_total),
+        "semantic_mismatch": mismatch,
         "total_score": float(total_score),
         "active_weights_sum": round(float(weight_sum), 4),
-        "canonical_lost_group": resolve_canonical_group(lost_label, lost_title),
-        "canonical_found_group": resolve_canonical_group(found_label, found_title),
+        "canonical_lost_group": c_lost_grp,
+        "canonical_found_group": c_found_grp,
     }
