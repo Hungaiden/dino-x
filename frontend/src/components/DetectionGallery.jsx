@@ -467,7 +467,7 @@ const DetectionGallery = () => {
             onClick={() => handleRunEvaluation(selectedAlgorithm)}
             disabled={evaluating}
             className="flex items-center gap-1.5 px-3.5 py-2 bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-600 hover:to-orange-700 text-white text-xs sm:text-sm font-extrabold rounded-xl shadow-xs transition-all active:scale-95 disabled:opacity-50"
-            title="Chấm điểm độ chính xác 5 thuật toán (Nhóm A) × 8 tổ hợp (Nhóm B) trên 37 cặp đáp án chuẩn (Hit@1, MRR, NDCG)"
+            title={`Chấm điểm độ chính xác 5 thuật toán (Nhóm A) × 8 tổ hợp (Nhóm B) trên ${evalData?.summary?.total_ground_truths || 68} cặp đáp án chuẩn (Hit@1, MRR, NDCG)`}
           >
             <Star size={15} className={evaluating ? 'animate-spin' : ''} fill="currentColor" />
             {evaluating ? 'Đang chấm điểm...' : '📊 Chấm Điểm Độ Chính Xác AI'}
@@ -508,13 +508,13 @@ const DetectionGallery = () => {
         const maxHit3A = Math.max(...rowsA.map((r) => (r[evalDirection] || r.lost_to_found)?.hit_at_3 || 0));
         const maxMrrA = Math.max(...rowsA.map((r) => (r[evalDirection] || r.lost_to_found)?.mrr || 0));
         const maxNdcg5A = Math.max(...rowsA.map((r) => (r[evalDirection] || r.lost_to_found)?.ndcg_at_5 || 0));
-        const maxGapA = Math.max(...rowsA.map((r) => (r[evalDirection] || r.lost_to_found)?.score_gap || 0));
+        const maxGapA = Math.max(...rowsA.map((r) => (r[evalDirection] || r.lost_to_found)?.score_gap ?? -Infinity));
 
         const maxHit1B = Math.max(...groupBRows.map((r) => (r[evalDirection] || r.lost_to_found)?.hit_at_1 || 0));
         const maxHit3B = Math.max(...groupBRows.map((r) => (r[evalDirection] || r.lost_to_found)?.hit_at_3 || 0));
         const maxMrrB = Math.max(...groupBRows.map((r) => (r[evalDirection] || r.lost_to_found)?.mrr || 0));
         const maxNdcg5B = Math.max(...groupBRows.map((r) => (r[evalDirection] || r.lost_to_found)?.ndcg_at_5 || 0));
-        const maxGapB = Math.max(...groupBRows.map((r) => (r[evalDirection] || r.lost_to_found)?.score_gap || 0));
+        const maxGapB = Math.max(...groupBRows.map((r) => (r[evalDirection] || r.lost_to_found)?.score_gap ?? -Infinity));
 
         const allPairs = evalData.pair_details || [];
         const getPairRanksForActiveSelection = (item) => {
@@ -600,7 +600,7 @@ const DetectionGallery = () => {
                     ✅ Ground Truth: {evalData.summary?.ready_pairs}/{evalData.summary?.total_ground_truths} cặp chuẩn (100%)
                   </span>
                   <span className="bg-black/20 px-2.5 py-0.5 rounded-full font-bold">
-                    🗂️ Tập Ứng Viên: {evalData.summary?.candidate_lost_posts_pool} Bài Mất (Lost) × {evalData.summary?.candidate_found_posts_pool} Bài Nhặt (Found) = {(evalData.summary?.candidate_lost_posts_pool || 56) + (evalData.summary?.candidate_found_posts_pool || 65)} bài
+                    🗂️ Tập Ứng Viên: {evalData.summary?.candidate_lost_posts_pool} Bài Mất (Lost) × {evalData.summary?.candidate_found_posts_pool} Bài Nhặt (Found) = {(evalData.summary?.candidate_lost_posts_pool || 116) + (evalData.summary?.candidate_found_posts_pool || 129)} bài
                   </span>
                   <span className="bg-black/25 px-2.5 py-0.5 rounded-full font-bold">
                     ⚙️ Đang xem: {GROUP_A_ALGORITHMS.find((a) => a.key === selectedAlgorithm)?.shortName} × {GROUP_B_COMBINATIONS.find((c) => c.key === selectedCombo)?.shortName}
@@ -650,7 +650,7 @@ const DetectionGallery = () => {
                       : 'bg-white text-gray-700 border border-gray-200 hover:bg-gray-50'
                   }`}
                 >
-                  ➡️ Chiều Thuận: Lost → Found ({evalData.summary?.ready_pairs || 37} truy vấn)
+                  ➡️ Chiều Thuận: Lost → Found ({evalData.summary?.ready_pairs || 68} truy vấn)
                 </button>
                 <button
                   onClick={() => setEvalDirection('found_to_lost')}
@@ -660,7 +660,7 @@ const DetectionGallery = () => {
                       : 'bg-white text-gray-700 border border-gray-200 hover:bg-gray-50'
                   }`}
                 >
-                  ⬅️ Chiều Ngược: Found → Lost ({evalData.summary?.ready_pairs || 37} truy vấn)
+                  ⬅️ Chiều Ngược: Found → Lost ({evalData.summary?.ready_pairs || 68} truy vấn)
                 </button>
                 <button
                   onClick={() => setEvalDirection('bidirectional')}
@@ -670,7 +670,7 @@ const DetectionGallery = () => {
                       : 'bg-white text-gray-700 border border-gray-200 hover:bg-gray-50'
                   }`}
                 >
-                  🔄 Trung Bình Cả 2 Chiều ({(evalData.summary?.ready_pairs || 37) * 2} truy vấn)
+                  🔄 Trung Bình Cả 2 Chiều ({(evalData.summary?.ready_pairs || 68) * 2} truy vấn)
                 </button>
               </div>
             </div>
@@ -734,7 +734,9 @@ const DetectionGallery = () => {
 
                     <div className="bg-amber-50 border border-amber-200 p-3.5 rounded-xl">
                       <p className="text-[10px] font-extrabold text-amber-800 uppercase">Biên Độ Phân Tách (Δ Gap)</p>
-                      <p className="text-2xl font-black text-amber-700 mt-1">+{formatPercent(activeMetrics.score_gap)}</p>
+                      <p className="text-2xl font-black text-amber-700 mt-1">
+                        {activeMetrics.score_gap >= 0 ? '+' : ''}{formatPercent(activeMetrics.score_gap)}
+                      </p>
                       <p className="text-[10px] text-amber-800 font-semibold mt-0.5">
                         Đúng: {formatPercent(activeMetrics.mean_positive_score)} vs Sai: {formatPercent(activeMetrics.mean_hard_negative_score)}
                       </p>
@@ -778,7 +780,7 @@ const DetectionGallery = () => {
                           const isTopHit3 = m.hit_at_3 === maxHit3A && maxHit3A > 0;
                           const isTopMrr = m.mrr === maxMrrA && maxMrrA > 0;
                           const isTopNdcg5 = m.ndcg_at_5 === maxNdcg5A && maxNdcg5A > 0;
-                          const isTopGap = m.score_gap === maxGapA && maxGapA > 0;
+                          const isTopGap = m.score_gap === maxGapA && rowsA.length > 0;
 
                           return (
                             <tr
@@ -834,7 +836,7 @@ const DetectionGallery = () => {
                                 {formatPercent(m.mean_hard_negative_score)}
                               </td>
                               <td className={`py-3 px-2.5 text-center font-mono ${isTopGap ? 'font-extrabold text-amber-700 bg-amber-50/60' : 'text-amber-700 font-bold'}`}>
-                                +{formatPercent(m.score_gap)}
+                                {m.score_gap >= 0 ? '+' : ''}{formatPercent(m.score_gap)}
                               </td>
                             </tr>
                           );
@@ -976,7 +978,7 @@ const DetectionGallery = () => {
                                 {formatPercent(m.mean_hard_negative_score)}
                               </td>
                               <td className={`py-3 px-2.5 text-center font-mono ${isTopGap ? 'font-extrabold text-amber-700 bg-amber-50/60' : 'text-amber-700 font-bold'}`}>
-                                +{formatPercent(m.score_gap)}
+                                {m.score_gap >= 0 ? '+' : ''}{formatPercent(m.score_gap)}
                               </td>
                             </tr>
                           );
