@@ -1,7 +1,7 @@
 from geoalchemy2 import Geometry
-from sqlalchemy import Column, DateTime, ForeignKey, String, Text
+from sqlalchemy import Column, DateTime, Float, ForeignKey, String, Text
 from sqlalchemy import Enum as SQLEnum
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.sql import func, text
 
 from app.models.base import Base
@@ -19,6 +19,10 @@ class Post(Base):
     description = Column(Text)
     location_name = Column(String)
     location_coords = Column(Geometry("POINT"))
+    latitude = Column(Float, nullable=True)
+    longitude = Column(Float, nullable=True)
+    radius_meters = Column(Float, nullable=False, server_default=text("300.0"), default=300.0)
+    route_points = Column(JSONB, nullable=True)
     event_time = Column(DateTime(timezone=True))
     status = Column(SQLEnum(PostStatusEnum, name="post_status_enum"), server_default="active")
     created_at = Column(DateTime(timezone=True), server_default=func.now())

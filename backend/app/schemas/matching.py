@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -14,6 +15,9 @@ class MatchScoreBreakdown(BaseModel):
     matched_views_count: int = 1
     category_score: float | None = None
     location_score: float | None = None
+    distance_meters: float | None = None
+    radius_meters: float | None = None
+    is_location_matched: bool | None = None
     time_score: float | None = None
     active_weights_sum: float = 1.0
     canonical_lost_group: str | None = None
@@ -36,6 +40,10 @@ class CandidatePostSummary(BaseModel):
     category_name: str | None = None
     canonical_group: str | None = None
     location_name: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    radius_meters: float | None = None
+    route_points: list[dict[str, Any]] = []
     event_time: datetime | None = None
     created_at: datetime | None = None
     primary_image_url: str | None = None

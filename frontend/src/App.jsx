@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
-import { PlusCircle, Sparkles, Database } from 'lucide-react';
+import { PlusCircle, Sparkles, Database, MapPin } from 'lucide-react';
 import CreatePostForm from './components/CreatePostForm';
 import DetectionGallery from './components/DetectionGallery';
+import MapExplorer from './components/MapExplorer';
 
 function App() {
-  const [activeTab, setActiveTab] = useState('create'); // 'create' | 'detection'
+  const [activeTab, setActiveTab] = useState('create'); // 'create' | 'map' | 'detection'
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 pb-16">
@@ -28,7 +29,7 @@ function App() {
           <nav className="flex items-center gap-1.5 p-1 bg-gray-100 rounded-2xl">
             <button
               onClick={() => setActiveTab('create')}
-              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all ${
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer ${
                 activeTab === 'create'
                   ? 'bg-white text-indigo-600 shadow-sm'
                   : 'text-gray-600 hover:text-gray-900 hover:bg-gray-200/60'
@@ -39,15 +40,27 @@ function App() {
             </button>
 
             <button
+              onClick={() => setActiveTab('map')}
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+                activeTab === 'map'
+                  ? 'bg-white text-indigo-600 shadow-sm'
+                  : 'text-gray-600 hover:text-gray-900 hover:bg-gray-200/60'
+              }`}
+            >
+              <MapPin size={16} />
+              2. Bản Đồ & Đối Chiếu Lộ Trình
+            </button>
+
+            <button
               onClick={() => setActiveTab('detection')}
-              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all ${
+              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer ${
                 activeTab === 'detection'
                   ? 'bg-white text-indigo-600 shadow-sm'
                   : 'text-gray-600 hover:text-gray-900 hover:bg-gray-200/60'
               }`}
             >
               <Sparkles size={16} />
-              2. Kho Bài Đăng & Tìm Kiếm AI (Grounding DINO)
+              3. Kho Bài Đăng & Tìm Kiếm AI
             </button>
           </nav>
         </div>
@@ -57,6 +70,10 @@ function App() {
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-6">
         {activeTab === 'create' && (
           <CreatePostForm onNavigateToDetection={() => setActiveTab('detection')} />
+        )}
+
+        {activeTab === 'map' && (
+          <MapExplorer />
         )}
 
         {activeTab === 'detection' && (

@@ -6,6 +6,7 @@ from app.ai.detection.dino_client import DinoDetectionResult
 from app.api.routes.posts import create_post
 from app.models.enums import PostStatusEnum, PostTypeEnum, ProcessingStatusEnum
 from app.services.detection_service import detection_service
+from app.services.post_service import normalize_location_payload
 
 
 def test_process_single_image_stops_at_embedding_and_uses_base64_for_local_minio():
@@ -73,9 +74,7 @@ def test_process_single_image_stops_at_embedding_and_uses_base64_for_local_minio
             "app.services.detection_service.dino_client.detect_objects",
             return_value=[DinoDetectionResult("wallet", 0.88, [10.0, 20.0, 120.0, 220.0])],
         ) as mock_detect,
-        patch(
-            "app.services.detection_service.detected_object_repo.delete_by_image_id"
-        ),
+        patch("app.services.detection_service.detected_object_repo.delete_by_image_id"),
         patch(
             "app.services.detection_service.detected_object_repo.create_detected_object",
             return_value=fake_saved_obj,
@@ -84,9 +83,7 @@ def test_process_single_image_stops_at_embedding_and_uses_base64_for_local_minio
             "app.services.detection_service.embedding_service.embed_objects_safely",
             return_value={"total": 1, "embedded": 1, "skipped": 0, "failed": 0, "errors": []},
         ) as mock_embed,
-        patch(
-            "app.services.detection_service.matching_service.match_post_safely"
-        ) as mock_match,
+        patch("app.services.detection_service.matching_service.match_post_safely") as mock_match,
     ):
         result = detection_service.process_single_image(mock_db, mock_image)
 
@@ -176,3 +173,28 @@ def test_create_post_runs_synchronously_to_embedding():
     mock_bg.add_task.assert_not_called()
     assert response["id"] == post_id
     assert response["pipeline_results"] == fake_pipeline
+
+
+def test_normalize_location_payload_for_lost_and_found():
+    # 1. Tin LOST có lộ trình 3 điểm -> latitude, longitude lấy từ điểm đầu tiên route_points[0]
+    raw_json = '[{"order": 2, "latitude": 10.78, "longitude": 106.66}, {"order": 1, "latitude": 10.77, "longitude": 106.65}, {"order": 3, "latitude": 10.79, "longitude": 106.67}]'
+    lat, lng, radius, pts = normalize_location_payload(
+        PostTypeEnum.lost,
+        radius_meters=450.0,
+        route_points=raw_json,
+    )
+    assert lat == 10.77
+    assert lng == 106.65
+    assert radius == 450.0
+    assert len(pts) == 3
+    assert [p["order"] for p in pts] == [1, 2, 3]
+
+    # 2. Tin FOUND luôn giới hạn đúng 1 điểm duy nhất dù truyền nhiều điểm
+    lat_f, lng_f, radius_f, pts_f = normalize_location_payload(
+        PostTypeEnum.found,
+        route_points=raw_json,
+    )
+    assert lat_f == 10.77
+    assert lng_f == 106.65
+    assert radius_f == 300.0
+    assert len(pts_f) == 1

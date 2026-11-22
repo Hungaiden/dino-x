@@ -6,9 +6,11 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.ai.matching.scorer import (
+    DEFAULT_ROUTE_RADIUS_METERS,
     VALID_MULTI_IMAGE_ALGORITHMS,
     compute_image_score,
     compute_multi_image_algorithms,
+    evaluate_route_match,
 )
 from app.models.category import Category
 from app.models.detected_object import DetectedObject
@@ -571,6 +573,26 @@ class MatchingService:
             image_urls = [img.original_url for img in cand_images if img.original_url]
             primary_img_url = image_urls[0] if image_urls else None
 
+            lost_p = post if is_source_lost else cand_post
+            found_p = cand_post if is_source_lost else post
+            geo_eval = evaluate_route_match(
+                getattr(found_p, "latitude", None),
+                getattr(found_p, "longitude", None),
+                getattr(lost_p, "route_points", None),
+                lost_lat=getattr(lost_p, "latitude", None),
+                lost_lng=getattr(lost_p, "longitude", None),
+                radius_meters=float(
+                    getattr(lost_p, "radius_meters", None) or DEFAULT_ROUTE_RADIUS_METERS
+                ),
+            )
+            cand_lat = getattr(cand_post, "latitude", None)
+            cand_lng = getattr(cand_post, "longitude", None)
+            cand_route = getattr(cand_post, "route_points", None) or (
+                [{"order": 1, "latitude": float(cand_lat), "longitude": float(cand_lng)}]
+                if cand_lat is not None and cand_lng is not None
+                else []
+            )
+
             items.append(
                 {
                     "match_id": str(r.id),
@@ -584,7 +606,18 @@ class MatchingService:
                         "best_pair_image_score": round(best_pair_sim, 4),
                         "matched_views_count": views_count,
                         "category_score": None,
-                        "location_score": None,
+                        "location_score": (
+                            round(float(geo_eval["location_score"]), 4)
+                            if geo_eval["location_score"] is not None
+                            else None
+                        ),
+                        "distance_meters": geo_eval["distance_meters"],
+                        "radius_meters": geo_eval["radius_meters"],
+                        "is_location_matched": (
+                            geo_eval["is_matched"]
+                            if geo_eval["distance_meters"] is not None
+                            else None
+                        ),
                         "time_score": None,
                         "active_weights_sum": 1.0,
                         "canonical_lost_group": None,
@@ -617,6 +650,12 @@ class MatchingService:
                         "category_name": cat_name,
                         "canonical_group": None,
                         "location_name": cand_post.location_name,
+                        "latitude": float(cand_lat) if cand_lat is not None else None,
+                        "longitude": float(cand_lng) if cand_lng is not None else None,
+                        "radius_meters": float(
+                            getattr(cand_post, "radius_meters", None) or DEFAULT_ROUTE_RADIUS_METERS
+                        ),
+                        "route_points": cand_route,
                         "event_time": cand_post.event_time,
                         "created_at": cand_post.created_at,
                         "primary_image_url": primary_img_url,
