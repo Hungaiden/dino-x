@@ -20,13 +20,16 @@ MULTI_VIEW_THRESHOLD = 0.70
 MULTI_VIEW_BONUS_WEIGHT = 0.15
 TOPK_AVERAGE_K = 3
 
+# Thuật toán ghép đa ảnh mặc định (Được lựa chọn độc quyền từ Tập Validation Val-34)
+DEFAULT_MULTI_IMAGE_ALGORITHM = "greedy_bipartite"
+
 # Danh sách 5 thuật toán Nhóm A (Ghép đa ảnh từ vector L2 CLIP)
 MULTI_IMAGE_ALGORITHMS: list[tuple[str, str]] = [
     ("max_cosine", "1. Max Cosine (Cặp ảnh lớn nhất 1-1)"),
     ("mean_embedding", "2. Mean Embedding (Vector trung bình L2)"),
     ("topk_average", "3. Top-K Average (Trung bình Top-3 cặp cao nhất)"),
     ("greedy_bipartite", "4. Greedy Bipartite (Gạch Hàng/Cột - Trung bình cặp độc lập)"),
-    ("greedy_bipartite_bonus", "5. Greedy Bipartite + Consensus Bonus (Đề xuất)"),
+    ("greedy_bipartite_bonus", "5. Greedy Bipartite + Consensus Bonus"),
 ]
 VALID_MULTI_IMAGE_ALGORITHMS = {k for k, _ in MULTI_IMAGE_ALGORITHMS}
 

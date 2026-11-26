@@ -70,7 +70,7 @@ export const triggerPostMatching = async (
   postId,
   topK = 10,
   minScore = 0.3,
-  algorithm = 'greedy_bipartite_bonus'
+  algorithm = 'greedy_bipartite'
 ) => {
   const response = await api.post(
     `/matching/post/${postId}?top_k=${topK}&min_score=${minScore}&algorithm=${algorithm}`
@@ -82,7 +82,7 @@ export const triggerMatchingBackfill = async (
   limitPosts = 200,
   topK = 10,
   minScore = 0.3,
-  algorithm = 'greedy_bipartite_bonus'
+  algorithm = 'greedy_bipartite'
 ) => {
   const response = await api.post(
     `/matching/backfill?limit_posts=${limitPosts}&top_k=${topK}&min_score=${minScore}&algorithm=${algorithm}`
@@ -94,7 +94,7 @@ export const getPostMatches = async (
   postId,
   minScore = 0.0,
   limit = 20,
-  algorithm = 'greedy_bipartite_bonus'
+  algorithm = 'greedy_bipartite'
 ) => {
   const response = await api.get(`/matching/post/${postId}`, {
     params: { min_score: minScore, limit, algorithm },
@@ -108,11 +108,12 @@ export const updateMatchStatus = async (matchId, status) => {
 };
 
 export const evaluateGroundTruths = async (
-  algorithm = 'greedy_bipartite_bonus',
-  combo = 'full_model'
+  algorithm = 'greedy_bipartite',
+  combo = 'full_model',
+  split = 'all'
 ) => {
   const response = await api.get('/matching/evaluate', {
-    params: { algorithm, combo },
+    params: { algorithm, combo, split },
   });
   return response.data;
 };

@@ -1,11 +1,13 @@
 import logging
 import math
 import uuid
+from collections import defaultdict
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from app.ai.matching.scorer import (
+    DEFAULT_MULTI_IMAGE_ALGORITHM,
     MULTI_IMAGE_ALGORITHMS,
     SIGNAL_COMBINATIONS,
     VALID_MULTI_IMAGE_ALGORITHMS,
@@ -26,6 +28,81 @@ from app.models.object_embedding import ObjectEmbedding
 from app.models.post import Post
 
 logger = logging.getLogger(__name__)
+
+# Các chế độ tách Tập Validation / Hold-out Test chống rò rỉ tham số (Zero Test-Set Leakage)
+EVALUATION_SPLITS: list[tuple[str, str]] = [
+    ("all", "Toàn bộ tập dữ liệu (Full-68: 68 cặp = 136 truy vấn / Bể 245 bài)"),
+    ("val_disjoint", "Tập Validation Cô Lập Tuyệt Đối (Val-34: 34 cặp = 68 truy vấn / Bể Val 123 bài)"),
+    ("test_disjoint", "Tập Hold-out Test Cô Lập Tuyệt Đối (Test-34: 34 cặp = 68 truy vấn / Bể Test 122 bài, 0% trùng Val)"),
+    ("val_open", "Tập Validation Bể Mở (Val-34: 34 cặp = 68 truy vấn / Bể 245 bài)"),
+    ("test_open", "Tập Hold-out Test Bể Mở (Test-34: 34 cặp = 68 truy vấn / Bể 245 bài)"),
+]
+VALID_EVALUATION_SPLITS = {k for k, _ in EVALUATION_SPLITS}
+EVALUATION_SPLIT_NAMES = dict(EVALUATION_SPLITS)
+
+
+def partition_validation_test_sets(
+    gt_items: list[dict[str, Any]],
+    distractor_items: list[dict[str, Any]],
+) -> dict[str, set[Any]]:
+    """
+    Phân chia xác định (Deterministic Stratified 50/50 Split) theo đơn vị cặp Ground Truth
+    và phân chia độc lập 109 bài nhiễu lẻ để tạo ra 2 bể ứng viên cô lập tuyệt đối:
+    - Quy tắc 1: Chia theo đơn vị Cặp chuẩn P_i = (L_i, F_i) phân tầng theo canonical_group
+      (chỉ số chẵn -> Val-34, chỉ số lẻ -> Test-34).
+    - Quy tắc 2: Chia 109 bài nhiễu độc lập phân tầng theo (post_type, canonical_group)
+      (chỉ số chẵn -> Val-Pool, chỉ số lẻ -> Test-Pool).
+    - Đảm bảo: Val-Pool ∩ Test-Pool = ∅ (0 bài đăng giao nhau).
+    """
+    gts_by_group: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for item in gt_items:
+        grp = item.get("canonical_group") or "other"
+        gts_by_group[grp].append(item)
+
+    val_gt_ids: set[Any] = set()
+    test_gt_ids: set[Any] = set()
+    val_gt_post_ids: set[Any] = set()
+    test_gt_post_ids: set[Any] = set()
+
+    toggle = 0
+    for grp in sorted(gts_by_group.keys()):
+        for item in gts_by_group[grp]:
+            if toggle % 2 == 0:
+                val_gt_ids.add(item["gt_id"])
+                val_gt_post_ids.add(item["lost_id"])
+                val_gt_post_ids.add(item["found_id"])
+            else:
+                test_gt_ids.add(item["gt_id"])
+                test_gt_post_ids.add(item["lost_id"])
+                test_gt_post_ids.add(item["found_id"])
+            toggle += 1
+
+    distractors_by_key: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for d_item in distractor_items:
+        key = (str(d_item.get("post_type") or ""), d_item.get("canonical_group") or "other")
+        distractors_by_key[key].append(d_item)
+
+    val_distractor_ids: set[Any] = set()
+    test_distractor_ids: set[Any] = set()
+    dtoggle = 0
+    for key in sorted(distractors_by_key.keys()):
+        for d_item in distractors_by_key[key]:
+            if dtoggle % 2 == 0:
+                val_distractor_ids.add(d_item["post_id"])
+            else:
+                test_distractor_ids.add(d_item["post_id"])
+            dtoggle += 1
+
+    return {
+        "val_gt_ids": val_gt_ids,
+        "test_gt_ids": test_gt_ids,
+        "val_gt_post_ids": val_gt_post_ids,
+        "test_gt_post_ids": test_gt_post_ids,
+        "val_distractor_ids": val_distractor_ids,
+        "test_distractor_ids": test_distractor_ids,
+        "val_pool_post_ids": val_gt_post_ids | val_distractor_ids,
+        "test_pool_post_ids": test_gt_post_ids | test_distractor_ids,
+    }
 
 
 def compute_ranking_metrics(
@@ -126,18 +203,20 @@ class EvaluationService:
         self,
         db: Session,
         *,
-        active_algorithm: str = "greedy_bipartite_bonus",
+        active_algorithm: str = DEFAULT_MULTI_IMAGE_ALGORITHM,
         active_combo: str = "full_model",
+        split_mode: str = "all",
     ) -> dict[str, Any]:
         selected_algo = (
             active_algorithm
             if active_algorithm in VALID_MULTI_IMAGE_ALGORITHMS
-            else "greedy_bipartite_bonus"
+            else DEFAULT_MULTI_IMAGE_ALGORITHM
         )
         selected_combo = active_combo if active_combo in VALID_SIGNAL_COMBINATIONS else "full_model"
+        selected_split = split_mode if split_mode in VALID_EVALUATION_SPLITS else "all"
         gt_rows = db.query(GroundTruth).order_by(GroundTruth.created_at.asc()).all()
 
-        all_posts = db.query(Post).all()
+        all_posts = db.query(Post).order_by(Post.created_at.asc()).all()
         posts_map: dict[uuid.UUID, Post] = {p.id: p for p in all_posts}
 
         categories_map: dict[uuid.UUID, str] = {
@@ -159,6 +238,13 @@ class EvaluationService:
             )
             objs_by_post.setdefault(obj.post_id, []).append((obj, vec))
 
+        def _post_canonical_group(p: Post) -> str | None:
+            p_objs = objs_by_post.get(p.id, [])
+            first_label = next((o.label for o, v in p_objs if v is not None and o.label), None)
+            if first_label is None:
+                first_label = next((o.label for o, _ in p_objs if o.label), None)
+            return resolve_canonical_group(first_label, p.title)
+
         embedded_lost_posts: list[Post] = []
         embedded_found_posts: list[Post] = []
         for p in all_posts:
@@ -169,6 +255,62 @@ class EvaluationService:
                 embedded_lost_posts.append(p)
             elif p.post_type == PostTypeEnum.found:
                 embedded_found_posts.append(p)
+
+        # Phân chia xác định (Deterministic Stratified 50/50 Split) cho 68 cặp GT và 109 bài nhiễu
+        gt_number_map: dict[uuid.UUID, int] = {}
+        gt_partition_inputs: list[dict[str, Any]] = []
+        all_gt_post_ids: set[uuid.UUID] = set()
+        for idx, gt in enumerate(gt_rows, start=1):
+            gt_number_map[gt.id] = idx
+            lp = posts_map.get(gt.lost_post_id)
+            fp = posts_map.get(gt.found_post_id)
+            if lp is not None and fp is not None:
+                all_gt_post_ids.add(lp.id)
+                all_gt_post_ids.add(fp.id)
+                gt_partition_inputs.append(
+                    {
+                        "gt_id": gt.id,
+                        "lost_id": lp.id,
+                        "found_id": fp.id,
+                        "canonical_group": _post_canonical_group(lp),
+                    }
+                )
+
+        distractor_partition_inputs: list[dict[str, Any]] = []
+        for p in all_posts:
+            if p.id not in all_gt_post_ids:
+                distractor_partition_inputs.append(
+                    {
+                        "post_id": p.id,
+                        "post_type": str(p.post_type),
+                        "canonical_group": _post_canonical_group(p),
+                    }
+                )
+
+        split_sets = partition_validation_test_sets(
+            gt_partition_inputs, distractor_partition_inputs
+        )
+        val_gt_ids = split_sets["val_gt_ids"]
+        test_gt_ids = split_sets["test_gt_ids"]
+        val_pool_post_ids = split_sets["val_pool_post_ids"]
+        test_pool_post_ids = split_sets["test_pool_post_ids"]
+
+        if selected_split in ("val_disjoint", "val_open"):
+            active_gt_rows = [gt for gt in gt_rows if gt.id in val_gt_ids]
+        elif selected_split in ("test_disjoint", "test_open"):
+            active_gt_rows = [gt for gt in gt_rows if gt.id in test_gt_ids]
+        else:
+            active_gt_rows = list(gt_rows)
+
+        if selected_split == "val_disjoint":
+            active_lost_pool = [p for p in embedded_lost_posts if p.id in val_pool_post_ids]
+            active_found_pool = [p for p in embedded_found_posts if p.id in val_pool_post_ids]
+        elif selected_split == "test_disjoint":
+            active_lost_pool = [p for p in embedded_lost_posts if p.id in test_pool_post_ids]
+            active_found_pool = [p for p in embedded_found_posts if p.id in test_pool_post_ids]
+        else:
+            active_lost_pool = embedded_lost_posts
+            active_found_pool = embedded_found_posts
 
         # Bộ nhớ đệm tính điểm 5 thuật toán Nhóm A x 8 tổ hợp Nhóm B (40 cấu hình) giữa mọi cặp (lost_p, found_p)
         pair_cache: dict[tuple[uuid.UUID, uuid.UUID], dict[str, Any]] = {}
@@ -296,7 +438,9 @@ class EvaluationService:
         ready_gt_count = 0
         missing_data_gt_count = 0
 
-        for gt in gt_rows:
+        for gt in active_gt_rows:
+            pair_num = gt_number_map.get(gt.id, 0)
+            pair_split_set = "val" if gt.id in val_gt_ids else "test"
             lost_p = posts_map.get(gt.lost_post_id)
             found_p = posts_map.get(gt.found_post_id)
 
@@ -315,6 +459,8 @@ class EvaluationService:
                 pair_details.append(
                     {
                         "ground_truth_id": str(gt.id),
+                        "pair_number": pair_num,
+                        "split_set": pair_split_set,
                         "data_status": "missing_embedding",
                         "notes": gt.notes,
                         "lost_post": {
@@ -349,10 +495,10 @@ class EvaluationService:
             gt_eval = evaluate_pair(lost_p, found_p)
 
             l2f_candidates_eval = [
-                (cand_f, evaluate_pair(lost_p, cand_f)) for cand_f in embedded_found_posts
+                (cand_f, evaluate_pair(lost_p, cand_f)) for cand_f in active_found_pool
             ]
             f2l_candidates_eval = [
-                (cand_l, evaluate_pair(cand_l, found_p)) for cand_l in embedded_lost_posts
+                (cand_l, evaluate_pair(cand_l, found_p)) for cand_l in active_lost_pool
             ]
 
             ranks_matrix_pair: dict[str, dict[str, dict[str, int | None]]] = {}
@@ -365,7 +511,7 @@ class EvaluationService:
                     true_sc = float(gt_eval["combos_by_algo"][ak][ck])
                     pos_scores_matrix[ak][ck].append(true_sc)
 
-                    # Chiều Lost -> Found
+                    # Chiều Lost -> Found (Fair Tie-Breaking: không ưu tiên ID đáp án đúng)
                     sorted_l2f = sorted(
                         [
                             (
@@ -376,7 +522,7 @@ class EvaluationService:
                             for cand_f, ev in l2f_candidates_eval
                             if ev["combos_by_algo"][ak][ck] > 0.0
                         ],
-                        key=lambda x: (x[1], x[2], 1 if x[0].id == found_p.id else 0),
+                        key=lambda x: (x[1], x[2]),
                         reverse=True,
                     )
                     rk_l2f = next(
@@ -393,7 +539,7 @@ class EvaluationService:
                     if neg_l2f:
                         neg_l2f_matrix[ak][ck].append(neg_l2f[0])
 
-                    # Chiều Found -> Lost
+                    # Chiều Found -> Lost (Fair Tie-Breaking: không ưu tiên ID đáp án đúng)
                     sorted_f2l = sorted(
                         [
                             (
@@ -404,7 +550,7 @@ class EvaluationService:
                             for cand_l, ev in f2l_candidates_eval
                             if ev["combos_by_algo"][ak][ck] > 0.0
                         ],
-                        key=lambda x: (x[1], x[2], 1 if x[0].id == lost_p.id else 0),
+                        key=lambda x: (x[1], x[2]),
                         reverse=True,
                     )
                     rk_f2l = next(
@@ -469,6 +615,8 @@ class EvaluationService:
             pair_details.append(
                 {
                     "ground_truth_id": str(gt.id),
+                    "pair_number": pair_num,
+                    "split_set": pair_split_set,
                     "data_status": "ready",
                     "notes": gt.notes,
                     "lost_post": {
@@ -618,13 +766,21 @@ class EvaluationService:
 
         return {
             "summary": {
-                "total_ground_truths": len(gt_rows),
+                "total_ground_truths": len(active_gt_rows),
+                "total_ground_truths_in_db": len(gt_rows),
                 "ready_pairs": ready_gt_count,
                 "missing_data_pairs": missing_data_gt_count,
-                "candidate_lost_posts_pool": len(embedded_lost_posts),
-                "candidate_found_posts_pool": len(embedded_found_posts),
+                "candidate_lost_posts_pool": len(active_lost_pool),
+                "candidate_found_posts_pool": len(active_found_pool),
                 "active_algorithm": selected_algo,
                 "active_combo": selected_combo,
+                "split_mode": selected_split,
+                "split_name": EVALUATION_SPLIT_NAMES.get(selected_split, selected_split),
+                "val_pairs_total": len(val_gt_ids),
+                "test_pairs_total": len(test_gt_ids),
+                "val_pool_size": len(val_pool_post_ids),
+                "test_pool_size": len(test_pool_post_ids),
+                "disjoint_pool_overlap": len(val_pool_post_ids & test_pool_post_ids),
                 "best_algorithm_key": best_algo_row["config_key"],
                 "best_algorithm_name": best_algo_row["config_name"],
             },

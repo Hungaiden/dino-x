@@ -49,7 +49,15 @@ const GROUP_A_ALGORITHMS = [
   { key: 'mean_embedding', shortName: '2. Mean Embedding', fullName: '2. Mean Embedding (Vector trung bình L2)' },
   { key: 'topk_average', shortName: '3. Top-K Average', fullName: '3. Top-K Average (Trung bình Top-3 cặp cao nhất)' },
   { key: 'greedy_bipartite', shortName: '4. Greedy Bipartite', fullName: '4. Greedy Bipartite (Gạch Hàng/Cột - Trung bình cặp độc lập)' },
-  { key: 'greedy_bipartite_bonus', shortName: '5. Bipartite + Bonus', fullName: '5. Greedy Bipartite + Consensus Bonus (Đề xuất)' },
+  { key: 'greedy_bipartite_bonus', shortName: '5. Bipartite + Bonus', fullName: '5. Greedy Bipartite + Consensus Bonus' },
+];
+
+const EVALUATION_SPLITS = [
+  { key: 'all', shortName: 'Toàn Bộ (Full-68)', desc: '68 cặp (136 truy vấn) / Bể 245 bài' },
+  { key: 'val_disjoint', shortName: 'Val-34 (Bể Cô Lập)', desc: '34 cặp (68 truy vấn) / Bể Val 123 bài' },
+  { key: 'test_disjoint', shortName: 'Test-34 (Bể Cô Lập)', desc: '34 cặp (68 truy vấn) / Bể Test 122 bài (0% trùng Val)' },
+  { key: 'val_open', shortName: 'Val-34 (Bể Mở)', desc: '34 cặp (68 truy vấn) / Bể 245 bài' },
+  { key: 'test_open', shortName: 'Test-34 (Bể Mở)', desc: '34 cặp (68 truy vấn) / Bể 245 bài' },
 ];
 
 const GROUP_B_COMBINATIONS = [
@@ -75,8 +83,9 @@ const DetectionGallery = () => {
   const [statusFilter, setStatusFilter] = useState('all');
   const [selectedCategory, setSelectedCategory] = useState('');
   const [search, setSearch] = useState('');
-  const [selectedAlgorithm, setSelectedAlgorithm] = useState('greedy_bipartite_bonus');
+  const [selectedAlgorithm, setSelectedAlgorithm] = useState('greedy_bipartite');
   const [selectedCombo, setSelectedCombo] = useState('full_model');
+  const [selectedSplit, setSelectedSplit] = useState('all');
   const [detailViewMode, setDetailViewMode] = useState('group_b');
   const [showFullMatrix, setShowFullMatrix] = useState(false);
 
@@ -102,12 +111,13 @@ const DetectionGallery = () => {
     setTimeout(() => setMessage(null), 4000);
   };
 
-  const handleRunEvaluation = async (algoOverride, comboOverride) => {
+  const handleRunEvaluation = async (algoOverride, comboOverride, splitOverride) => {
     const algo = typeof algoOverride === 'string' ? algoOverride : selectedAlgorithm;
     const combo = typeof comboOverride === 'string' ? comboOverride : selectedCombo;
+    const split = typeof splitOverride === 'string' ? splitOverride : selectedSplit;
     try {
       setEvaluating(true);
-      const data = await evaluateGroundTruths(algo, combo);
+      const data = await evaluateGroundTruths(algo, combo, split);
       setEvalData(data);
       setShowEvalPanel(true);
       showNotification(
@@ -124,7 +134,7 @@ const DetectionGallery = () => {
   const handleAlgorithmChange = async (newAlgo) => {
     setSelectedAlgorithm(newAlgo);
     if (showEvalPanel) {
-      handleRunEvaluation(newAlgo, selectedCombo);
+      handleRunEvaluation(newAlgo, selectedCombo, selectedSplit);
     }
     if (openMatchesPostId) {
       try {
@@ -140,8 +150,13 @@ const DetectionGallery = () => {
   const handleComboChange = async (newCombo) => {
     setSelectedCombo(newCombo);
     if (showEvalPanel) {
-      handleRunEvaluation(selectedAlgorithm, newCombo);
+      handleRunEvaluation(selectedAlgorithm, newCombo, selectedSplit);
     }
+  };
+
+  const handleSplitChange = async (newSplit) => {
+    setSelectedSplit(newSplit);
+    handleRunEvaluation(selectedAlgorithm, selectedCombo, newSplit);
   };
 
   const loadData = async () => {
@@ -633,6 +648,34 @@ const DetectionGallery = () => {
                 >
                   <X size={14} /> Thu gọn
                 </button>
+              </div>
+            </div>
+
+            {/* Thanh chọn Tập Đánh Giá (Validation / Hold-out Test Split — Zero Test-Set Leakage) */}
+            <div className="bg-indigo-50/80 px-5 py-3 border-b border-indigo-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+              <div className="flex flex-col">
+                <span className="text-xs font-extrabold text-indigo-950 uppercase tracking-wide">
+                  🧪 Phân tách dữ liệu Validation / Hold-out Test (Zero Test-Set Leakage):
+                </span>
+                <span className="text-[11px] text-indigo-700 font-semibold">
+                  {evalData.summary?.split_name || 'Toàn bộ 68 cặp chuẩn'} • Giao thoa Bể Cô Lập (Val ∩ Test): {evalData.summary?.disjoint_pool_overlap ?? 0} bài
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {EVALUATION_SPLITS.map((sp) => (
+                  <button
+                    key={sp.key}
+                    onClick={() => handleSplitChange(sp.key)}
+                    title={sp.desc}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition-all ${
+                      selectedSplit === sp.key
+                        ? 'bg-indigo-700 text-white shadow-sm'
+                        : 'bg-white text-gray-700 border border-indigo-200 hover:bg-indigo-50'
+                    }`}
+                  >
+                    {sp.shortName}
+                  </button>
+                ))}
               </div>
             </div>
 

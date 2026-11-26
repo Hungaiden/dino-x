@@ -334,3 +334,41 @@ def test_compute_signal_combinations_group_b():
     assert combos_mismatch["full_model"] == pytest.approx(
         0.35 * ((0.55 * 0.80 + 0.25 * 0.15 + 0.12 * 0.50 + 0.08 * 0.60) / 1.00)
     )
+
+
+def test_default_algorithm_and_deterministic_val_test_partition():
+    from app.ai.matching.scorer import DEFAULT_MULTI_IMAGE_ALGORITHM
+    from app.services.evaluation_service import (
+        VALID_EVALUATION_SPLITS,
+        partition_validation_test_sets,
+    )
+
+    assert DEFAULT_MULTI_IMAGE_ALGORITHM == "greedy_bipartite"
+    assert VALID_EVALUATION_SPLITS == {
+        "all",
+        "val_disjoint",
+        "test_disjoint",
+        "val_open",
+        "test_open",
+    }
+
+    # Tạo 4 cặp GT giả lập thuộc 2 nhóm vật thể ("ví/bóp", "tai nghe") và 4 bài nhiễu lẻ
+    gt_items = [
+        {"gt_id": "g1", "lost_id": "l1", "found_id": "f1", "canonical_group": "ví/bóp"},
+        {"gt_id": "g2", "lost_id": "l2", "found_id": "f2", "canonical_group": "ví/bóp"},
+        {"gt_id": "g3", "lost_id": "l3", "found_id": "f3", "canonical_group": "tai nghe"},
+        {"gt_id": "g4", "lost_id": "l4", "found_id": "f4", "canonical_group": "tai nghe"},
+    ]
+    distractor_items = [
+        {"post_id": "dl1", "post_type": "lost", "canonical_group": "ví/bóp"},
+        {"post_id": "dl2", "post_type": "lost", "canonical_group": "ví/bóp"},
+        {"post_id": "df1", "post_type": "found", "canonical_group": "tai nghe"},
+        {"post_id": "df2", "post_type": "found", "canonical_group": "tai nghe"},
+    ]
+
+    split_info = partition_validation_test_sets(gt_items, distractor_items)
+    assert len(split_info["val_gt_ids"]) == 2
+    assert len(split_info["test_gt_ids"]) == 2
+    assert split_info["val_gt_ids"].isdisjoint(split_info["test_gt_ids"])
+    assert split_info["val_pool_post_ids"].isdisjoint(split_info["test_pool_post_ids"])
+

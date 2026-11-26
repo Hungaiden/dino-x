@@ -18,19 +18,23 @@ router = APIRouter()
 @router.get("/evaluate")
 def evaluate_matching_ground_truths(
     algorithm: str = Query(
-        "greedy_bipartite_bonus",
-        description="Thuật toán ghép đa ảnh Nhóm A để xem chi tiết từng cặp",
+        "greedy_bipartite",
+        description="Thuật toán ghép đa ảnh Nhóm A (mặc định: greedy_bipartite được chọn từ Val-34)",
     ),
     combo: str = Query(
         "full_model",
         description="Tổ hợp tín hiệu ghép cặp Nhóm B (img_only | img_cat | img_loc | img_time | img_cat_loc | img_cat_time | img_loc_time | full_model)",
+    ),
+    split: str = Query(
+        "all",
+        description="Chế độ tách dữ liệu đánh giá (all | val_disjoint | test_disjoint | val_open | test_open)",
     ),
     db: Session = Depends(dependencies.get_db),
 ):
     """Đánh giá định lượng 5 thuật toán ghép đa ảnh (Nhóm A) × 8 tổ hợp tín hiệu (Nhóm B) trên bảng ground_truths."""
     try:
         return evaluation_service.evaluate_ground_truths(
-            db, active_algorithm=algorithm, active_combo=combo
+            db, active_algorithm=algorithm, active_combo=combo, split_mode=split
         )
     except Exception as exc:
         raise HTTPException(

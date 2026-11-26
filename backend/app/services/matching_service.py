@@ -61,14 +61,14 @@ class MatchingService:
         *,
         top_k: int = 10,
         min_score: float = 0.30,
-        algorithm: str = "greedy_bipartite_bonus",
+        algorithm: str = "greedy_bipartite",
     ) -> dict[str, Any]:
         post = db.query(Post).filter(Post.id == post_id).first()
         if post is None:
             raise LookupError(f"Post {post_id} not found.")
 
         selected_algo = (
-            algorithm if algorithm in VALID_MULTI_IMAGE_ALGORITHMS else "greedy_bipartite_bonus"
+            algorithm if algorithm in VALID_MULTI_IMAGE_ALGORITHMS else "greedy_bipartite"
         )
         target_post_type = (
             PostTypeEnum.found if post.post_type == PostTypeEnum.lost else PostTypeEnum.lost
