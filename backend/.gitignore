@@ -12,7 +12,8 @@ ENV/
 env.bak/
 venv.bak/
 
-# Local storage and datasets
+# Local storage, backups and datasets
+/backups/
 /dataset/
 /storage/
 *.sqlite3

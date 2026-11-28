@@ -1,4 +1,4 @@
-.PHONY: install dev up down migrate test lint clean setup-gdino run-gdino
+.PHONY: install dev up down migrate test lint clean setup-gdino run-gdino backup backup-db backup-storage backup-list backup-verify restore restore-dry-run
 
 # Các biến môi trường cơ bản
 PYTHON_BIN = .venv/bin/python
@@ -50,3 +50,29 @@ clean:
 	@echo "Cleaning up __pycache__ and .ruff_cache..."
 	find . -type d -name "__pycache__" -exec rm -rf {} +
 	rm -rf .ruff_cache
+
+SNAPSHOT ?= latest
+
+backup:
+	@echo "Running full Supabase backup (Database + Storage)..."
+	$(PYTHON_BIN) scripts/supabase_backup.py backup
+
+backup-db:
+	@echo "Running Supabase Database-only backup..."
+	$(PYTHON_BIN) scripts/supabase_backup.py backup --db-only
+
+backup-storage:
+	@echo "Running Supabase Storage-only backup..."
+	$(PYTHON_BIN) scripts/supabase_backup.py backup --storage-only
+
+backup-list:
+	$(PYTHON_BIN) scripts/supabase_backup.py list
+
+backup-verify:
+	$(PYTHON_BIN) scripts/supabase_backup.py verify --snapshot $(SNAPSHOT)
+
+restore-dry-run:
+	$(PYTHON_BIN) scripts/supabase_backup.py restore --snapshot $(SNAPSHOT) --dry-run
+
+restore:
+	$(PYTHON_BIN) scripts/supabase_backup.py restore --snapshot $(SNAPSHOT)
