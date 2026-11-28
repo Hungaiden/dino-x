@@ -1,7 +1,7 @@
 """create_card_ocr_results_table
 
 Revision ID: 1cdccfe0f9a6
-Revises: f3b13c9f3460
+Revises: 107f7291b232
 Create Date: 2026-11-27 13:19:16.932956
 
 """
@@ -14,7 +14,7 @@ from sqlalchemy.dialects import postgresql
 
 # revision identifiers, used by Alembic.
 revision: str = '1cdccfe0f9a6'
-down_revision: Union[str, Sequence[str], None] = 'f3b13c9f3460'
+down_revision: Union[str, Sequence[str], None] = '107f7291b232'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

@@ -458,6 +458,179 @@ def compute_category_score(
     return 0.0
 
 
+METERS_PER_DEGREE_LAT = 111320.0
+DEFAULT_ROUTE_RADIUS_METERS = 300.0
+MAX_ROUTE_POINTS = 5
+
+
+def point_to_segment_distance_meters(
+    lat_f: float,
+    lng_f: float,
+    lat_a: float,
+    lng_a: float,
+    lat_b: float,
+    lng_b: float,
+) -> float:
+    """
+    Tính khoảng cách ngắn nhất (đơn vị: mét) từ điểm nhặt F(lat_f, lng_f) đến đoạn thẳng AB
+    theo công thức chiếu vuông góc trên hệ tọa độ phẳng cục bộ gốc A(0, 0):
+    - 1 độ vĩ độ ~ 111320m
+    - 1 độ kinh độ ~ 111320 * cos(lat_A)m
+    - Hệ số hình chiếu t = max(0, min(1, (Fx*Bx + Fy*By) / (Bx^2 + By^2)))
+    - Điểm hình chiếu H(t*Bx, t*By) -> d(F, AB) = sqrt((Fx - Hx)^2 + (Fy - Hy)^2)
+    """
+    k_lat = METERS_PER_DEGREE_LAT
+    k_lng = METERS_PER_DEGREE_LAT * math.cos(math.radians(float(lat_a)))
+
+    bx = (float(lng_b) - float(lng_a)) * k_lng
+    by = (float(lat_b) - float(lat_a)) * k_lat
+
+    fx = (float(lng_f) - float(lng_a)) * k_lng
+    fy = (float(lat_f) - float(lat_a)) * k_lat
+
+    seg_len_sq = bx * bx + by * by
+    if seg_len_sq < 1e-9:
+        t = 0.0
+    else:
+        t = max(0.0, min(1.0, (fx * bx + fy * by) / seg_len_sq))
+
+    hx = t * bx
+    hy = t * by
+    return float(math.sqrt((fx - hx) ** 2 + (fy - hy) ** 2))
+
+
+def extract_post_route_points(
+    route_points: list[dict[str, Any]] | list[tuple[float, float]] | None = None,
+    *,
+    latitude: float | None = None,
+    longitude: float | None = None,
+) -> list[tuple[float, float]]:
+    """
+    Chuẩn hóa dữ liệu lộ trình (tối đa 5 điểm) thành danh sách [(lat, lng), ...] theo thứ tự order.
+    Nếu không có route_points, sử dụng tọa độ đại diện (latitude, longitude).
+    """
+    coords: list[tuple[int, float, float]] = []
+    if route_points:
+        for idx, pt in enumerate(route_points):
+            if isinstance(pt, dict):
+                lat_val = pt.get("latitude")
+                lng_val = pt.get("longitude")
+                order_val = int(pt.get("order", idx + 1))
+                if lat_val is not None and lng_val is not None:
+                    coords.append((order_val, float(lat_val), float(lng_val)))
+            elif isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                coords.append((idx + 1, float(pt[0]), float(pt[1])))
+
+    if coords:
+        coords.sort(key=lambda item: item[0])
+        return [(lat, lng) for _, lat, lng in coords[:MAX_ROUTE_POINTS]]
+
+    if latitude is not None and longitude is not None:
+        return [(float(latitude), float(longitude))]
+
+    return []
+
+
+def compute_min_route_distance_meters(
+    found_lat: float,
+    found_lng: float,
+    lost_route_points: list[dict[str, Any]] | list[tuple[float, float]] | None = None,
+    *,
+    lost_lat: float | None = None,
+    lost_lng: float | None = None,
+) -> float | None:
+    """
+    Tính khoảng cách ngắn nhất d_min (mét) từ điểm nhặt F(found_lat, found_lng)
+    đến lộ trình mất đồ P_1 -> P_2 -> ... -> P_n (1 <= n <= 5):
+    - Nếu n = 1: Khoảng cách thực tế từ F đến P_1.
+    - Nếu n >= 2: d_min = min_{i=1..n-1} d(F, P_i P_{i+1}).
+    """
+    pts = extract_post_route_points(
+        lost_route_points,
+        latitude=lost_lat,
+        longitude=lost_lng,
+    )
+    if not pts:
+        return None
+
+    f_lat = float(found_lat)
+    f_lng = float(found_lng)
+
+    if len(pts) == 1:
+        p1_lat, p1_lng = pts[0]
+        return point_to_segment_distance_meters(f_lat, f_lng, p1_lat, p1_lng, p1_lat, p1_lng)
+
+    distances = [
+        point_to_segment_distance_meters(
+            f_lat,
+            f_lng,
+            pts[i][0],
+            pts[i][1],
+            pts[i + 1][0],
+            pts[i + 1][1],
+        )
+        for i in range(len(pts) - 1)
+    ]
+    return float(min(distances))
+
+
+def evaluate_route_match(
+    found_lat: float | None,
+    found_lng: float | None,
+    lost_route_points: list[dict[str, Any]] | list[tuple[float, float]] | None = None,
+    *,
+    lost_lat: float | None = None,
+    lost_lng: float | None = None,
+    radius_meters: float = DEFAULT_ROUTE_RADIUS_METERS,
+) -> dict[str, Any]:
+    """
+    Đánh giá khớp vị trí/lộ trình giữa điểm nhặt F và lộ trình mất đồ:
+    - Khớp vị trí khi d_min <= radius_meters (mặc định 300m).
+    - Quy đổi d_min sang location_score thuộc đoạn [0.0, 1.0]:
+      + Trong hành lang (d_min <= R): 1.0 giảm tuyến tính nhẹ về 0.70 tại biên R.
+      + Ngoài hành lang (d_min > R): suy giảm hàm mũ exp(-(d_min - R) / max(300, R)).
+    """
+    radius = (
+        float(radius_meters) if radius_meters and radius_meters > 0 else DEFAULT_ROUTE_RADIUS_METERS
+    )
+    if found_lat is None or found_lng is None:
+        return {
+            "distance_meters": None,
+            "radius_meters": radius,
+            "is_matched": False,
+            "location_score": None,
+        }
+
+    d_min = compute_min_route_distance_meters(
+        found_lat,
+        found_lng,
+        lost_route_points,
+        lost_lat=lost_lat,
+        lost_lng=lost_lng,
+    )
+    if d_min is None:
+        return {
+            "distance_meters": None,
+            "radius_meters": radius,
+            "is_matched": False,
+            "location_score": None,
+        }
+
+    is_matched = d_min <= radius
+    if is_matched:
+        score = 1.0 - 0.30 * (d_min / max(1.0, radius))
+    else:
+        decay_scale = max(DEFAULT_ROUTE_RADIUS_METERS, radius)
+        score = 0.70 * math.exp(-(d_min - radius) / decay_scale)
+
+    return {
+        "distance_meters": round(float(d_min), 2),
+        "radius_meters": radius,
+        "is_matched": bool(is_matched),
+        "location_score": float(max(0.0, min(1.0, score))),
+    }
+
+
 def _extract_location_tokens(location_name: str | None) -> set[str]:
     if not location_name or not location_name.strip():
         return set()
@@ -467,13 +640,32 @@ def _extract_location_tokens(location_name: str | None) -> set[str]:
 
 
 def compute_location_score(
-    lost_location: str | None,
-    found_location: str | None,
+    lost_location: str | None = None,
+    found_location: str | None = None,
+    *,
+    found_lat: float | None = None,
+    found_lng: float | None = None,
+    lost_route_points: list[dict[str, Any]] | list[tuple[float, float]] | None = None,
+    lost_lat: float | None = None,
+    lost_lng: float | None = None,
+    radius_meters: float = DEFAULT_ROUTE_RADIUS_METERS,
 ) -> float | None:
     """
-    Tính độ tương đồng địa điểm theo hệ số Sorensen-Dice trên tập từ khóa địa điểm.
-    Trả về None nếu 1 trong 2 bài đăng không nhập địa điểm.
+    Tính độ tương đồng địa điểm:
+    1. Ưu tiên tính bằng khoảng cách hình học Point-to-Segment nếu cả 2 bài đăng đều có tọa độ GPS.
+    2. Fallback về hệ số Sorensen-Dice trên tập từ khóa địa điểm văn bản nếu thiếu tọa độ.
     """
+    geo_res = evaluate_route_match(
+        found_lat,
+        found_lng,
+        lost_route_points,
+        lost_lat=lost_lat,
+        lost_lng=lost_lng,
+        radius_meters=radius_meters,
+    )
+    if geo_res["location_score"] is not None:
+        return float(geo_res["location_score"])
+
     lost_tokens = _extract_location_tokens(lost_location)
     found_tokens = _extract_location_tokens(found_location)
     if not lost_tokens or not found_tokens:

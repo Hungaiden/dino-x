@@ -18,10 +18,13 @@ from app.ai.matching.scorer import (
     compute_location_score,
     compute_match_scores,
     compute_mean_embedding_score,
+    compute_min_route_distance_meters,
     compute_multi_image_algorithms,
     compute_signal_combinations,
     compute_time_score,
+    evaluate_route_match,
     is_semantic_mismatch,
+    point_to_segment_distance_meters,
     resolve_canonical_group,
 )
 from app.services.evaluation_service import compute_ranking_metrics
@@ -334,3 +337,53 @@ def test_compute_signal_combinations_group_b():
     assert combos_mismatch["full_model"] == pytest.approx(
         0.35 * ((0.55 * 0.80 + 0.25 * 0.15 + 0.12 * 0.50 + 0.08 * 0.60) / 1.00)
     )
+
+
+def test_point_to_segment_and_route_matching():
+    # 1. Bài mất đồ chỉ có 1 điểm P1(10.7700, 106.6500), điểm nhặt F lệch 0.001 độ vĩ độ (~111.32m)
+    p1 = {"order": 1, "latitude": 10.7700, "longitude": 106.6500}
+    d_single = compute_min_route_distance_meters(10.7710, 106.6500, [p1])
+    assert d_single == pytest.approx(111.32, rel=1e-3)
+
+    res_single = evaluate_route_match(10.7710, 106.6500, [p1], radius_meters=300.0)
+    assert res_single["is_matched"] is True
+    assert res_single["distance_meters"] == pytest.approx(111.32, rel=1e-2)
+    assert res_single["location_score"] > 0.85
+
+    # 2. Lộ trình 2 điểm P1 -> P2 cách nhau ~2.226km theo trục Bắc-Nam:
+    # P1(10.7700, 106.6500) -> P2(10.7900, 106.6500)
+    # Điểm nhặt F(10.7800, 106.6505) nằm chính giữa đoạn P1-P2 (t = 0.5),
+    # cách cả P1 lẫn P2 hơn 1.1km nhưng chỉ cách đoạn thẳng P1-P2 đúng 0.0005 độ kinh độ (~54.68m)
+    p2 = {"order": 2, "latitude": 10.7900, "longitude": 106.6500}
+    expected_perp = 0.0005 * 111320.0 * math.cos(math.radians(10.7700))
+    d_seg = compute_min_route_distance_meters(10.7800, 106.6505, [p1, p2])
+    assert d_seg == pytest.approx(expected_perp, rel=1e-3)
+
+    res_seg = evaluate_route_match(10.7800, 106.6505, [p1, p2], radius_meters=300.0)
+    assert res_seg["is_matched"] is True
+    assert res_seg["distance_meters"] < 60.0
+
+    # 3. Hình chiếu rơi ra ngoài đầu mút đoạn thẳng (t < 0 hoặc t > 1):
+    # Điểm F_before(10.7690, 106.6500) nằm phía trước P1 đúng 0.001 độ vĩ độ (~111.32m) -> t bị kẹp về 0
+    d_before = point_to_segment_distance_meters(
+        10.7690, 106.6500, 10.7700, 106.6500, 10.7900, 106.6500
+    )
+    assert d_before == pytest.approx(111.32, rel=1e-3)
+
+    # Điểm F_after(10.7920, 106.6500) nằm vượt quá P2 đúng 0.002 độ vĩ độ (~222.64m) -> t bị kẹp về 1
+    d_after = point_to_segment_distance_meters(
+        10.7920, 106.6500, 10.7700, 106.6500, 10.7900, 106.6500
+    )
+    assert d_after == pytest.approx(222.64, rel=1e-3)
+
+    # 4. Trường hợp suy biến 2 điểm mốc trùng nhau (A == B -> Bx^2 + By^2 == 0): không lỗi chia cho 0
+    d_degenerate = point_to_segment_distance_meters(
+        10.7710, 106.6500, 10.7700, 106.6500, 10.7700, 106.6500
+    )
+    assert d_degenerate == pytest.approx(111.32, rel=1e-3)
+
+    # 5. Lộ trình nhiều đoạn gấp khúc (3 điểm P1 -> P2 -> P3) và trường hợp nằm ngoài bán kính (d_min > radius)
+    p3 = {"order": 3, "latitude": 10.7900, "longitude": 106.6700}
+    res_far = evaluate_route_match(10.7800, 106.6600, [p1, p2, p3], radius_meters=300.0)
+    assert res_far["is_matched"] is False
+    assert res_far["distance_meters"] > 1000.0
