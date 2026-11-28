@@ -15,6 +15,9 @@ WEIGHT_TIME = 0.08
 # Hệ số phạt cổng ngữ nghĩa (Semantic Gate) khi 2 bài đã xác định rõ nhóm vật thể chuẩn nhưng khác loại
 SEMANTIC_MISMATCH_PENALTY = 0.35
 
+# Hệ số phạt Cổng Định Danh (Identity Conflict Gate) khi OCR đọc rõ 2 thẻ cùng loại nhưng khác chủ thẻ
+IDENTITY_CONFLICT_PENALTY = 0.40
+
 # Ngưỡng và hệ số thưởng đồng thuận đa góc chụp (Multi-Image Bonus)
 MULTI_VIEW_THRESHOLD = 0.70
 MULTI_VIEW_BONUS_WEIGHT = 0.15
@@ -587,6 +590,148 @@ def compute_signal_combinations(
     }
 
 
+def _read_ocr_attr(card_ocr: Any, key: str) -> Any:
+    if card_ocr is None:
+        return None
+    if isinstance(card_ocr, dict):
+        return card_ocr.get(key)
+    return getattr(card_ocr, key, None)
+
+
+def _name_token_similarity(name_a: str | None, name_b: str | None) -> float:
+    tokens_a = {t for t in re.findall(r"[a-z0-9]+", (name_a or "").lower()) if len(t) >= 2}
+    tokens_b = {t for t in re.findall(r"[a-z0-9]+", (name_b or "").lower()) if len(t) >= 2}
+    if not tokens_a or not tokens_b:
+        return 0.0
+    overlap = len(tokens_a & tokens_b)
+    return (2.0 * overlap) / (len(tokens_a) + len(tokens_b))
+
+
+def compute_card_ocr_score(
+    lost_card_ocr: Any | None,
+    found_card_ocr: Any | None,
+) -> dict[str, Any]:
+    """
+    So khớp định danh thẻ (CCCD, Thẻ sinh viên, Thẻ ngân hàng, GPLX) giữa 2 bản ghi OCR
+    (hoặc giữa dữ liệu bóc tách từ text bài Lost với OCR ảnh bài Found).
+    Trả về:
+    - identity_status: "exact_match" | "name_match" | "org_match" | "identity_conflict" | "neutral"
+    - ocr_score: float | None
+    - identity_conflict: bool
+    """
+    neutral = {
+        "identity_status": "neutral",
+        "ocr_score": None,
+        "identity_conflict": False,
+        "name_similarity": 0.0,
+    }
+    if lost_card_ocr is None or found_card_ocr is None:
+        return neutral
+
+    hash_a = _read_ocr_attr(lost_card_ocr, "card_number_hash")
+    hash_b = _read_ocr_attr(found_card_ocr, "card_number_hash")
+    last4_a = (_read_ocr_attr(lost_card_ocr, "card_number_last4") or "").strip().upper()
+    last4_b = (_read_ocr_attr(found_card_ocr, "card_number_last4") or "").strip().upper()
+    name_a = (_read_ocr_attr(lost_card_ocr, "holder_name_norm") or "").strip().lower()
+    name_b = (_read_ocr_attr(found_card_ocr, "holder_name_norm") or "").strip().lower()
+    org_a = (_read_ocr_attr(lost_card_ocr, "issuer_org_norm") or "").strip().lower()
+    org_b = (_read_ocr_attr(found_card_ocr, "issuer_org_norm") or "").strip().lower()
+    dob_a = (_read_ocr_attr(lost_card_ocr, "birth_or_expiry") or "").strip()
+    dob_b = (_read_ocr_attr(found_card_ocr, "birth_or_expiry") or "").strip()
+    conf_a = float(_read_ocr_attr(lost_card_ocr, "ocr_confidence") or 0.0)
+    conf_b = float(_read_ocr_attr(found_card_ocr, "ocr_confidence") or 0.0)
+
+    name_sim = _name_token_similarity(name_a, name_b)
+    has_valid_name_a = len([t for t in name_a.split() if len(t) >= 2]) >= 2
+    has_valid_name_b = len([t for t in name_b.split() if len(t) >= 2]) >= 2
+
+    # 1. Khớp tuyệt đối qua mã băm SHA-256 số thẻ/MSSV
+    if hash_a and hash_b and hash_a == hash_b:
+        return {
+            "identity_status": "exact_match",
+            "ocr_score": 1.0,
+            "identity_conflict": False,
+            "name_similarity": round(name_sim, 4),
+        }
+
+    # 2. Khớp 4 số cuối + trùng họ tên (hoặc trùng ngày sinh/tổ chức phát hành)
+    if last4_a and last4_b and last4_a == last4_b and (name_sim >= 0.75 or (dob_a and dob_a == dob_b)):
+        return {
+            "identity_status": "exact_match",
+            "ocr_score": 1.0,
+            "identity_conflict": False,
+            "name_similarity": round(name_sim, 4),
+        }
+
+    # 3. Khớp mạnh họ tên chủ thẻ (ngay cả khi số thẻ bị che/mờ)
+    if has_valid_name_a and has_valid_name_b and name_sim >= 0.85:
+        bonus = 0.05 if ((dob_a and dob_a == dob_b) or (org_a and org_b and _name_token_similarity(org_a, org_b) >= 0.6)) else 0.0
+        return {
+            "identity_status": "name_match",
+            "ocr_score": min(0.95, round(0.90 + bonus, 4)),
+            "identity_conflict": False,
+            "name_similarity": round(name_sim, 4),
+        }
+
+    # 4. Cổng xung đột định danh: Cả hai đọc rõ tên (conf >= 0.70) nhưng là 2 người khác nhau
+    if (
+        has_valid_name_a
+        and has_valid_name_b
+        and conf_a >= 0.70
+        and conf_b >= 0.70
+        and name_sim < 0.50
+    ):
+        return {
+            "identity_status": "identity_conflict",
+            "ocr_score": 0.0,
+            "identity_conflict": True,
+            "name_similarity": round(name_sim, 4),
+        }
+
+    # 5. Xung đột khi cả 2 cùng có 4 số cuối khác nhau và không trùng tên
+    if last4_a and last4_b and last4_a != last4_b and conf_a >= 0.75 and conf_b >= 0.75 and name_sim < 0.75:
+        return {
+            "identity_status": "identity_conflict",
+            "ocr_score": 0.0,
+            "identity_conflict": True,
+            "name_similarity": round(name_sim, 4),
+        }
+
+    # 6. Chỉ khớp 4 số cuối (chưa có tên để kiểm chứng chéo)
+    if last4_a and last4_b and last4_a == last4_b:
+        return {
+            "identity_status": "org_match",
+            "ocr_score": 0.85,
+            "identity_conflict": False,
+            "name_similarity": round(name_sim, 4),
+        }
+
+    return neutral
+
+
+def apply_card_ocr_adjustment(base_score: float, ocr_eval: dict[str, Any] | None) -> float:
+    """Điều chỉnh điểm ghép cặp tổng hợp dựa trên kết quả đối sánh định danh OCR."""
+    score = max(0.0, min(1.0, float(base_score)))
+    if not ocr_eval:
+        return score
+
+    status = ocr_eval.get("identity_status", "neutral")
+    ocr_score = ocr_eval.get("ocr_score")
+
+    if status == "exact_match":
+        return float(min(1.0, max(score, 0.92) + 0.08 * score))
+    if status == "name_match" and ocr_score is not None:
+        blended = score * 0.45 + float(ocr_score) * 0.55
+        return float(min(0.98, max(score, blended)))
+    if status == "org_match" and ocr_score is not None:
+        blended = score * 0.75 + float(ocr_score) * 0.25
+        return float(min(0.95, max(score, blended)))
+    if status == "identity_conflict" or ocr_eval.get("identity_conflict"):
+        return float(score * IDENTITY_CONFLICT_PENALTY)
+
+    return score
+
+
 def compute_match_scores(
     *,
     cosine_distance: float | None = None,
@@ -605,10 +750,13 @@ def compute_match_scores(
     found_location: str | None = None,
     lost_event_time: datetime | None = None,
     found_event_time: datetime | None = None,
+    lost_card_ocr: Any | None = None,
+    found_card_ocr: Any | None = None,
 ) -> dict[str, Any]:
     """
     Tính toàn bộ 4 chỉ số (image_score, category_score, location_score, time_score),
-    tổng hợp total_score theo Trọng số thích nghi (Adaptive Weighted Sum) và áp dụng Semantic Gate (x0.35).
+    tổng hợp total_score theo Trọng số thích nghi (Adaptive Weighted Sum), áp dụng Semantic Gate (x0.35)
+    và điều chỉnh định danh OCR thẻ (nếu cả 2 bài có tín hiệu OCR thẻ).
     """
     if aggregated_image_score is not None:
         image_score = max(0.0, min(1.0, float(aggregated_image_score)))
@@ -652,7 +800,9 @@ def compute_match_scores(
         if weight_sum > 0
         else 0.0
     )
-    total_score = raw_total * SEMANTIC_MISMATCH_PENALTY if mismatch else raw_total
+    gated_total = raw_total * SEMANTIC_MISMATCH_PENALTY if mismatch else raw_total
+    ocr_eval = compute_card_ocr_score(lost_card_ocr, found_card_ocr)
+    total_score = apply_card_ocr_adjustment(gated_total, ocr_eval)
 
     return {
         "image_score": float(image_score),
@@ -661,6 +811,8 @@ def compute_match_scores(
         "category_score": float(category_score),
         "location_score": float(location_score) if location_score is not None else None,
         "time_score": float(time_score) if time_score is not None else None,
+        "ocr_score": ocr_eval["ocr_score"],
+        "ocr_identity_status": ocr_eval["identity_status"],
         "raw_total_score": float(raw_total),
         "semantic_mismatch": mismatch,
         "total_score": float(total_score),

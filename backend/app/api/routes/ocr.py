@@ -1,0 +1,75 @@
+import uuid
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from sqlalchemy.orm import Session
+
+from app.api import dependencies
+from app.schemas.ocr import (
+    CardOCRExtractResponse,
+    OCRBackfillResponse,
+    PostCardOCRListResponse,
+)
+from app.services.ocr_service import ocr_service
+
+router = APIRouter()
+
+
+@router.post("/extract-card", response_model=CardOCRExtractResponse)
+async def extract_card_ocr(
+    file: UploadFile = File(..., description="Ảnh thẻ CCCD, Thẻ sinh viên hoặc Thẻ ngân hàng"),
+    title: str | None = Form(None, description="Tiêu đề bài đăng (tùy chọn để hỗ trợ phân loại)"),
+    description: str | None = Form(None, description="Mô tả bài đăng (tùy chọn)"),
+):
+    """
+    Đọc OCR trực tiếp trên ảnh thẻ tải lên (CCCD, Thẻ sinh viên, Thẻ ngân hàng, GPLX),
+    trả về dữ liệu có cấu trúc đã che PII để test hoặc auto-fill form đăng bài.
+    """
+    image_bytes = await file.read()
+    if not image_bytes:
+        raise HTTPException(status_code=400, detail="File ảnh rỗng.")
+
+    try:
+        parsed = ocr_service.extract_card_from_bytes(
+            image_bytes,
+            post_title=title,
+            post_description=description,
+        )
+    except Exception as err:
+        raise HTTPException(status_code=422, detail=f"Không thể đọc ảnh thẻ: {err!s}") from err
+
+    return CardOCRExtractResponse(
+        card_type=parsed.card_type,
+        holder_name=parsed.holder_name,
+        holder_name_norm=parsed.holder_name_norm,
+        card_number_masked=parsed.card_number_masked,
+        card_number_last4=parsed.card_number_last4,
+        issuer_org=parsed.issuer_org,
+        issuer_org_norm=parsed.issuer_org_norm,
+        birth_or_expiry=parsed.birth_or_expiry,
+        raw_ocr_text=parsed.raw_ocr_text,
+        ocr_confidence=parsed.ocr_confidence,
+        auto_description=parsed.auto_description,
+        extracted_metadata=parsed.extracted_metadata,
+    )
+
+
+@router.get("/posts/{post_id}", response_model=PostCardOCRListResponse)
+def get_post_card_ocr(
+    post_id: uuid.UUID,
+    db: Session = Depends(dependencies.get_db),
+):
+    """Lấy toàn bộ kết quả OCR thẻ (đã che PII) gắn với một bài đăng."""
+    try:
+        return ocr_service.get_post_ocr_results(db, post_id)
+    except LookupError as err:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
+
+
+@router.post("/backfill", response_model=OCRBackfillResponse)
+def backfill_card_ocr(
+    limit: int = Query(50, ge=1, le=200, description="Số ảnh thẻ tối đa xử lý trong 1 lần"),
+    force_recompute: bool = Query(False, description="Chạy lại OCR cả với các thẻ đã có kết quả"),
+    db: Session = Depends(dependencies.get_db),
+):
+    """Chạy OCR hàng loạt cho các bài đăng nhóm thẻ hiện có trong database."""
+    return ocr_service.backfill_card_ocr(db, limit=limit, force_recompute=force_recompute)

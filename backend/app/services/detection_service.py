@@ -17,6 +17,7 @@ from app.models.post_image import PostImage
 from app.repositories.detected_object_repo import detected_object_repo
 from app.services.embedding_service import embedding_service
 from app.services.matching_service import matching_service
+from app.services.ocr_service import ocr_service
 
 logger = logging.getLogger(__name__)
 
@@ -186,17 +187,28 @@ class DetectionService:
                 and (embedding_summary.get("embedded", 0) + embedding_summary.get("skipped", 0)) > 0
             )
 
+            # 8B. [Step 3B - Card OCR] Run OCR only on card/document candidates.
+            # Runs safely after detection & embedding; never raises.
+            ocr_summary = ocr_service.process_objects_safely(
+                db,
+                created_objects,
+                post=post,
+                category_name=category.name if category else None,
+                original_bytes=original_bytes,
+            )
+
             # 9. [Optional Step 4 - Object Matching] Only run if explicitly requested.
             matching_summary = {"matches_created": 0, "matches_updated": 0}
             if run_matching:
                 matching_summary = matching_service.match_post_safely(db, post.id)
 
             logger.info(
-                "Image %s successfully processed. %d object(s) saved (specific_mode=%s, embedded=%d).",
+                "Image %s successfully processed. %d object(s) saved (specific_mode=%s, embedded=%d, ocr=%d).",
                 image.id,
                 len(created_objects),
                 is_specific_extracted,
                 embedding_summary.get("embedded", 0),
+                ocr_summary.get("processed", 0),
             )
 
             return {
@@ -210,6 +222,7 @@ class DetectionService:
                         "confidence": o.confidence,
                         "bbox": o.bbox,
                         "crop_image_url": o.crop_image_url,
+                        "auto_description": o.auto_description,
                         "is_primary": o.is_primary,
                         "has_embedding": has_emb,
                     }
@@ -219,6 +232,12 @@ class DetectionService:
                     "embedded": embedding_summary["embedded"],
                     "skipped": embedding_summary["skipped"],
                     "failed": embedding_summary["failed"],
+                },
+                "ocr": {
+                    "processed": ocr_summary["processed"],
+                    "skipped": ocr_summary["skipped"],
+                    "non_card_skipped": ocr_summary["non_card_skipped"],
+                    "failed": ocr_summary["failed"],
                 },
                 "matching": {
                     "matches_created": matching_summary.get("matches_created", 0),
