@@ -1,0 +1,364 @@
+import io
+import logging
+import re
+from typing import Any
+
+import cv2
+import numpy as np
+from PIL import Image, ImageOps
+
+from app.ai.ocr.card_parser import OCRLine, ParsedCardInfo, parse_card_ocr_lines
+from app.core.config import settings
+
+logger = logging.getLogger(__name__)
+
+# Chuỗi thuần số / ngày tháng / số thẻ ngân hàng (RapidOCR PP-OCRv4 đọc rất chuẩn trên chữ số in nổi)
+_NUMERIC_OR_DATE_RE = re.compile(r"^[\d\s/\-.:]+$")
+# Mã định danh chữ-số IN HOA không khoảng trắng (VD: B23DCAT201, BI5DCAT072, D23CQAT01-B, SE171234)
+_ALNUM_CODE_RE = re.compile(r"^[A-Za-z0-9\-/]{6,18}$")
+# Dãy số định danh dài gắn kèm trong dòng có nhãn (VD: 'IDumber.031198009876', 'Số/No: 791149379530')
+_EMBEDDED_ID_DIGITS_RE = re.compile(r"(?<!\d)((?:\d{4}[\s\-]?){3}\d{4}|\d{9,12})(?!\d)")
+# Ngày tháng chuẩn gắn trong dòng (hỗ trợ /, -, .) để ưu tiên số năm chính xác của RapidOCR khi VietOCR đọc mờ (1995 -> 1895)
+_EMBEDDED_DATE_RE = re.compile(r"\b(\d{1,2}[/\-.]\d{1,2}[/\-.]\d{4})\b")
+
+
+def preprocess_card_image(
+    image_bytes: bytes,
+    *,
+    apply_clahe: bool = True,
+    target_min_width: int = 900,
+) -> np.ndarray:
+    """
+    Tiền xử lý ảnh thẻ trước khi đưa vào OCR:
+    1. Tôn trọng hướng EXIF của ảnh chụp từ điện thoại.
+    2. Tự động xoay ngang nếu ảnh thẻ đang bị dựng dọc (H > 1.25 * W).
+    3. Nâng độ phân giải nếu ảnh crop quá nhỏ để không sót chữ nhỏ trên CCCD/Thẻ SV.
+    4. Cân bằng tương phản cục bộ nhẹ (CLAHE trên kênh độ sáng L) hỗ trợ số thẻ dập nổi / thiếu sáng.
+    """
+    pil_img = Image.open(io.BytesIO(image_bytes))
+    pil_img = ImageOps.exif_transpose(pil_img).convert("RGB")
+    img_bgr = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+
+    h, w = img_bgr.shape[:2]
+    if h > int(w * 1.25):
+        img_bgr = cv2.rotate(img_bgr, cv2.ROTATE_90_CLOCKWISE)
+        h, w = img_bgr.shape[:2]
+
+    if w < target_min_width and w > 0:
+        scale = min(2.5, target_min_width / float(w))
+        img_bgr = cv2.resize(
+            img_bgr,
+            (int(round(w * scale)), int(round(h * scale))),
+            interpolation=cv2.INTER_CUBIC,
+        )
+
+    if apply_clahe:
+        lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
+        l_enhanced = clahe.apply(l_ch)
+        enhanced_bgr = cv2.cvtColor(cv2.merge((l_enhanced, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+        img_bgr = cv2.addWeighted(img_bgr, 0.55, enhanced_bgr, 0.45, 0)
+
+    return img_bgr
+
+
+def _order_quad_points(pts: np.ndarray) -> np.ndarray:
+    rect = np.zeros((4, 2), dtype=np.float32)
+    s = pts.sum(axis=1)
+    rect[0] = pts[np.argmin(s)]  # top-left
+    rect[2] = pts[np.argmax(s)]  # bottom-right
+    diff = np.diff(pts, axis=1)
+    rect[1] = pts[np.argmin(diff)]  # top-right
+    rect[3] = pts[np.argmax(diff)]  # bottom-left
+    return rect
+
+
+def crop_text_polygon(
+    image_bgr: np.ndarray,
+    polygon: list[list[float]],
+    pad: int = 3,
+) -> Image.Image:
+    """Cắt và duỗi thẳng 1 dòng chữ theo đa giác 4 đỉnh (perspective crop) thành ảnh PIL RGB."""
+    pts = np.array(polygon, dtype=np.float32)
+    if pts.shape != (4, 2):
+        h, w = image_bgr.shape[:2]
+        x1 = max(0, int(np.min(pts[:, 0])) - pad)
+        y1 = max(0, int(np.min(pts[:, 1])) - pad)
+        x2 = min(w, int(np.max(pts[:, 0])) + pad)
+        y2 = min(h, int(np.max(pts[:, 1])) + pad)
+        crop = image_bgr[y1:y2, x1:x2]
+    else:
+        rect = _order_quad_points(pts)
+        (tl, tr, br, bl) = rect
+        width_top = float(np.linalg.norm(tr - tl))
+        width_bot = float(np.linalg.norm(br - bl))
+        max_w = max(8, int(round(max(width_top, width_bot))))
+
+        height_left = float(np.linalg.norm(bl - tl))
+        height_right = float(np.linalg.norm(br - tr))
+        max_h = max(8, int(round(max(height_left, height_right))))
+
+        dst = np.array(
+            [[0, 0], [max_w - 1, 0], [max_w - 1, max_h - 1], [0, max_h - 1]],
+            dtype=np.float32,
+        )
+        m = cv2.getPerspectiveTransform(rect, dst)
+        crop = cv2.warpPerspective(
+            image_bgr,
+            m,
+            (max_w, max_h),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        if crop.shape[0] > int(crop.shape[1] * 1.6):
+            crop = cv2.rotate(crop, cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+    if pad > 0:
+        crop = cv2.copyMakeBorder(
+            crop,
+            pad,
+            pad,
+            pad,
+            pad,
+            cv2.BORDER_REPLICATE,
+        )
+
+    rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+    return Image.fromarray(rgb)
+
+
+def sort_ocr_lines_reading_order(lines: list[OCRLine]) -> list[OCRLine]:
+    """Sắp xếp các dòng OCR theo đúng thứ tự đọc tự nhiên (trên -> dưới, cùng dòng thì trái -> phải)."""
+    if len(lines) <= 1:
+        return list(lines)
+
+    enriched: list[tuple[float, float, float, OCRLine]] = []
+    for ln in lines:
+        if ln.bbox and len(ln.bbox) >= 4:
+            ys = [float(p[1]) for p in ln.bbox]
+            xs = [float(p[0]) for p in ln.bbox]
+            y_center = (min(ys) + max(ys)) / 2.0
+            height = max(1.0, max(ys) - min(ys))
+            x_min = min(xs)
+        else:
+            y_center, height, x_min = 0.0, 20.0, 0.0
+        enriched.append((y_center, x_min, height, ln))
+
+    enriched.sort(key=lambda item: (item[0], item[1]))
+    avg_h = sum(item[2] for item in enriched) / len(enriched)
+    row_tolerance = max(10.0, avg_h * 0.55)
+
+    rows: list[list[tuple[float, float, float, OCRLine]]] = []
+    for item in enriched:
+        if not rows or abs(item[0] - rows[-1][0][0]) > row_tolerance:
+            rows.append([item])
+        else:
+            rows[-1].append(item)
+
+    ordered: list[OCRLine] = []
+    for row in rows:
+        row.sort(key=lambda item: item[1])
+        ordered.extend(item[3] for item in row)
+    return ordered
+
+
+def merge_rapid_and_vietocr_text(
+    rapid_text: str,
+    rapid_conf: float,
+    viet_text: str | None,
+    viet_conf: float | None,
+) -> tuple[str, float]:
+    """
+    Hợp nhất thông minh cấp độ token giữa RapidOCR (PP-OCRv4-rec) và VietOCR (vgg_seq2seq):
+    1. Dòng thuần số / ngày tháng / số thẻ 16 số (conf >= 0.80) -> giữ RapidOCR.
+    2. Mã chữ-số không dấu viết liền như MSSV/Mã lớp ('B23DCAT201', 'BI5DCAT072') với rapid_conf >= 0.82 -> giữ RapidOCR.
+    3. Dòng có nhãn tiếng Anh/Việt đi kèm dãy số định danh 9-16 chữ số (VD: 'IDumber.031198009876' vs 'ID number:001198009876')
+       với rapid_conf >= 0.80 -> giữ phần nhãn của VietOCR nhưng thay thế dãy số chính xác từ RapidOCR!
+    4. Các dòng chữ tiếng Việt thông thường (họ tên, tên trường, địa chỉ) -> ưu tiên VietOCR để chuẩn dấu.
+    """
+    r_text = (rapid_text or "").strip()
+    v_text = (viet_text or "").strip()
+
+    if not v_text:
+        return r_text, float(rapid_conf)
+    if not r_text:
+        return v_text, float(viet_conf if viet_conf is not None else 0.85)
+
+    digit_count = sum(ch.isdigit() for ch in r_text)
+    alpha_count = sum(ch.isalpha() for ch in r_text)
+
+    # 1. Dòng thuần chữ số / ngày tháng / 16 số thẻ
+    if _NUMERIC_OR_DATE_RE.match(r_text) and digit_count >= 4 and rapid_conf >= 0.80:
+        return r_text, float(rapid_conf)
+
+    # 2. Mã chữ-số viết liền không khoảng trắng (MSSV dạng B23DCAT201, BI5DCAT072, SE171234)
+    if (
+        _ALNUM_CODE_RE.match(r_text)
+        and digit_count >= 2
+        and alpha_count >= 1
+        and rapid_conf >= 0.82
+        and rapid_conf >= float(viet_conf or 0.0)
+    ):
+        return r_text, float(rapid_conf)
+
+    # 3. Dòng có nhãn + dãy số định danh dài 9-16 chữ số (VD: 'IDumber.031198009876')
+    if rapid_conf >= 0.80:
+        r_match = _EMBEDDED_ID_DIGITS_RE.search(r_text)
+        if r_match:
+            rapid_digits = r_match.group(1)
+            v_match = _EMBEDDED_ID_DIGITS_RE.search(v_text)
+            if v_match:
+                if v_match.group(1) != rapid_digits:
+                    merged_text = (
+                        v_text[: v_match.start(1)] + rapid_digits + v_text[v_match.end(1) :]
+                    )
+                    return merged_text, float(rapid_conf)
+            else:
+                return r_text, float(rapid_conf)
+
+        # Bảo toàn chuỗi ngày tháng từ RapidOCR nếu RapidOCR đọc được năm hợp lệ 19xx/20xx còn VietOCR đọc nhầm thành 18xx
+        r_date = _EMBEDDED_DATE_RE.search(r_text)
+        if r_date and rapid_conf >= 0.85:
+            r_year = int(r_date.group(1)[-4:])
+            v_date = _EMBEDDED_DATE_RE.search(v_text)
+            if 1930 <= r_year <= 2060 and (not v_date or int(v_date.group(1)[-4:]) < 1930):
+                if v_date:
+                    merged_date = (
+                        v_text[: v_date.start(1)] + r_date.group(1) + v_text[v_date.end(1) :]
+                    )
+                    return merged_date, float(rapid_conf)
+                return r_text, float(rapid_conf)
+
+    # 4. Văn bản tiếng Việt có dấu (họ tên, địa chỉ, tên trường) -> ưu tiên VietOCR
+    eff_v_conf = float(viet_conf) if viet_conf is not None and viet_conf > 0 else float(rapid_conf)
+    merged_conf = round((eff_v_conf * 0.65 + float(rapid_conf) * 0.35), 4)
+    return v_text, merged_conf
+
+
+def _ensure_pillow_antialias_compat() -> None:
+    """Pillow >= 10 bỏ thuộc tính Image.ANTIALIAS mà vietocr 0.3.x còn tham chiếu."""
+    if not hasattr(Image, "ANTIALIAS") and hasattr(Image, "Resampling"):
+        Image.ANTIALIAS = Image.Resampling.LANCZOS  # type: ignore[attr-defined]
+
+
+class CardOCREngine:
+    """
+    Pipeline OCR lai 2 tầng chạy 100% Local (Offline):
+    - Tầng 1: RapidOCR (PP-OCRv4 ONNX: Detection + Angle Classification + Digit Rec)
+    - Tầng 2: VietOCR (vgg_seq2seq: Nhận diện chữ tiếng Việt có dấu)
+    """
+
+    def __init__(
+        self,
+        *,
+        rapid_ocr: Any | None = None,
+        viet_ocr: Any | None = None,
+        use_vietocr: bool = True,
+        vietocr_weights: str | None = None,
+        device: str | None = None,
+    ) -> None:
+        self._rapid_ocr = rapid_ocr
+        self._viet_ocr = viet_ocr
+        self._use_vietocr = use_vietocr
+        self._vietocr_weights = vietocr_weights or settings.OCR_VIETOCR_WEIGHTS
+        self._device = device or settings.OCR_DEVICE
+        self._vietocr_failed = False
+
+    def _get_rapid_ocr(self) -> Any:
+        if self._rapid_ocr is None:
+            from rapidocr_onnxruntime import RapidOCR
+
+            logger.info("Loading RapidOCR (PP-OCRv4 ONNX) engine...")
+            self._rapid_ocr = RapidOCR()
+        return self._rapid_ocr
+
+    def _get_viet_ocr(self) -> Any | None:
+        if not self._use_vietocr or self._vietocr_failed:
+            return None
+        if self._viet_ocr is None:
+            try:
+                _ensure_pillow_antialias_compat()
+                from vietocr.tool.config import Cfg
+                from vietocr.tool.predictor import Predictor
+
+                logger.info(
+                    "Loading VietOCR (%s on %s)...",
+                    self._vietocr_weights,
+                    self._device,
+                )
+                cfg = Cfg.load_config_from_name(self._vietocr_weights)
+                cfg["cnn"]["pretrained"] = False
+                cfg["device"] = self._device
+                cfg["predictor"]["beamsearch"] = False
+                self._viet_ocr = Predictor(cfg)
+            except Exception as err:
+                logger.warning("VietOCR unavailable, falling back to RapidOCR only: %s", err)
+                self._vietocr_failed = True
+                return None
+        return self._viet_ocr
+
+    def extract_lines(
+        self,
+        image_bytes: bytes,
+        *,
+        apply_clahe: bool = True,
+    ) -> list[OCRLine]:
+        """Phát hiện và nhận dạng toàn bộ dòng chữ từ ảnh thẻ (bytes)."""
+        img_bgr = preprocess_card_image(image_bytes, apply_clahe=apply_clahe)
+        rapid = self._get_rapid_ocr()
+        raw_result, _ = rapid(img_bgr)
+        if not raw_result:
+            return []
+
+        viet = self._get_viet_ocr()
+        ocr_lines: list[OCRLine] = []
+
+        for item in raw_result:
+            if not item or len(item) < 3:
+                continue
+            bbox_raw, rapid_text, rapid_conf = item[0], str(item[1]), float(item[2])
+            bbox = [[float(pt[0]), float(pt[1])] for pt in bbox_raw]
+
+            viet_text: str | None = None
+            viet_conf: float | None = None
+            if viet is not None:
+                try:
+                    line_pil = crop_text_polygon(img_bgr, bbox)
+                    pred = viet.predict(line_pil, return_prob=True)
+                    if isinstance(pred, tuple) and len(pred) == 2:
+                        viet_text, viet_conf = str(pred[0]), float(pred[1])
+                    else:
+                        viet_text, viet_conf = str(pred), rapid_conf
+                except Exception as line_err:
+                    logger.debug("VietOCR failed on line '%s': %s", rapid_text, line_err)
+
+            final_text, final_conf = merge_rapid_and_vietocr_text(
+                rapid_text=rapid_text,
+                rapid_conf=rapid_conf,
+                viet_text=viet_text,
+                viet_conf=viet_conf,
+            )
+            if final_text:
+                ocr_lines.append(OCRLine(text=final_text, confidence=final_conf, bbox=bbox))
+
+        return sort_ocr_lines_reading_order(ocr_lines)
+
+    def extract_card(
+        self,
+        image_bytes: bytes,
+        *,
+        post_title: str | None = None,
+        post_description: str | None = None,
+        apply_clahe: bool = True,
+    ) -> ParsedCardInfo:
+        """Chạy trọn gói OCR + bóc tách cấu trúc & che PII cho 1 ảnh thẻ."""
+        lines = self.extract_lines(image_bytes, apply_clahe=apply_clahe)
+        return parse_card_ocr_lines(
+            lines,
+            post_title=post_title,
+            post_description=post_description,
+        )
+
+
+card_ocr_engine = CardOCREngine()

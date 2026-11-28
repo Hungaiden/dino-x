@@ -8,10 +8,13 @@ from sqlalchemy.orm import Session
 from app.ai.matching.scorer import (
     DEFAULT_ROUTE_RADIUS_METERS,
     VALID_MULTI_IMAGE_ALGORITHMS,
+    apply_card_ocr_adjustment,
+    compute_card_ocr_score,
     compute_image_score,
     compute_multi_image_algorithms,
     evaluate_route_match,
 )
+from app.ai.ocr.card_parser import extract_card_info_from_post_text
 from app.models.category import Category
 from app.models.detected_object import DetectedObject
 from app.models.enums import MatchStatusEnum, PostStatusEnum, PostTypeEnum
@@ -19,6 +22,7 @@ from app.models.match_result import MatchResult
 from app.models.object_embedding import ObjectEmbedding
 from app.models.post import Post
 from app.models.post_image import PostImage
+from app.repositories.card_ocr_repo import card_ocr_repo
 from app.repositories.detected_object_repo import detected_object_repo
 from app.repositories.match_result_repo import match_result_repo
 
@@ -37,6 +41,24 @@ class MatchingService:
       5. greedy_bipartite_bonus (Greedy Bipartite có Consensus Bonus)
     - Ở giai đoạn này: total_score = image_score (thuần thị giác từ vector L2 CLIP, chưa trộn Category/Location/Time).
     """
+
+    def _resolve_post_card_ocr(
+        self,
+        post: Post,
+        ocr_by_post: dict[uuid.UUID, list[Any]],
+    ) -> Any | None:
+        """Ưu tiên bản ghi CardOCRResult từ ảnh (có độ tin cậy cao nhất); nếu chưa có thì bóc tách từ title/description."""
+        recs = ocr_by_post.get(post.id, [])
+        if recs:
+            best = max(
+                recs,
+                key=lambda r: (
+                    1 if (r.card_number_hash or r.holder_name_norm) else 0,
+                    float(r.ocr_confidence or 0.0),
+                ),
+            )
+            return best
+        return extract_card_info_from_post_text(post.title, post.description)
 
     def _get_post_embedded_objects(
         self,
@@ -113,7 +135,11 @@ class MatchingService:
                 (c_obj, [float(x) for x in c_emb.image_embedding])
             )
 
-        # Bước 2: Tính ma trận N x M từ các vector L2 và chạy thuật toán Nhóm A được chọn
+        # Bước 2: Tính ma trận N x M từ các vector L2 và chạy thuật toán Nhóm A được chọn + đối sánh OCR thẻ
+        all_post_ids_for_ocr = list(cand_posts_map.keys()) + [post.id]
+        ocr_by_post = card_ocr_repo.get_by_post_ids(db, all_post_ids_for_ocr)
+        src_card_ocr = self._resolve_post_card_ocr(post, ocr_by_post)
+
         src_vecs_only = [v for _, v in src_objs_vecs]
         scored_post_candidates: list[
             tuple[Post, DetectedObject, DetectedObject, dict[str, Any]]
@@ -160,14 +186,18 @@ class MatchingService:
                 lost_obj, found_obj = best_cand_obj, best_src_obj
 
             img_score = float(agg["image_score"])
-            if img_score >= min_score:
+            cand_card_ocr = self._resolve_post_card_ocr(cand_post, ocr_by_post)
+            ocr_eval = compute_card_ocr_score(src_card_ocr, cand_card_ocr)
+            final_score = apply_card_ocr_adjustment(img_score, ocr_eval)
+
+            if final_score >= min_score:
                 scored_post_candidates.append(
                     (
                         cand_post,
                         lost_obj,
                         found_obj,
                         {
-                            "total_score": img_score,
+                            "total_score": final_score,
                             "image_score": img_score,
                             "algo_scores": agg["algo_scores"],
                         },
@@ -518,6 +548,9 @@ class MatchingService:
         src_objs_vecs = s_primary if s_primary else s_all
         src_vecs_only = [v for _, v in src_objs_vecs if v is not None]
 
+        ocr_by_post = card_ocr_repo.get_by_post_ids(db, all_involved_post_ids)
+        src_card_ocr = self._resolve_post_card_ocr(post, ocr_by_post)
+
         items: list[dict[str, Any]] = []
 
         for r in deduped_records:
@@ -561,7 +594,11 @@ class MatchingService:
                 views_count = 1
                 algo_scores = {}
 
-            if algo_score < min_score:
+            cand_card_ocr = self._resolve_post_card_ocr(cand_post, ocr_by_post)
+            ocr_eval = compute_card_ocr_score(src_card_ocr, cand_card_ocr)
+            final_total_score = apply_card_ocr_adjustment(algo_score, ocr_eval)
+
+            if final_total_score < min_score:
                 continue
 
             cat_name = None
@@ -599,8 +636,10 @@ class MatchingService:
                     "status": r.status,
                     "created_at": r.created_at,
                     "scores": {
-                        "total_score": round(algo_score, 4),
+                        "total_score": round(final_total_score, 4),
                         "image_score": round(algo_score, 4),
+                        "ocr_score": ocr_eval["ocr_score"],
+                        "ocr_identity_status": ocr_eval["identity_status"],
                         "selected_algorithm": selected_algo,
                         "algo_scores": algo_scores,
                         "best_pair_image_score": round(best_pair_sim, 4),

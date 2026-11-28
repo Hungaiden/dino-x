@@ -23,6 +23,12 @@ class Settings(BaseSettings):
     DINOX_BBOX_THRESHOLD: float = 0.25
     DINOX_IOU_THRESHOLD: float = 0.8
 
+    # Card OCR Configuration (RapidOCR PP-OCRv4 ONNX + VietOCR)
+    OCR_ENABLED: bool = True
+    OCR_HASH_SALT: str = "dino-x-card-ocr-salt-v1"
+    OCR_VIETOCR_WEIGHTS: str = "vgg_seq2seq"
+    OCR_DEVICE: str = "cpu"
+
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
 
