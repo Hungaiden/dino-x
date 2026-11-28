@@ -233,6 +233,15 @@ def get_detection_feed(
                 "description": p.description,
                 "post_type": p.post_type,
                 "location_name": p.location_name,
+                "latitude": p.latitude,
+                "longitude": p.longitude,
+                "radius_meters": float(p.radius_meters or 300.0),
+                "route_points": p.route_points
+                or (
+                    [{"order": 1, "latitude": float(p.latitude), "longitude": float(p.longitude)}]
+                    if p.latitude is not None and p.longitude is not None
+                    else []
+                ),
                 "event_time": p.event_time,
                 "created_at": p.created_at,
                 "category": {

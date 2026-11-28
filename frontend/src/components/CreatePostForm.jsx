@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { UploadCloud, X, MapPin, Calendar, Type, AlignLeft, Sparkles, ArrowRight } from 'lucide-react';
 import { getCategories, createPost } from '../api';
+import MapPicker from './MapPicker';
 
 const CreatePostForm = ({ onNavigateToDetection }) => {
   const [categories, setCategories] = useState([]);
@@ -12,6 +13,8 @@ const CreatePostForm = ({ onNavigateToDetection }) => {
     location_name: '',
     event_time: '',
   });
+  const [routePoints, setRoutePoints] = useState([]);
+  const [radiusMeters, setRadiusMeters] = useState(300);
   const [files, setFiles] = useState([]);
   const [previews, setPreviews] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -38,6 +41,9 @@ const CreatePostForm = ({ onNavigateToDetection }) => {
   const handleChange = (e) => {
     const { name, value } = e.target;
     setFormData(prev => ({ ...prev, [name]: value }));
+    if (name === 'post_type' && value === 'found' && routePoints.length > 1) {
+      setRoutePoints(prev => prev.slice(0, 1));
+    }
   };
 
   const handleFileChange = (e) => {
@@ -91,6 +97,12 @@ const CreatePostForm = ({ onNavigateToDetection }) => {
       submitData.append('title', formData.title);
       if (formData.description) submitData.append('description', formData.description);
       if (formData.location_name) submitData.append('location_name', formData.location_name);
+      if (routePoints.length > 0) {
+        submitData.append('latitude', String(routePoints[0].latitude));
+        submitData.append('longitude', String(routePoints[0].longitude));
+        submitData.append('radius_meters', String(radiusMeters));
+        submitData.append('route_points', JSON.stringify(routePoints));
+      }
       
       // format datetime for postgres
       if (formData.event_time) {
@@ -114,6 +126,8 @@ const CreatePostForm = ({ onNavigateToDetection }) => {
       
       // Reset form
       setFormData(prev => ({ ...prev, title: '', description: '', location_name: '', event_time: '' }));
+      setRoutePoints([]);
+      setRadiusMeters(300);
       setFiles([]);
       setPreviews([]);
     } catch (error) {
@@ -237,11 +251,11 @@ const CreatePostForm = ({ onNavigateToDetection }) => {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           <div className="space-y-2">
             <label className="text-sm font-semibold text-gray-700 flex items-center gap-2">
-              <MapPin size={16} className="text-gray-400" /> Địa điểm
+              <MapPin size={16} className="text-gray-400" /> Địa điểm (Tự động điền khi chấm trên bản đồ hoặc tự gõ)
             </label>
             <input 
               type="text" name="location_name" value={formData.location_name} onChange={handleChange}
-              placeholder="VD: Cổng trường ĐH Bách Khoa"
+              placeholder="VD: Cổng trường ĐH Bách Khoa..."
               className="w-full px-4 py-3 rounded-xl border border-gray-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-200 outline-none transition-all"
             />
           </div>
@@ -256,6 +270,18 @@ const CreatePostForm = ({ onNavigateToDetection }) => {
             />
           </div>
         </div>
+
+        {/* Bản đồ chọn điểm / lộ trình thất lạc (MapPicker) */}
+        <MapPicker
+          postType={formData.post_type}
+          routePoints={routePoints}
+          radiusMeters={radiusMeters}
+          onChangeRoutePoints={setRoutePoints}
+          onChangeRadiusMeters={setRadiusMeters}
+          onAddressResolved={(resolvedText) =>
+            setFormData((prev) => ({ ...prev, location_name: resolvedText }))
+          }
+        />
 
         {/* Kéo thả ảnh */}
         <div className="space-y-2">
