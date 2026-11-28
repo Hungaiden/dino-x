@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.ai.crop.cropper import crop_image_bbox
 from app.ai.embedding.clip_embedder import CLIP_MODEL_NAME, clip_embedder
-from app.infrastructure.storage.minio import minio_storage
+from app.infrastructure.storage.s3 import storage_client
 from app.models.detected_object import DetectedObject
 from app.models.object_embedding import ObjectEmbedding
 from app.models.post_image import PostImage
@@ -28,7 +28,7 @@ class EmbeddingService:
         2. Nếu không có crop_image_url (crop/upload lỗi ở bước 2) -> tải ảnh gốc và crop lại theo bbox.
         """
         if obj.crop_image_url:
-            return minio_storage.get_file_bytes(obj.crop_image_url)
+            return storage_client.get_file_bytes(obj.crop_image_url)
 
         image = db.query(PostImage).filter(PostImage.id == obj.image_id).first()
         if not image or not image.original_url:
@@ -36,7 +36,7 @@ class EmbeddingService:
         if not obj.bbox or len(obj.bbox) != 4:
             raise ValueError(f"Object {obj.id} has no valid bbox to re-crop.")
 
-        original_bytes = minio_storage.get_file_bytes(image.original_url)
+        original_bytes = storage_client.get_file_bytes(image.original_url)
         return crop_image_bbox(original_bytes, obj.bbox)
 
     def embed_detected_object(
@@ -95,8 +95,11 @@ class EmbeddingService:
             object_id = obj.id
             try:
                 crop_bytes = None
-                if original_bytes is not None and obj.bbox and len(obj.bbox) == 4:
-                    crop_bytes = crop_image_bbox(original_bytes, obj.bbox)
+                if original_bytes is not None:
+                    if obj.bbox and len(obj.bbox) == 4:
+                        crop_bytes = crop_image_bbox(original_bytes, obj.bbox)
+                    else:
+                        crop_bytes = original_bytes
 
                 _, created_now = self.embed_detected_object(
                     db, obj, crop_bytes=crop_bytes, force_recompute=force_recompute
@@ -173,6 +176,32 @@ class EmbeddingService:
         summary = self.embed_objects_safely(db, objects, force_recompute=force_recompute)
         summary["limit"] = safe_limit
         return summary
+
+    def get_object_embedding(
+        self,
+        db: Session,
+        object_id: uuid.UUID,
+        *,
+        include_vector: bool = False,
+    ) -> dict[str, Any]:
+        record = object_embedding_repo.get_by_object_id(db, object_id)
+        if record is None:
+            raise LookupError(f"Embedding for object {object_id} not found.")
+
+        vector = (
+            [float(x) for x in record.image_embedding] if record.image_embedding is not None else []
+        )
+        result: dict[str, Any] = {
+            "embedding_id": str(record.id),
+            "object_id": str(record.object_id),
+            "model_name": record.model_name,
+            "dim": len(vector),
+            "created_at": record.created_at,
+            "preview": vector[:8],
+        }
+        if include_vector:
+            result["vector"] = vector
+        return result
 
     def get_stats(self, db: Session) -> dict[str, Any]:
         total_objects = db.query(DetectedObject).count()

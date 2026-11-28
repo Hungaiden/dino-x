@@ -7,16 +7,8 @@ echo "========================================================"
 echo "  Đang khởi động Lost & Found Object Matching System"
 echo "========================================================"
 
-# 1. Khởi động MinIO Object Storage (Docker)
-echo -e "\n[1/3] Khởi động MinIO Object Storage (Docker)..."
-if docker compose -f "$ROOT_DIR/backend/docker-compose.yml" up -d minio; then
-    echo "-> MinIO container đã sẵn sàng."
-else
-    echo "[CẢNH BÁO] Không thể khởi động Docker container MinIO. Hãy đảm bảo Docker đang chạy (hoặc bỏ qua nếu đang dùng Supabase S3)!"
-fi
-
-# 2. Khởi động Backend FastAPI
-echo -e "\n[2/3] Khởi động Backend FastAPI..."
+# 1. Khởi động Backend FastAPI
+echo -e "\n[1/2] Khởi động Backend FastAPI..."
 (
     cd "$ROOT_DIR/backend" || exit 1
     source .venv/bin/activate
@@ -25,8 +17,8 @@ echo -e "\n[2/3] Khởi động Backend FastAPI..."
 ) &
 BACKEND_PID=$!
 
-# 3. Khởi động Frontend (Vite React)
-echo -e "\n[3/3] Khởi động Frontend (Vite React)..."
+# 2. Khởi động Frontend (Vite React)
+echo -e "\n[2/2] Khởi động Frontend (Vite React)..."
 (
     cd "$ROOT_DIR/frontend" || exit 1
     npm run dev
@@ -39,7 +31,7 @@ echo "  Hệ thống đã được khởi chạy!"
 echo "  - Frontend:      http://localhost:5173"
 echo "  - Backend API:   http://localhost:8000"
 echo "  - Swagger Docs:  http://localhost:8000/docs"
-echo "  - MinIO Console: http://localhost:9006 (minioadmin / minioadmin)"
+echo "  - Storage:       Supabase S3 Storage (backend/.env)"
 echo "  (Nhấn Ctrl+C để dừng toàn bộ dịch vụ)"
 echo "========================================================"
 

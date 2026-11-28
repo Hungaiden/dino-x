@@ -4,12 +4,21 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     DATABASE_URL: str
 
-    MINIO_ENDPOINT: str = "localhost:9000"
-    MINIO_ACCESS_KEY: str = "minioadmin"
-    MINIO_SECRET_KEY: str = "minioadmin"
+    # Supabase S3-Compatible Object Storage (falls back to legacy MINIO_* env vars if set)
+    STORAGE_ENDPOINT: str | None = None
+    STORAGE_ACCESS_KEY: str | None = None
+    STORAGE_SECRET_KEY: str | None = None
+    STORAGE_BUCKET: str | None = None
+    STORAGE_REGION: str | None = None
+    STORAGE_SECURE: bool | None = None
+
+    # Legacy env variable fallbacks (kept for backward compatibility with existing .env)
+    MINIO_ENDPOINT: str = ""
+    MINIO_ACCESS_KEY: str = ""
+    MINIO_SECRET_KEY: str = ""
     MINIO_BUCKET: str = "lost-and-found"
     MINIO_REGION: str = "ap-southeast-1"
-    MINIO_SECURE: bool = False
+    MINIO_SECURE: bool = True
 
     # Object Detection Provider Configuration ("grounding_dino" | "dinox" | "hybrid")
     DETECTION_PROVIDER: str = "grounding_dino"
@@ -29,7 +38,38 @@ class Settings(BaseSettings):
     OCR_VIETOCR_WEIGHTS: str = "vgg_seq2seq"
     OCR_DEVICE: str = "cpu"
 
+    # Authentication & JWT Configuration
+    JWT_SECRET_KEY: str = "dino-x-dev-secret-change-in-production"
+    JWT_ALGORITHM: str = "HS256"
+    JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
+
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    @property
+    def resolved_storage_endpoint(self) -> str:
+        return (self.STORAGE_ENDPOINT or self.MINIO_ENDPOINT).strip()
+
+    @property
+    def resolved_storage_access_key(self) -> str:
+        return self.STORAGE_ACCESS_KEY or self.MINIO_ACCESS_KEY
+
+    @property
+    def resolved_storage_secret_key(self) -> str:
+        return self.STORAGE_SECRET_KEY or self.MINIO_SECRET_KEY
+
+    @property
+    def resolved_storage_bucket(self) -> str:
+        return self.STORAGE_BUCKET or self.MINIO_BUCKET
+
+    @property
+    def resolved_storage_region(self) -> str:
+        return self.STORAGE_REGION or self.MINIO_REGION
+
+    @property
+    def resolved_storage_secure(self) -> bool:
+        if self.STORAGE_SECURE is not None:
+            return self.STORAGE_SECURE
+        return self.MINIO_SECURE
 
 
 settings = Settings()

@@ -1,4 +1,5 @@
 import json
+import logging
 import uuid
 from datetime import datetime
 from typing import Any
@@ -13,12 +14,45 @@ from app.ai.matching.scorer import (
     compute_category_score,
     evaluate_route_match,
 )
-from app.infrastructure.storage.minio import minio_storage
+from app.infrastructure.storage.s3 import storage_client
 from app.models.category import Category
+from app.models.detected_object import DetectedObject
 from app.models.enums import PostStatusEnum, PostTypeEnum
+from app.models.object_embedding import ObjectEmbedding
 from app.models.post import Post
 from app.models.post_image import PostImage
+from app.models.user import User
+from app.repositories.card_ocr_repo import card_ocr_repo
+from app.repositories.detected_object_repo import detected_object_repo
 from app.repositories.post_repo import post_repo
+from app.repositories.user_repo import user_repo
+
+logger = logging.getLogger(__name__)
+
+
+def _assert_post_owner_or_admin(post: Post, current_user: User) -> None:
+    """Enforce that only the post owner or an admin can modify/delete a post."""
+    if getattr(current_user, "role", "user") == "admin":
+        return
+    if post.user_id is None or post.user_id != current_user.id:
+        raise PermissionError("Bạn không có quyền chỉnh sửa hoặc xóa bài đăng này.")
+
+
+def _serialize_route_points(post: Post) -> list[dict[str, Any]]:
+    if post.route_points:
+        return list(post.route_points)
+    if post.latitude is not None and post.longitude is not None:
+        return [{"order": 1, "latitude": float(post.latitude), "longitude": float(post.longitude)}]
+    return []
+
+
+def _extract_storage_key(url_or_key: str | None) -> str | None:
+    if not url_or_key:
+        return None
+    cleaned = url_or_key.strip()
+    if not cleaned:
+        return None
+    return cleaned.split("/")[-1]
 
 
 def normalize_location_payload(
@@ -106,6 +140,7 @@ class PostService:
         longitude: float | None = None,
         radius_meters: float | None = DEFAULT_ROUTE_RADIUS_METERS,
         route_points: str | list[Any] | None = None,
+        user_id: uuid.UUID | None = None,
     ) -> Post:
         rep_lat, rep_lng, norm_radius, norm_route = normalize_location_payload(
             post_type,
@@ -117,9 +152,9 @@ class PostService:
 
         try:
             with db.begin_nested():
-                post_in = {
+                post_in: dict[str, Any] = {
                     "post_type": post_type,
-                    "title": title,
+                    "title": title.strip(),
                     "category_id": category_id,
                     "description": description,
                     "location_name": location_name,
@@ -129,6 +164,8 @@ class PostService:
                     "route_points": norm_route,
                     "event_time": event_time,
                 }
+                if user_id is not None:
+                    post_in["user_id"] = user_id
 
                 images_in = []
                 for index, file in enumerate(files):
@@ -136,9 +173,8 @@ class PostService:
                     content_type = file.content_type
                     filename = file.filename
 
-                    # Upload to MinIO
-                    saved_filename = minio_storage.upload_file(content, filename, content_type)
-                    file_url = minio_storage.get_file_url(saved_filename)
+                    saved_filename = storage_client.upload_file(content, filename, content_type)
+                    file_url = storage_client.get_file_url(saved_filename)
 
                     images_in.append(
                         {
@@ -161,10 +197,296 @@ class PostService:
             raise e
 
     @staticmethod
+    def list_posts(
+        db: Session,
+        *,
+        post_type: PostTypeEnum | None = None,
+        category_id: uuid.UUID | None = None,
+        status: PostStatusEnum | None = PostStatusEnum.active,
+        search: str | None = None,
+        user_id: uuid.UUID | None = None,
+        skip: int = 0,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Lấy danh sách bài đăng có phân trang và lọc, gom batch query tránh N+1."""
+        query = db.query(Post)
+        if status is not None:
+            query = query.filter(Post.status == status)
+        if post_type is not None:
+            query = query.filter(Post.post_type == post_type)
+        if category_id is not None:
+            query = query.filter(Post.category_id == category_id)
+        if user_id is not None:
+            query = query.filter(Post.user_id == user_id)
+        if search and search.strip():
+            term = f"%{search.strip()}%"
+            query = query.filter(
+                or_(
+                    Post.title.ilike(term),
+                    Post.description.ilike(term),
+                    Post.location_name.ilike(term),
+                )
+            )
+
+        total = query.count()
+        posts = query.order_by(Post.created_at.desc()).offset(skip).limit(limit).all()
+        if not posts:
+            return {"total": total, "skip": skip, "limit": limit, "items": []}
+
+        post_ids = [p.id for p in posts]
+        cat_ids = list({p.category_id for p in posts if p.category_id is not None})
+        user_ids = list({p.user_id for p in posts if p.user_id is not None})
+
+        categories_map = (
+            {c.id: c for c in db.query(Category).filter(Category.id.in_(cat_ids)).all()}
+            if cat_ids
+            else {}
+        )
+        users_map = user_repo.get_by_ids(db, user_ids)
+
+        all_images = (
+            db.query(PostImage)
+            .filter(PostImage.post_id.in_(post_ids))
+            .order_by(PostImage.is_primary.desc(), PostImage.display_order.asc())
+            .all()
+        )
+        images_by_post: dict[uuid.UUID, list[PostImage]] = {}
+        for img in all_images:
+            images_by_post.setdefault(img.post_id, []).append(img)
+
+        all_objs = db.query(DetectedObject).filter(DetectedObject.post_id.in_(post_ids)).all()
+        obj_count_by_post: dict[uuid.UUID, int] = {}
+        for obj in all_objs:
+            obj_count_by_post[obj.post_id] = obj_count_by_post.get(obj.post_id, 0) + 1
+
+        ocr_by_post = card_ocr_repo.get_by_post_ids(db, post_ids)
+
+        items: list[dict[str, Any]] = []
+        for p in posts:
+            cat = categories_map.get(p.category_id) if p.category_id else None
+            author = users_map.get(p.user_id) if p.user_id else None
+            p_imgs = images_by_post.get(p.id, [])
+            img_urls = [img.original_url for img in p_imgs if img.original_url]
+            items.append(
+                {
+                    "id": str(p.id),
+                    "user_id": str(p.user_id) if p.user_id else None,
+                    "title": p.title,
+                    "description": p.description,
+                    "post_type": p.post_type,
+                    "status": p.status,
+                    "category": (
+                        {
+                            "id": str(cat.id),
+                            "name": cat.name,
+                            "name_vi": cat.name_vi,
+                            "icon": cat.icon,
+                        }
+                        if cat
+                        else None
+                    ),
+                    "author": (
+                        {"id": str(author.id), "full_name": author.full_name} if author else None
+                    ),
+                    "location_name": p.location_name,
+                    "latitude": float(p.latitude) if p.latitude is not None else None,
+                    "longitude": float(p.longitude) if p.longitude is not None else None,
+                    "radius_meters": float(p.radius_meters or DEFAULT_ROUTE_RADIUS_METERS),
+                    "route_points": _serialize_route_points(p),
+                    "primary_image_url": img_urls[0] if img_urls else None,
+                    "image_urls": img_urls,
+                    "detected_objects_count": obj_count_by_post.get(p.id, 0),
+                    "has_card_ocr": bool(ocr_by_post.get(p.id)),
+                    "event_time": p.event_time,
+                    "created_at": p.created_at,
+                }
+            )
+
+        return {"total": total, "skip": skip, "limit": limit, "items": items}
+
+    @staticmethod
+    def get_post_detail(db: Session, post_id: uuid.UUID) -> dict[str, Any]:
+        """Lấy chi tiết đầy đủ của 1 bài đăng kèm ảnh, vật thể AI và kết quả OCR đã che PII."""
+        post = db.query(Post).filter(Post.id == post_id).first()
+        if post is None:
+            raise LookupError(f"Post {post_id} not found.")
+
+        cat = (
+            db.query(Category).filter(Category.id == post.category_id).first()
+            if post.category_id
+            else None
+        )
+        author = user_repo.get(db, post.user_id) if post.user_id else None
+        images = (
+            db.query(PostImage)
+            .filter(PostImage.post_id == post.id)
+            .order_by(PostImage.is_primary.desc(), PostImage.display_order.asc())
+            .all()
+        )
+        detected_objects = detected_object_repo.get_by_post_id(db, post.id)
+
+        embedded_ids: set[uuid.UUID] = set()
+        if detected_objects:
+            obj_ids = [o.id for o in detected_objects]
+            emb_rows = (
+                db.query(ObjectEmbedding.object_id)
+                .filter(ObjectEmbedding.object_id.in_(obj_ids))
+                .all()
+            )
+            embedded_ids = {r[0] for r in emb_rows}
+
+        ocr_records = card_ocr_repo.get_by_post_id(db, post.id)
+
+        return {
+            "id": str(post.id),
+            "user_id": str(post.user_id) if post.user_id else None,
+            "title": post.title,
+            "description": post.description,
+            "post_type": post.post_type,
+            "status": post.status,
+            "category": (
+                {
+                    "id": str(cat.id),
+                    "name": cat.name,
+                    "name_vi": cat.name_vi,
+                    "icon": cat.icon,
+                }
+                if cat
+                else None
+            ),
+            "author": {"id": str(author.id), "full_name": author.full_name} if author else None,
+            "location_name": post.location_name,
+            "address_text": post.location_name,
+            "latitude": float(post.latitude) if post.latitude is not None else None,
+            "longitude": float(post.longitude) if post.longitude is not None else None,
+            "radius_meters": float(post.radius_meters or DEFAULT_ROUTE_RADIUS_METERS),
+            "route_points": _serialize_route_points(post),
+            "event_time": post.event_time,
+            "created_at": post.created_at,
+            "updated_at": post.updated_at,
+            "images": [
+                {
+                    "id": str(img.id),
+                    "original_url": img.original_url,
+                    "thumbnail_url": img.thumbnail_url,
+                    "display_order": int(img.display_order or 0),
+                    "is_primary": bool(img.is_primary),
+                    "processing_status": img.processing_status,
+                }
+                for img in images
+            ],
+            "detected_objects": [
+                {
+                    "id": str(o.id),
+                    "image_id": str(o.image_id) if o.image_id else None,
+                    "label": o.label,
+                    "confidence": float(o.confidence) if o.confidence is not None else None,
+                    "bbox": o.bbox,
+                    "crop_image_url": o.crop_image_url,
+                    "auto_description": o.auto_description,
+                    "is_primary": bool(o.is_primary),
+                    "has_embedding": o.id in embedded_ids,
+                    "created_at": o.created_at,
+                }
+                for o in detected_objects
+            ],
+            "card_ocr_results": ocr_records,
+        }
+
+    @staticmethod
+    def update_post(
+        db: Session,
+        post_id: uuid.UUID,
+        *,
+        current_user: User,
+        title: str | None = None,
+        description: str | None = None,
+        category_id: uuid.UUID | None = None,
+        location_name: str | None = None,
+        event_time: datetime | None = None,
+    ) -> Post:
+        post = db.query(Post).filter(Post.id == post_id).first()
+        if post is None:
+            raise LookupError(f"Post {post_id} not found.")
+        _assert_post_owner_or_admin(post, current_user)
+
+        if title is not None:
+            post.title = title.strip()
+        if description is not None:
+            post.description = description
+        if category_id is not None:
+            post.category_id = category_id
+        if location_name is not None:
+            post.location_name = location_name
+        if event_time is not None:
+            post.event_time = event_time
+
+        db.commit()
+        db.refresh(post)
+        return post
+
+    @staticmethod
+    def update_post_status(
+        db: Session,
+        post_id: uuid.UUID,
+        *,
+        current_user: User,
+        status: PostStatusEnum,
+    ) -> Post:
+        post = db.query(Post).filter(Post.id == post_id).first()
+        if post is None:
+            raise LookupError(f"Post {post_id} not found.")
+        _assert_post_owner_or_admin(post, current_user)
+
+        post.status = status
+        db.commit()
+        db.refresh(post)
+        return post
+
+    @staticmethod
+    def delete_post(
+        db: Session,
+        post_id: uuid.UUID,
+        *,
+        current_user: User,
+    ) -> dict[str, Any]:
+        post = db.query(Post).filter(Post.id == post_id).first()
+        if post is None:
+            raise LookupError(f"Post {post_id} not found.")
+        _assert_post_owner_or_admin(post, current_user)
+
+        images = db.query(PostImage).filter(PostImage.post_id == post.id).all()
+        objects = db.query(DetectedObject).filter(DetectedObject.post_id == post.id).all()
+        storage_keys: set[str] = set()
+        for img in images:
+            for url in (img.original_url, img.thumbnail_url):
+                key = _extract_storage_key(url)
+                if key:
+                    storage_keys.add(key)
+        for obj in objects:
+            key = _extract_storage_key(obj.crop_image_url)
+            if key:
+                storage_keys.add(key)
+
+        db.delete(post)
+        db.commit()
+
+        for key in storage_keys:
+            try:
+                storage_client.delete_file(key)
+            except Exception as err:
+                logger.warning(
+                    "Failed to delete storage object %s for post %s: %s", key, post_id, err
+                )
+
+        return {"deleted": True, "post_id": str(post_id)}
+
+    @staticmethod
     def update_post_location(
         db: Session,
         post_id: uuid.UUID,
         *,
+        current_user: User | None = None,
         location_name: str | None = None,
         latitude: float | None = None,
         longitude: float | None = None,
@@ -174,6 +496,8 @@ class PostService:
         post = db.query(Post).filter(Post.id == post_id).first()
         if post is None:
             raise LookupError(f"Post {post_id} not found.")
+        if current_user is not None:
+            _assert_post_owner_or_admin(post, current_user)
 
         rep_lat, rep_lng, norm_radius, norm_route = normalize_location_payload(
             post.post_type,
@@ -245,11 +569,7 @@ class PostService:
             cat = categories_map.get(p.category_id) if p.category_id else None
             p_imgs = images_by_post.get(p.id, [])
             primary_url = p_imgs[0].original_url if p_imgs else None
-            route_pts = p.route_points or (
-                [{"order": 1, "latitude": float(p.latitude), "longitude": float(p.longitude)}]
-                if p.latitude is not None and p.longitude is not None
-                else []
-            )
+            route_pts = _serialize_route_points(p)
             result.append(
                 {
                     "id": str(p.id),
@@ -316,11 +636,7 @@ class PostService:
         for img in all_images:
             images_by_post.setdefault(img.post_id, []).append(img)
 
-        src_route_pts = post.route_points or (
-            [{"order": 1, "latitude": float(post.latitude), "longitude": float(post.longitude)}]
-            if post.latitude is not None and post.longitude is not None
-            else []
-        )
+        src_route_pts = _serialize_route_points(post)
         src_cat = categories_map.get(post.category_id) if post.category_id else None
         src_imgs = images_by_post.get(post.id, [])
 
@@ -365,11 +681,7 @@ class PostService:
 
             cand_cat = categories_map.get(cand.category_id) if cand.category_id else None
             cand_imgs = images_by_post.get(cand.id, [])
-            cand_route = cand.route_points or (
-                [{"order": 1, "latitude": float(cand.latitude), "longitude": float(cand.longitude)}]
-                if cand.latitude is not None and cand.longitude is not None
-                else []
-            )
+            cand_route = _serialize_route_points(cand)
 
             matches.append(
                 {

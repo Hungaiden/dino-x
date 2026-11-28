@@ -22,14 +22,14 @@ run-gdino:
 	MPLBACKEND=Agg $(GDINO_UVICORN_BIN) gdino_service.server:app --host 0.0.0.0 --port 8001
 
 up:
-	@echo "Starting Docker containers (MinIO)..."
+	@echo "Starting Docker containers (Grounding DINO)..."
 	docker compose up -d
 
 down:
 	@echo "Stopping Docker containers..."
 	docker compose down
 
-dev: up
+dev:
 	@echo "Starting FastAPI Development Server..."
 	$(UVICORN_BIN) app.main:app --reload --host 0.0.0.0 --port 8000
 

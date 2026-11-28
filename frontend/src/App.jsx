@@ -1,86 +1,61 @@
-import React, { useState } from 'react';
-import { PlusCircle, Sparkles, Database, MapPin } from 'lucide-react';
-import CreatePostForm from './components/CreatePostForm';
-import DetectionGallery from './components/DetectionGallery';
-import MapExplorer from './components/MapExplorer';
+import React from 'react';
+import { BrowserRouter, Navigate, Outlet, Route, Routes } from 'react-router-dom';
+import Navbar from './components/Navbar';
+import { AuthProvider } from './context/AuthContext';
+import CreatePostPage from './pages/CreatePostPage';
+import FeedPage from './pages/FeedPage';
+import LoginPage from './pages/LoginPage';
+import MapRoutePage from './pages/MapRoutePage';
+import MyPostsPage from './pages/MyPostsPage';
+import PostDetailPage from './pages/PostDetailPage';
+import RegisterPage from './pages/RegisterPage';
+import AdminLayout from './pages/admin/AdminLayout';
+import AdminOverviewPage from './pages/admin/AdminOverviewPage';
+import AdminPostsReportsPage from './pages/admin/AdminPostsReportsPage';
+import AdminUsersCategoriesPage from './pages/admin/AdminUsersCategoriesPage';
+
+const PublicLayout = () => (
+  <div className="min-h-screen bg-[#f8fafc] text-[#0d1c2e] flex flex-col">
+    <Navbar />
+    <main className="flex-1 pb-14">
+      <Outlet />
+    </main>
+    <footer className="bg-white border-t border-slate-200 py-5 px-4 text-center text-xs text-[#64748b]">
+      <strong>TìmLại</strong> — Cổng tìm kiếm &amp; trao trả đồ thất lạc thông minh bằng AI
+      (Grounding DINO • CLIP 512D • Card OCR • Point-to-Segment Route Matching)
+    </footer>
+  </div>
+);
 
 function App() {
-  const [activeTab, setActiveTab] = useState('create'); // 'create' | 'map' | 'detection'
-
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 pb-16">
-      {/* Top Navbar */}
-      <header className="sticky top-0 z-30 bg-white/90 backdrop-blur-md border-b border-gray-200/80 shadow-xs">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-600 flex items-center justify-center text-white shadow-md shadow-indigo-200">
-              <Database size={22} />
-            </div>
-            <div>
-              <h1 className="text-xl font-extrabold text-transparent bg-clip-text bg-gradient-to-r from-blue-600 to-indigo-600">
-                Lost & Found AI System
-              </h1>
-              <p className="text-xs text-gray-500 font-medium">Hệ thống tìm kiếm đồ thất lạc & Nhận diện vật thể bằng Grounding DINO + CLIP</p>
-            </div>
-          </div>
+    <AuthProvider>
+      <BrowserRouter>
+        <Routes>
+          {/* Standalone Auth Pages */}
+          <Route path="/login" element={<LoginPage />} />
+          <Route path="/register" element={<RegisterPage />} />
 
-          {/* Navigation Tabs */}
-          <nav className="flex items-center gap-1.5 p-1 bg-gray-100 rounded-2xl">
-            <button
-              onClick={() => setActiveTab('create')}
-              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer ${
-                activeTab === 'create'
-                  ? 'bg-white text-indigo-600 shadow-sm'
-                  : 'text-gray-600 hover:text-gray-900 hover:bg-gray-200/60'
-              }`}
-            >
-              <PlusCircle size={16} />
-              1. Đăng Tin Mới (Mất / Nhặt)
-            </button>
+          {/* Citizen Portal (7 User Screens) */}
+          <Route element={<PublicLayout />}>
+            <Route path="/" element={<FeedPage />} />
+            <Route path="/posts/new" element={<CreatePostPage />} />
+            <Route path="/posts/:postId" element={<PostDetailPage />} />
+            <Route path="/map" element={<MapRoutePage />} />
+            <Route path="/my-posts" element={<MyPostsPage />} />
+          </Route>
 
-            <button
-              onClick={() => setActiveTab('map')}
-              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer ${
-                activeTab === 'map'
-                  ? 'bg-white text-indigo-600 shadow-sm'
-                  : 'text-gray-600 hover:text-gray-900 hover:bg-gray-200/60'
-              }`}
-            >
-              <MapPin size={16} />
-              2. Bản Đồ & Đối Chiếu Lộ Trình
-            </button>
+          {/* Admin Portal (3 Admin Screens) */}
+          <Route path="/admin" element={<AdminLayout />}>
+            <Route index element={<AdminOverviewPage />} />
+            <Route path="posts" element={<AdminPostsReportsPage />} />
+            <Route path="users" element={<AdminUsersCategoriesPage />} />
+          </Route>
 
-            <button
-              onClick={() => setActiveTab('detection')}
-              className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all cursor-pointer ${
-                activeTab === 'detection'
-                  ? 'bg-white text-indigo-600 shadow-sm'
-                  : 'text-gray-600 hover:text-gray-900 hover:bg-gray-200/60'
-              }`}
-            >
-              <Sparkles size={16} />
-              3. Kho Bài Đăng & Tìm Kiếm AI
-            </button>
-          </nav>
-        </div>
-      </header>
-
-      {/* Main Content Area */}
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mt-6">
-        {activeTab === 'create' && (
-          <CreatePostForm onNavigateToDetection={() => setActiveTab('detection')} />
-        )}
-
-        {activeTab === 'map' && (
-          <MapExplorer />
-        )}
-
-        {activeTab === 'detection' && (
-          <DetectionGallery />
-        )}
-      </main>
-    </div>
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </BrowserRouter>
+    </AuthProvider>
   );
 }
 

@@ -4,13 +4,19 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.api import dependencies
+from app.models.enums import MatchStatusEnum
+from app.models.user import User
 from app.schemas.matching import (
+    MatchConfirmRequest,
+    MatchConfirmResponse,
+    MatchResolveResponse,
     MatchStatsResponse,
     MatchStatusUpdateRequest,
+    MyMatchesResponse,
     PostMatchesResponse,
 )
 from app.services.evaluation_service import evaluation_service
-from app.services.matching_service import matching_service
+from app.services.matching_service import DEFAULT_PRODUCTION_ALGORITHM, matching_service
 
 router = APIRouter()
 
@@ -44,18 +50,31 @@ def get_matching_stats(db: Session = Depends(dependencies.get_db)):
     return matching_service.get_stats(db)
 
 
+@router.get("/my-matches", response_model=MyMatchesResponse)
+def get_my_matches(
+    match_status: MatchStatusEnum | None = Query(
+        None, alias="status", description="Lọc theo trạng thái: pending | confirmed | rejected"
+    ),
+    limit: int = Query(50, ge=1, le=100),
+    current_user: User = Depends(dependencies.get_current_user),
+    db: Session = Depends(dependencies.get_db),
+):
+    """Lấy toàn bộ gợi ý ghép cặp liên quan tới các bài đăng của người dùng hiện đang đăng nhập."""
+    return matching_service.get_my_matches(db, current_user, status=match_status, limit=limit)
+
+
 @router.post("/post/{post_id}")
 def trigger_post_matching(
     post_id: uuid.UUID,
     top_k: int = Query(10, ge=1, le=50, description="Số lượng kết quả ghép cặp tối đa"),
-    min_score: float = Query(0.30, ge=0.0, le=1.0, description="Ngưỡng điểm ảnh tối thiểu"),
+    min_score: float = Query(0.30, ge=0.0, le=1.0, description="Ngưỡng điểm tổng hợp tối thiểu"),
     algorithm: str = Query(
-        "greedy_bipartite_bonus",
-        description="Thuật toán ghép đa ảnh Nhóm A (max_cosine | mean_embedding | topk_average | greedy_bipartite | greedy_bipartite_bonus)",
+        DEFAULT_PRODUCTION_ALGORITHM,
+        description="Thuật toán ghép đa ảnh Nhóm A (mặc định: greedy_bipartite)",
     ),
     db: Session = Depends(dependencies.get_db),
 ):
-    """Kích hoạt tìm kiếm & tính điểm ghép đa ảnh (Nhóm A) từ vector L2 CLIP cho một bài đăng."""
+    """Kích hoạt chấm điểm Full Model (greedy_bipartite + 55/25/12/8 + Semantic Gate + Card OCR) cho 1 bài đăng."""
     try:
         return matching_service.match_post(
             db, post_id, top_k=top_k, min_score=min_score, algorithm=algorithm
@@ -70,14 +89,14 @@ def trigger_post_matching(
 def backfill_matching(
     limit_posts: int = Query(200, ge=1, le=500, description="Số bài đăng tối đa xử lý"),
     top_k: int = Query(10, ge=1, le=50, description="Số lượng gợi ý tối đa cho mỗi bài"),
-    min_score: float = Query(0.30, ge=0.0, le=1.0, description="Ngưỡng điểm ảnh tối thiểu"),
+    min_score: float = Query(0.30, ge=0.0, le=1.0, description="Ngưỡng điểm tổng hợp tối thiểu"),
     algorithm: str = Query(
-        "greedy_bipartite_bonus",
-        description="Thuật toán ghép đa ảnh Nhóm A",
+        DEFAULT_PRODUCTION_ALGORITHM,
+        description="Thuật toán ghép đa ảnh Nhóm A (mặc định: greedy_bipartite)",
     ),
     db: Session = Depends(dependencies.get_db),
 ):
-    """Chạy matching hàng loạt bằng thuật toán ghép đa ảnh Nhóm A cho các bài đăng đã có vector L2 CLIP."""
+    """Chạy matching hàng loạt bằng Full Model (greedy_bipartite + 55/25/12/8 + Semantic Gate + Card OCR)."""
     return matching_service.backfill_matches(
         db, limit_posts=limit_posts, top_k=top_k, min_score=min_score, algorithm=algorithm
     )
@@ -89,28 +108,103 @@ def get_matches_for_post(
     min_score: float = Query(0.0, ge=0.0, le=1.0, description="Lọc theo điểm tối thiểu"),
     limit: int = Query(20, ge=1, le=100, description="Số lượng gợi ý trả về"),
     algorithm: str = Query(
-        "greedy_bipartite_bonus",
+        DEFAULT_PRODUCTION_ALGORITHM,
         description="Thuật toán ghép đa ảnh Nhóm A để xếp hạng & hiển thị",
     ),
+    current_user: User | None = Depends(dependencies.get_optional_current_user),
     db: Session = Depends(dependencies.get_db),
 ):
-    """Lấy danh sách gợi ý ghép cặp của một bài đăng kèm điểm của cả 5 thuật toán Nhóm A."""
+    """Lấy danh sách gợi ý ghép cặp đầy đủ breakdown điểm; thông tin liên hệ chỉ mở khi cả 2 bên đã xác nhận."""
     try:
         return matching_service.get_post_matches(
-            db, post_id, min_score=min_score, limit=limit, algorithm=algorithm
+            db,
+            post_id,
+            min_score=min_score,
+            limit=limit,
+            algorithm=algorithm,
+            current_user=current_user,
         )
     except LookupError as err:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
 
 
-@router.patch("/{match_id}/status")
+@router.post("/{match_id}/confirm", response_model=MatchConfirmResponse)
+def confirm_match(
+    match_id: uuid.UUID,
+    payload: MatchConfirmRequest | None = None,
+    current_user: User = Depends(dependencies.get_current_user),
+    db: Session = Depends(dependencies.get_db),
+):
+    """
+    Xác nhận khớp 2 chiều (Kiểu 2):
+    Khi cả chủ bài Mất và chủ bài Nhặt cùng xác nhận, trạng thái chuyển `confirmed` và mở khóa SĐT/Email của nhau.
+    """
+    try:
+        return matching_service.confirm_match(
+            db,
+            match_id,
+            current_user=current_user,
+            verification_note=payload.verification_note if payload else None,
+        )
+    except LookupError as err:
+        raise HTTPException(status_code=404, detail=str(err)) from err
+    except PermissionError as err:
+        raise HTTPException(status_code=403, detail=str(err)) from err
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+
+
+@router.post("/{match_id}/reject", response_model=MatchConfirmResponse)
+def reject_match(
+    match_id: uuid.UUID,
+    current_user: User = Depends(dependencies.get_current_user),
+    db: Session = Depends(dependencies.get_db),
+):
+    """Từ chối gợi ý ghép cặp (đóng liên hệ nếu có, giữ nguyên 2 bài đăng ở trạng thái active)."""
+    try:
+        return matching_service.reject_match(db, match_id, current_user=current_user)
+    except LookupError as err:
+        raise HTTPException(status_code=404, detail=str(err)) from err
+    except PermissionError as err:
+        raise HTTPException(status_code=403, detail=str(err)) from err
+
+
+@router.post("/{match_id}/resolve", response_model=MatchResolveResponse)
+def resolve_match(
+    match_id: uuid.UUID,
+    current_user: User = Depends(dependencies.get_current_user),
+    db: Session = Depends(dependencies.get_db),
+):
+    """Hoàn tất trao trả đồ (chỉ thực hiện khi đã `confirmed`): đóng cả 2 bài sang `resolved` và ẩn gợi ý thừa."""
+    try:
+        return matching_service.resolve_match(db, match_id, current_user=current_user)
+    except LookupError as err:
+        raise HTTPException(status_code=404, detail=str(err)) from err
+    except PermissionError as err:
+        raise HTTPException(status_code=403, detail=str(err)) from err
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+
+
+@router.patch("/{match_id}/status", response_model=MatchConfirmResponse)
 def update_match_status(
     match_id: uuid.UUID,
     payload: MatchStatusUpdateRequest,
+    current_user: User = Depends(dependencies.get_current_user),
     db: Session = Depends(dependencies.get_db),
 ):
-    """Cập nhật trạng thái gợi ý ghép cặp (pending / confirmed / rejected)."""
+    """Cập nhật trạng thái gợi ý ghép cặp (pending / confirmed / rejected) có kiểm tra quyền chủ bài đăng."""
     try:
-        return matching_service.update_match_status(db, match_id, payload.status)
+        return matching_service.update_match_status(
+            db,
+            match_id,
+            payload.status,
+            current_user=current_user,
+            verification_note=payload.verification_note,
+        )
     except LookupError as err:
-        raise HTTPException(status_code=404, detail="Không tìm thấy kết quả ghép cặp.") from err
+        raise HTTPException(status_code=404, detail=str(err)) from err
+    except PermissionError as err:
+        raise HTTPException(status_code=403, detail=str(err)) from err
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err

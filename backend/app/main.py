@@ -4,9 +4,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.router import api_router
 
 app = FastAPI(
-    title="Lost & Found System API",
-    description="Backend API for AI-based object matching",
-    version="0.1.0",
+    title="Lost & Found AI System API",
+    description="Backend API for AI-powered Lost & Found object detection, Card OCR, route matching, and multi-modal matching",
+    version="1.0.0",
 )
 
 # Configure CORS for frontend access
