@@ -71,3 +71,10 @@ npm run lint # Chạy oxlint
 | `dino-tdd` | Kỷ luật viết test trước khi viết code |
 | `dino-bugfix` | Quy trình tìm nguyên nhân gốc rễ và sửa lỗi |
 | `dino-fastapi-dev` | Chuẩn mực code FastAPI, Pydantic, SQLAlchemy & MinIO |
+| `ui-ux-pro-max` | Design intelligence cho UI/UX: lên Design System, bảng màu, font, UX guidelines & anti-patterns |
+| `design-system` | Kiến trúc design tokens (primitive → semantic → component) và đặc tả component |
+| `ui-styling` | Triển khai giao diện responsive, accessible với Tailwind CSS & component patterns |
+| `design` | Bộ công cụ thiết kế tổng hợp (brand, icon, mockup, social assets) |
+| `brand` | Định hướng nhận diện thương hiệu, tone of voice và style guide |
+| `banner-design` | Thiết kế banner cho hero web, social và marketing |
+| `slides` | Tạo slide thuyết trình HTML có biểu đồ và layout chuẩn |
