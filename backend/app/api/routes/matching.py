@@ -16,7 +16,12 @@ from app.schemas.matching import (
     PostMatchesResponse,
 )
 from app.services.evaluation_service import evaluation_service
-from app.services.matching_service import DEFAULT_PRODUCTION_ALGORITHM, matching_service
+from app.services.matching_service import (
+    DEFAULT_DB_MIN_SCORE,
+    DEFAULT_PRODUCTION_ALGORITHM,
+    DEFAULT_UI_MIN_SCORE,
+    matching_service,
+)
 
 router = APIRouter()
 
@@ -67,20 +72,29 @@ def get_my_matches(
 def trigger_post_matching(
     post_id: uuid.UUID,
     top_k: int = Query(10, ge=1, le=50, description="Số lượng kết quả ghép cặp tối đa"),
-    min_score: float = Query(0.30, ge=0.0, le=1.0, description="Ngưỡng điểm tổng hợp tối thiểu"),
+    min_score: float = Query(
+        DEFAULT_DB_MIN_SCORE,
+        ge=0.0,
+        le=1.0,
+        description="Ngưỡng điểm lưu DB tối thiểu (mặc định 0.45)",
+    ),
     algorithm: str = Query(
         DEFAULT_PRODUCTION_ALGORITHM,
         description="Thuật toán ghép đa ảnh Nhóm A (mặc định: greedy_bipartite)",
     ),
+    current_user: User = Depends(dependencies.get_current_user),
     db: Session = Depends(dependencies.get_db),
 ):
-    """Kích hoạt chấm điểm Full Model (greedy_bipartite + 55/25/12/8 + Semantic Gate + Card OCR) cho 1 bài đăng."""
+    """Kích hoạt chấm điểm Full Model (greedy_bipartite + 55/25/12/8 + Semantic Gate + Card OCR) cho bài Báo mất của chính bạn."""
     try:
+        matching_service.assert_can_trigger_post_matching(db, post_id, current_user)
         return matching_service.match_post(
             db, post_id, top_k=top_k, min_score=min_score, algorithm=algorithm
         )
     except LookupError as err:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
+    except PermissionError as err:
+        raise HTTPException(status_code=403, detail=str(err)) from err
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Lỗi khi chạy matching: {exc!s}") from exc
 
@@ -89,7 +103,12 @@ def trigger_post_matching(
 def backfill_matching(
     limit_posts: int = Query(200, ge=1, le=500, description="Số bài đăng tối đa xử lý"),
     top_k: int = Query(10, ge=1, le=50, description="Số lượng gợi ý tối đa cho mỗi bài"),
-    min_score: float = Query(0.30, ge=0.0, le=1.0, description="Ngưỡng điểm tổng hợp tối thiểu"),
+    min_score: float = Query(
+        DEFAULT_DB_MIN_SCORE,
+        ge=0.0,
+        le=1.0,
+        description="Ngưỡng điểm lưu DB tối thiểu (mặc định 0.45)",
+    ),
     algorithm: str = Query(
         DEFAULT_PRODUCTION_ALGORITHM,
         description="Thuật toán ghép đa ảnh Nhóm A (mặc định: greedy_bipartite)",
@@ -105,7 +124,12 @@ def backfill_matching(
 @router.get("/post/{post_id}", response_model=PostMatchesResponse)
 def get_matches_for_post(
     post_id: uuid.UUID,
-    min_score: float = Query(0.0, ge=0.0, le=1.0, description="Lọc theo điểm tối thiểu"),
+    min_score: float = Query(
+        DEFAULT_UI_MIN_SCORE,
+        ge=0.0,
+        le=1.0,
+        description="Lọc theo điểm hiển thị tối thiểu (mặc định 0.55; cặp confirmed/claimed luôn hiển thị)",
+    ),
     limit: int = Query(20, ge=1, le=100, description="Số lượng gợi ý trả về"),
     algorithm: str = Query(
         DEFAULT_PRODUCTION_ALGORITHM,
@@ -126,6 +150,8 @@ def get_matches_for_post(
         )
     except LookupError as err:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
+    except PermissionError as err:
+        raise HTTPException(status_code=403, detail=str(err)) from err
 
 
 @router.post("/{match_id}/confirm", response_model=MatchConfirmResponse)
@@ -167,6 +193,8 @@ def reject_match(
         raise HTTPException(status_code=404, detail=str(err)) from err
     except PermissionError as err:
         raise HTTPException(status_code=403, detail=str(err)) from err
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
 
 
 @router.post("/{match_id}/resolve", response_model=MatchResolveResponse)

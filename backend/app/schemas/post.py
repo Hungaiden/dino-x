@@ -84,6 +84,8 @@ class PostListItemResponse(BaseModel):
     image_urls: list[str] = []
     detected_objects_count: int = 0
     has_card_ocr: bool = False
+    ai_match_count: int = 0
+    claim_request_count: int = 0
     event_time: datetime | None = None
     created_at: datetime | None = None
 

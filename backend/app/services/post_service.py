@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.ai.matching.scorer import (
     DEFAULT_ROUTE_RADIUS_METERS,
+    DEFAULT_UI_MIN_SCORE,
     MAX_ROUTE_POINTS,
     compute_category_score,
     evaluate_route_match,
@@ -17,7 +18,8 @@ from app.ai.matching.scorer import (
 from app.infrastructure.storage.s3 import storage_client
 from app.models.category import Category
 from app.models.detected_object import DetectedObject
-from app.models.enums import PostStatusEnum, PostTypeEnum
+from app.models.enums import MatchStatusEnum, PostStatusEnum, PostTypeEnum
+from app.models.match_result import MatchResult
 from app.models.object_embedding import ObjectEmbedding
 from app.models.post import Post
 from app.models.post_image import PostImage
@@ -207,6 +209,7 @@ class PostService:
         user_id: uuid.UUID | None = None,
         skip: int = 0,
         limit: int = 20,
+        include_match_counts: bool = False,
     ) -> dict[str, Any]:
         """Lấy danh sách bài đăng có phân trang và lọc, gom batch query tránh N+1."""
         query = db.query(Post)
@@ -261,6 +264,42 @@ class PostService:
 
         ocr_by_post = card_ocr_repo.get_by_post_ids(db, post_ids)
 
+        ai_match_count_by_post: dict[uuid.UUID, int] = {}
+        claim_count_by_post: dict[uuid.UUID, int] = {}
+        if include_match_counts:
+            lost_ids = [p.id for p in posts if p.post_type == PostTypeEnum.lost]
+            found_ids = [p.id for p in posts if p.post_type == PostTypeEnum.found]
+            match_filters = []
+            if lost_ids:
+                match_filters.append(MatchResult.lost_post_id.in_(lost_ids))
+            if found_ids:
+                match_filters.append(MatchResult.found_post_id.in_(found_ids))
+            if match_filters:
+                match_rows = db.query(MatchResult).filter(or_(*match_filters)).all()
+                lost_id_set = set(lost_ids)
+                found_id_set = set(found_ids)
+                for m in match_rows:
+                    is_claimed = (
+                        bool(getattr(m, "lost_confirmed", False))
+                        or m.status == MatchStatusEnum.confirmed
+                    )
+                    if m.lost_post_id in lost_id_set:
+                        score_val = float(getattr(m, "total_score", 0.0) or 0.0)
+                        if m.status != MatchStatusEnum.rejected and (
+                            score_val >= DEFAULT_UI_MIN_SCORE or is_claimed
+                        ):
+                            ai_match_count_by_post[m.lost_post_id] = (
+                                ai_match_count_by_post.get(m.lost_post_id, 0) + 1
+                            )
+                        if is_claimed:
+                            claim_count_by_post[m.lost_post_id] = (
+                                claim_count_by_post.get(m.lost_post_id, 0) + 1
+                            )
+                    if m.found_post_id in found_id_set and is_claimed:
+                        claim_count_by_post[m.found_post_id] = (
+                            claim_count_by_post.get(m.found_post_id, 0) + 1
+                        )
+
         items: list[dict[str, Any]] = []
         for p in posts:
             cat = categories_map.get(p.category_id) if p.category_id else None
@@ -297,6 +336,8 @@ class PostService:
                     "image_urls": img_urls,
                     "detected_objects_count": obj_count_by_post.get(p.id, 0),
                     "has_card_ocr": bool(ocr_by_post.get(p.id)),
+                    "ai_match_count": ai_match_count_by_post.get(p.id, 0),
+                    "claim_request_count": claim_count_by_post.get(p.id, 0),
                     "event_time": p.event_time,
                     "created_at": p.created_at,
                 }

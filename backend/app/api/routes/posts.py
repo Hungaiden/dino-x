@@ -90,6 +90,7 @@ def list_my_posts(
         user_id=current_user.id,
         skip=skip,
         limit=limit,
+        include_match_counts=True,
     )
 
 

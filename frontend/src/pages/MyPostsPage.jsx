@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
+  Bell,
   CheckCircle2,
   Copy,
   Edit3,
@@ -12,6 +13,7 @@ import {
   Mail,
   Phone,
   ShieldCheck,
+  Sparkles,
   Trash2,
   User as UserIcon,
   X,
@@ -40,9 +42,10 @@ const MyPostsPage = () => {
   const { user, isAuthenticated, loading: authLoading, updateProfile } = useAuth();
   const navigate = useNavigate();
 
-  const [activeSection, setActiveSection] = useState('matches'); // 'posts' | 'matches' | 'profile'
+  const [activeSection, setActiveSection] = useState('posts'); // 'posts' | 'matches' | 'profile'
   const [myPosts, setMyPosts] = useState([]);
   const [myMatches, setMyMatches] = useState([]);
+  const [claimRoleTab, setClaimRoleTab] = useState('found'); // 'found' (người mất xin nhận) | 'lost' (đồ tôi đã gửi xác minh)
   const [matchStatusFilter, setMatchStatusFilter] = useState('all');
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState('');
@@ -157,6 +160,23 @@ const MyPostsPage = () => {
     }
   };
 
+  const handleDirectApproveClaim = async (matchId) => {
+    setBusy(true);
+    try {
+      const res = await confirmMatch(matchId, null);
+      setNotice(
+        res.contact_unlocked
+          ? 'Đã xác nhận đúng chủ! SĐT & Email liên hệ đã được mở khóa cho hai bên.'
+          : 'Đã xác nhận từ phía bạn.'
+      );
+      await loadWorkspace();
+    } catch (err) {
+      setNotice(err?.response?.data?.detail || 'Không thể xác nhận yêu cầu nhận đồ.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleConfirmMatchSubmit = async (e) => {
     e.preventDefault();
     if (!confirmingMatch) return;
@@ -226,10 +246,25 @@ const MyPostsPage = () => {
     }
   };
 
-  const filteredMatches =
-    matchStatusFilter === 'all'
-      ? myMatches
-      : myMatches.filter((m) => m.status === matchStatusFilter);
+  const isMatchResolved = (m) =>
+    Boolean(
+      m.is_resolved ||
+        (m.status === 'confirmed' &&
+          (m.my_post_status === 'resolved' || m.counterpart_post?.status === 'resolved'))
+    );
+
+  const incomingClaims = myMatches.filter((m) => m.my_post_type === 'found');
+  const sentClaims = myMatches.filter((m) => m.my_post_type === 'lost');
+  const roleMatches = claimRoleTab === 'found' ? incomingClaims : sentClaims;
+  const filteredMatches = roleMatches.filter((m) => {
+    if (matchStatusFilter === 'all') return true;
+    if (matchStatusFilter === 'resolved') return isMatchResolved(m);
+    if (matchStatusFilter === 'confirmed') return m.status === 'confirmed' && !isMatchResolved(m);
+    return m.status === matchStatusFilter;
+  });
+  const pendingIncomingCount = incomingClaims.filter(
+    (m) => m.status === 'pending' && !m.my_confirmed
+  ).length;
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6">
@@ -256,23 +291,6 @@ const MyPostsPage = () => {
             <nav className="space-y-1 pt-2 border-t border-slate-100">
               <button
                 type="button"
-                onClick={() => setActiveSection('matches')}
-                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-bold cursor-pointer ${
-                  activeSection === 'matches'
-                    ? 'bg-[#f0fdfa] text-[#0f766e]'
-                    : 'text-[#475569] hover:bg-slate-50'
-                }`}
-              >
-                <span className="inline-flex items-center gap-2">
-                  <Handshake size={16} /> Yêu cầu nhận / trả
-                </span>
-                <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-[11px]">
-                  {myMatches.length}
-                </span>
-              </button>
-
-              <button
-                type="button"
                 onClick={() => setActiveSection('posts')}
                 className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-bold cursor-pointer ${
                   activeSection === 'posts'
@@ -285,6 +303,29 @@ const MyPostsPage = () => {
                 </span>
                 <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-[11px]">
                   {myPosts.length}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveSection('matches')}
+                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-bold cursor-pointer ${
+                  activeSection === 'matches'
+                    ? 'bg-[#f0fdfa] text-[#0f766e]'
+                    : 'text-[#475569] hover:bg-slate-50'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Handshake size={16} /> Yêu cầu nhận / trả
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[11px] ${
+                    pendingIncomingCount > 0
+                      ? 'bg-amber-500 text-white font-extrabold'
+                      : 'bg-white border border-slate-200'
+                  }`}
+                >
+                  {myMatches.length}
                 </span>
               </button>
 
@@ -336,11 +377,19 @@ const MyPostsPage = () => {
               <div className="bg-white rounded-3xl border border-slate-200 p-5 flex flex-wrap items-center justify-between gap-4">
                 <div>
                   <h1 className="text-xl font-extrabold text-[#0d1c2e]">
-                    Yêu cầu xác nhận nhận / trả đồ
+                    Yêu cầu nhận / trả đồ
                   </h1>
                   <p className="text-xs text-[#64748b] mt-0.5">
-                    Cả 2 bên cùng xác nhận đúng đặc điểm đồ vật → mở khóa SĐT/Email → xác nhận bàn
-                    giao xong.
+                    Chỉ hiển thị các giao dịch đã có người mất gửi đặc điểm xác minh. Để xem gợi ý
+                    khớp AI cho đồ bạn báo mất, hãy bấm trực tiếp vào từng bài ở mục{' '}
+                    <button
+                      type="button"
+                      onClick={() => setActiveSection('posts')}
+                      className="font-bold text-[#0f766e] underline cursor-pointer"
+                    >
+                      Tin đã đăng của tôi
+                    </button>
+                    .
                   </p>
                 </div>
                 <div className="px-3.5 py-2 rounded-2xl bg-[#f0fdfa] border border-[#99f6e4] text-right">
@@ -351,21 +400,97 @@ const MyPostsPage = () => {
                 </div>
               </div>
 
-              {/* Filter Tabs */}
+              {/* Role Split Tabs: Người mất xin nhận đồ vs Đồ tôi đã gửi xác minh */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setClaimRoleTab('found');
+                    setMatchStatusFilter('all');
+                  }}
+                  className={`px-4 py-3 rounded-2xl text-left border transition-all cursor-pointer ${
+                    claimRoleTab === 'found'
+                      ? 'bg-[#0f766e] text-white border-[#0f766e] shadow-sm'
+                      : 'bg-white text-[#0d1c2e] border-slate-200 hover:border-[#0f766e]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-extrabold inline-flex items-center gap-1.5">
+                      <Bell size={15} /> Người mất xin nhận đồ
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-xs font-extrabold ${
+                        claimRoleTab === 'found'
+                          ? 'bg-white/20 text-white'
+                          : 'bg-slate-100 text-[#0d1c2e]'
+                      }`}
+                    >
+                      {incomingClaims.length}
+                    </span>
+                  </div>
+                  <p
+                    className={`text-[11px] mt-1 ${
+                      claimRoleTab === 'found' ? 'text-teal-50' : 'text-[#64748b]'
+                    }`}
+                  >
+                    Yêu cầu gửi tới các bài Nhặt được của bạn để đối chiếu &amp; duyệt mở SĐT
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setClaimRoleTab('lost');
+                    setMatchStatusFilter('all');
+                  }}
+                  className={`px-4 py-3 rounded-2xl text-left border transition-all cursor-pointer ${
+                    claimRoleTab === 'lost'
+                      ? 'bg-[#0f766e] text-white border-[#0f766e] shadow-sm'
+                      : 'bg-white text-[#0d1c2e] border-slate-200 hover:border-[#0f766e]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-extrabold inline-flex items-center gap-1.5">
+                      <Handshake size={15} /> Đồ tôi đã gửi xác minh
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-xs font-extrabold ${
+                        claimRoleTab === 'lost'
+                          ? 'bg-white/20 text-white'
+                          : 'bg-slate-100 text-[#0d1c2e]'
+                      }`}
+                    >
+                      {sentClaims.length}
+                    </span>
+                  </div>
+                  <p
+                    className={`text-[11px] mt-1 ${
+                      claimRoleTab === 'lost' ? 'text-teal-50' : 'text-[#64748b]'
+                    }`}
+                  >
+                    Các món bạn đã gửi đặc điểm xác minh (đang chờ người nhặt duyệt / đã mở SĐT)
+                  </p>
+                </button>
+              </div>
+
+              {/* Status Filter Pills */}
               <div className="flex flex-wrap gap-2">
                 {[
-                  { id: 'all', label: `Tất cả (${myMatches.length})` },
+                  { id: 'all', label: `Tất cả (${roleMatches.length})` },
                   {
                     id: 'pending',
-                    label: `Chờ xác minh (${myMatches.filter((m) => m.status === 'pending').length})`,
+                    label:
+                      claimRoleTab === 'found'
+                        ? `Chờ bạn duyệt (${roleMatches.filter((m) => m.status === 'pending').length})`
+                        : `Chờ người nhặt duyệt (${roleMatches.filter((m) => m.status === 'pending').length})`,
                   },
                   {
                     id: 'confirmed',
-                    label: `Đã xác nhận • Đang hẹn trả (${myMatches.filter((m) => m.status === 'confirmed').length})`,
+                    label: `Đang hẹn trả (${roleMatches.filter((m) => m.status === 'confirmed' && !isMatchResolved(m)).length})`,
                   },
                   {
-                    id: 'rejected',
-                    label: `Từ chối (${myMatches.filter((m) => m.status === 'rejected').length})`,
+                    id: 'resolved',
+                    label: `Đã bàn giao xong (${roleMatches.filter((m) => isMatchResolved(m)).length})`,
                   },
                 ].map((tab) => (
                   <button
@@ -384,19 +509,42 @@ const MyPostsPage = () => {
               </div>
 
               {filteredMatches.length === 0 ? (
-                <div className="bg-white rounded-3xl border border-slate-200 p-12 text-center text-sm text-[#64748b]">
-                  Chưa có yêu cầu ghép cặp nào ở mục này.
+                <div className="bg-white rounded-3xl border border-slate-200 p-12 text-center text-sm text-[#64748b] space-y-2">
+                  <div>
+                    {claimRoleTab === 'found'
+                      ? 'Chưa có người mất nào gửi yêu cầu xác minh tới các bài Nhặt được của bạn.'
+                      : 'Bạn chưa gửi yêu cầu xác minh cho món đồ nào.'}
+                  </div>
+                  {claimRoleTab === 'lost' && (
+                    <div className="text-xs">
+                      Hãy vào mục{' '}
+                      <button
+                        type="button"
+                        onClick={() => setActiveSection('posts')}
+                        className="font-bold text-[#0f766e] underline cursor-pointer"
+                      >
+                        Tin đã đăng của tôi
+                      </button>{' '}
+                      và bấm vào bài Báo mất để xem các gợi ý khớp AI.
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-4">
                   {filteredMatches.map((m) => {
                     const cp = m.counterpart_post;
+                    const isMyFoundPost = m.my_post_type === 'found';
                     const isConfirmed = m.status === 'confirmed';
+                    const isHandoverResolved = isMatchResolved(m);
                     const isRejected = m.status === 'rejected';
                     return (
                       <div
                         key={m.match_id}
-                        className="bg-white rounded-3xl border border-slate-200 p-5 space-y-4"
+                        className={`rounded-3xl border p-5 space-y-4 ${
+                          isHandoverResolved
+                            ? 'bg-emerald-50/40 border-emerald-200'
+                            : 'bg-white border-slate-200'
+                        }`}
                       >
                         <div className="flex flex-wrap items-start justify-between gap-3">
                           <div className="flex items-start gap-3.5">
@@ -411,23 +559,37 @@ const MyPostsPage = () => {
                               <div className="flex flex-wrap items-center gap-2 mb-1">
                                 <span
                                   className={`px-2.5 py-0.5 rounded-full text-[11px] font-extrabold uppercase ${
-                                    isConfirmed
-                                      ? 'bg-emerald-100 text-emerald-800'
-                                      : isRejected
-                                        ? 'bg-slate-100 text-slate-600'
-                                        : 'bg-amber-100 text-amber-800'
+                                    isHandoverResolved
+                                      ? 'bg-emerald-600 text-white'
+                                      : isConfirmed
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : isRejected
+                                          ? 'bg-slate-100 text-slate-600'
+                                          : 'bg-amber-100 text-amber-800'
                                   }`}
                                 >
-                                  {isConfirmed
-                                    ? 'Đã xác nhận • Đang hẹn trả đồ'
-                                    : isRejected
-                                      ? 'Đã từ chối'
-                                      : m.my_confirmed
-                                        ? 'Bạn đã xác nhận • Chờ đối phương'
-                                        : 'Chờ bạn xác minh'}
+                                  {isHandoverResolved
+                                    ? '✓ Đã bàn giao thành công'
+                                    : isConfirmed
+                                      ? 'Đã xác nhận • Đang hẹn trả đồ'
+                                      : isRejected
+                                        ? 'Đã từ chối'
+                                        : m.my_confirmed
+                                          ? 'Bạn đã xác nhận • Chờ đối phương'
+                                          : isMyFoundPost
+                                            ? 'Yêu cầu nhận đồ • Chờ bạn duyệt'
+                                            : 'Gợi ý AI • Chờ bạn xác minh'}
                                 </span>
-                                <span className="px-2 py-0.5 rounded-full bg-[#f0fdfa] text-[#0f766e] text-[11px] font-bold">
-                                  Khớp AI {formatPercent(m.total_score)}
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                                    isMyFoundPost
+                                      ? 'bg-indigo-50 text-indigo-700'
+                                      : 'bg-[#f0fdfa] text-[#0f766e]'
+                                  }`}
+                                >
+                                  {isMyFoundPost
+                                    ? 'Người mất gửi xác minh'
+                                    : `Khớp AI ${formatPercent(m.total_score)}`}
                                 </span>
                                 <span className="text-xs text-[#64748b]">
                                   {formatShortCode(cp.id)} • {formatRelativeTime(m.created_at)}
@@ -495,35 +657,63 @@ const MyPostsPage = () => {
                           </div>
                         )}
 
-                        {!isRejected && (
-                          <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-100">
-                            {!isConfirmed && !m.my_confirmed && (
+                        {!isRejected &&
+                          (isHandoverResolved ? (
+                            <div className="pt-2 border-t border-emerald-200 flex items-center gap-2 text-xs font-bold text-emerald-800">
+                              <CheckCircle2 size={15} className="text-emerald-600 shrink-0" />
+                              Hai bên đã hoàn tất bàn giao đồ — cả hai bài đăng đã chuyển sang trạng
+                              thái Đã trao trả.
+                            </div>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-100">
+                              {!isConfirmed && !m.my_confirmed && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    isMyFoundPost
+                                      ? handleDirectApproveClaim(m.match_id)
+                                      : setConfirmingMatch(m)
+                                  }
+                                  className="px-4 py-2 rounded-xl bg-[#0f766e] hover:bg-[#005c55] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                                >
+                                  <CheckCircle2 size={14} />{' '}
+                                  {isMyFoundPost
+                                    ? 'Xác nhận đúng chủ — Mở khóa liên hệ'
+                                    : 'Đây là đồ của tôi — Gửi xác minh'}
+                                </button>
+                              )}
+                              {isConfirmed && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => handleResolveMatch(m.match_id)}
+                                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                                >
+                                  <CheckCircle2 size={14} /> Đã trả đồ — Xác nhận bàn giao xong
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                onClick={() => setConfirmingMatch(m)}
-                                className="px-4 py-2 rounded-xl bg-[#0f766e] hover:bg-[#005c55] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                                disabled={busy}
+                                onClick={() => {
+                                  if (
+                                    isConfirmed &&
+                                    !window.confirm(
+                                      'Bạn chắc chắn muốn hủy ghép cặp này vì không đúng đồ?'
+                                    )
+                                  ) {
+                                    return;
+                                  }
+                                  handleRejectMatch(m.match_id);
+                                }}
+                                className="px-4 py-2 rounded-xl border border-slate-200 hover:border-red-300 hover:text-[#dc2626] text-xs font-bold text-[#475569] inline-flex items-center gap-1 cursor-pointer"
                               >
-                                <CheckCircle2 size={14} /> Xác nhận đúng đồ
+                                <XCircle size={14} />{' '}
+                                {isConfirmed ? 'Hủy khớp (không đúng đồ)' : 'Từ chối'}
                               </button>
-                            )}
-                            {isConfirmed && (
-                              <button
-                                type="button"
-                                onClick={() => handleResolveMatch(m.match_id)}
-                                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                              >
-                                <CheckCircle2 size={14} /> Đã trả đồ — Xác nhận bàn giao xong
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => handleRejectMatch(m.match_id)}
-                              className="px-4 py-2 rounded-xl border border-slate-200 hover:border-red-300 hover:text-[#dc2626] text-xs font-bold text-[#475569] inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <XCircle size={14} /> Từ chối
-                            </button>
-                          </div>
-                        )}
+                            </div>
+                          ))}
                       </div>
                     );
                   })}
@@ -564,7 +754,7 @@ const MyPostsPage = () => {
                           />
                         )}
                         <div className="min-w-0">
-                          <div className="flex items-center gap-2 mb-1">
+                          <div className="flex flex-wrap items-center gap-2 mb-1">
                             <span
                               className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase text-white ${
                                 p.post_type === 'lost' ? 'bg-[#dc2626]' : 'bg-[#0f766e]'
@@ -575,6 +765,30 @@ const MyPostsPage = () => {
                             <span className="text-[11px] font-bold text-[#64748b]">
                               {POST_STATUS_LABELS[p.status]} • {formatRelativeTime(p.created_at)}
                             </span>
+                            {p.post_type === 'lost' && p.ai_match_count > 0 && (
+                              <Link
+                                to={`/posts/${p.id}`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#f0fdfa] border border-[#99f6e4] text-[11px] font-bold text-[#0f766e] hover:bg-[#ccfbf1]"
+                              >
+                                <Sparkles size={11} /> {p.ai_match_count} gợi ý AI
+                              </Link>
+                            )}
+                            {p.post_type === 'found' && p.claim_request_count > 0 && (
+                              <Link
+                                to={`/posts/${p.id}`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 text-[11px] font-extrabold text-amber-900 hover:bg-amber-200"
+                              >
+                                <Bell size={11} /> {p.claim_request_count} yêu cầu nhận đồ
+                              </Link>
+                            )}
+                            {p.post_type === 'lost' && p.claim_request_count > 0 && (
+                              <Link
+                                to={`/posts/${p.id}`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-[11px] font-bold text-indigo-700 hover:bg-indigo-100"
+                              >
+                                <Handshake size={11} /> {p.claim_request_count} đã gửi xác minh
+                              </Link>
+                            )}
                           </div>
                           <Link
                             to={`/posts/${p.id}`}
