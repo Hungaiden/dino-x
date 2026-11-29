@@ -940,6 +940,12 @@ def compute_match_scores(
     found_title: str | None = None,
     lost_location: str | None = None,
     found_location: str | None = None,
+    found_lat: float | None = None,
+    found_lng: float | None = None,
+    lost_route_points: list[dict[str, Any]] | list[tuple[float, float]] | None = None,
+    lost_lat: float | None = None,
+    lost_lng: float | None = None,
+    radius_meters: float = DEFAULT_ROUTE_RADIUS_METERS,
     lost_event_time: datetime | None = None,
     found_event_time: datetime | None = None,
     lost_card_ocr: Any | None = None,
@@ -969,7 +975,16 @@ def compute_match_scores(
         lost_title=lost_title,
         found_title=found_title,
     )
-    location_score = compute_location_score(lost_location, found_location)
+    location_score = compute_location_score(
+        lost_location,
+        found_location,
+        found_lat=found_lat,
+        found_lng=found_lng,
+        lost_route_points=lost_route_points,
+        lost_lat=lost_lat,
+        lost_lng=lost_lng,
+        radius_meters=radius_meters,
+    )
     time_score = compute_time_score(lost_event_time, found_event_time)
 
     c_lost_grp = resolve_canonical_group(lost_label, lost_title)

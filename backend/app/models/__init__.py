@@ -7,6 +7,7 @@ from app.models.match_result import MatchResult
 from app.models.object_embedding import ObjectEmbedding
 from app.models.post import Post
 from app.models.post_image import PostImage
+from app.models.post_report import PostReport
 from app.models.user import User
 
 # Export Base so Alembic can find it
@@ -20,5 +21,6 @@ __all__ = [
     "ObjectEmbedding",
     "Post",
     "PostImage",
+    "PostReport",
     "User",
 ]

@@ -4,7 +4,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.api import dependencies
-from app.repositories.object_embedding_repo import object_embedding_repo
 from app.services.embedding_service import embedding_service
 
 router = APIRouter()
@@ -51,21 +50,7 @@ def get_object_embedding(
     db: Session = Depends(dependencies.get_db),
 ):
     """Xem embedding của một detected_object."""
-    record = object_embedding_repo.get_by_object_id(db, object_id)
-    if record is None:
-        raise HTTPException(status_code=404, detail="Vật thể này chưa có embedding.")
-
-    vector = (
-        [float(x) for x in record.image_embedding] if record.image_embedding is not None else []
-    )
-    result = {
-        "embedding_id": str(record.id),
-        "object_id": str(record.object_id),
-        "model_name": record.model_name,
-        "dim": len(vector),
-        "created_at": record.created_at,
-        "preview": vector[:8],
-    }
-    if include_vector:
-        result["vector"] = vector
-    return result
+    try:
+        return embedding_service.get_object_embedding(db, object_id, include_vector=include_vector)
+    except LookupError as err:
+        raise HTTPException(status_code=404, detail="Vật thể này chưa có embedding.") from err

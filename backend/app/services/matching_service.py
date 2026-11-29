@@ -1,5 +1,6 @@
 import logging
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import or_
@@ -8,9 +9,8 @@ from sqlalchemy.orm import Session
 from app.ai.matching.scorer import (
     DEFAULT_ROUTE_RADIUS_METERS,
     VALID_MULTI_IMAGE_ALGORITHMS,
-    apply_card_ocr_adjustment,
-    compute_card_ocr_score,
     compute_image_score,
+    compute_match_scores,
     compute_multi_image_algorithms,
     evaluate_route_match,
 )
@@ -22,42 +22,74 @@ from app.models.match_result import MatchResult
 from app.models.object_embedding import ObjectEmbedding
 from app.models.post import Post
 from app.models.post_image import PostImage
+from app.models.user import User
 from app.repositories.card_ocr_repo import card_ocr_repo
 from app.repositories.detected_object_repo import detected_object_repo
 from app.repositories.match_result_repo import match_result_repo
+from app.repositories.user_repo import user_repo
 
 logger = logging.getLogger(__name__)
+
+# Thuật toán ghép đa ảnh sản phẩm mặc định theo chốt thiết kế (Greedy Bipartite)
+DEFAULT_PRODUCTION_ALGORITHM = "greedy_bipartite"
+
+
+def _serialize_contact(user: User | None) -> dict[str, Any] | None:
+    if user is None:
+        return None
+    return {
+        "id": str(user.id),
+        "full_name": user.full_name,
+        "phone": user.phone,
+        "email": user.email,
+    }
+
+
+def _serialize_route(post: Post) -> list[dict[str, Any]]:
+    lat = getattr(post, "latitude", None)
+    lng = getattr(post, "longitude", None)
+    route = getattr(post, "route_points", None)
+    if route:
+        return list(route)
+    if lat is not None and lng is not None:
+        return [{"order": 1, "latitude": float(lat), "longitude": float(lng)}]
+    return []
 
 
 class MatchingService:
     """
-    Bước 4 của pipeline (Ngay sau bước trích xuất vector CLIP 512D và chuẩn hóa L2):
-    - So sánh trực tiếp tập vector đã chuẩn hóa L2 của bài đăng Lost (N ảnh) và Found (M ảnh).
-    - Hỗ trợ thử nghiệm và đối sánh 5 thuật toán ghép đa ảnh (Nhóm A):
-      1. max_cosine (Max Cosine 1-1)
-      2. mean_embedding (Mean Embedding / Centroid Cosine)
-      3. topk_average (Top-K Average)
-      4. greedy_bipartite (Greedy Bipartite - Trung bình các cặp độc lập)
-      5. greedy_bipartite_bonus (Greedy Bipartite có Consensus Bonus)
-    - Ở giai đoạn này: total_score = image_score (thuần thị giác từ vector L2 CLIP, chưa trộn Category/Location/Time).
+    Bước 4 của pipeline Matching sản phẩm:
+    - Ghép đa ảnh Nhóm A bằng thuật toán mặc định `greedy_bipartite` từ tập vector CLIP 512D L2.
+    - Trộn 4 tín hiệu thích nghi Nhóm B (Full Model):
+      Image (0.55) + Category (0.25) + Location Point-to-Segment/Text (0.12) + Time (0.08)
+      kèm Semantic Gate (x0.35).
+    - Riêng nhánh giấy tờ/thẻ: hậu xử lý qua `compute_card_ocr_score` & `apply_card_ocr_adjustment`
+      (đã tích hợp trong `compute_match_scores`).
+    - Quản lý luồng xác nhận 2 chiều (Kiểu 2):
+      Cả 2 bên cùng xác nhận -> `confirmed` & mở khóa liên hệ (SĐT/Email)
+      -> Hoàn tất trao trả -> `resolve` đóng cả 2 bài sang `resolved`.
     """
+
+    def _resolve_algorithm(self, algorithm: str | None) -> str:
+        if algorithm and algorithm in VALID_MULTI_IMAGE_ALGORITHMS:
+            return algorithm
+        return DEFAULT_PRODUCTION_ALGORITHM
 
     def _resolve_post_card_ocr(
         self,
         post: Post,
         ocr_by_post: dict[uuid.UUID, list[Any]],
     ) -> Any | None:
-        """Ưu tiên bản ghi CardOCRResult từ ảnh (có độ tin cậy cao nhất); nếu chưa có thì bóc tách từ title/description."""
+        """Ưu tiên bản ghi CardOCRResult từ ảnh (độ tin cậy cao nhất); nếu chưa có thì bóc tách từ text."""
         recs = ocr_by_post.get(post.id, [])
         if recs:
-            best = max(
+            return max(
                 recs,
                 key=lambda r: (
                     1 if (r.card_number_hash or r.holder_name_norm) else 0,
                     float(r.ocr_confidence or 0.0),
                 ),
             )
-            return best
         return extract_card_info_from_post_text(post.title, post.description)
 
     def _get_post_embedded_objects(
@@ -78,6 +110,99 @@ class MatchingService:
         primary_pairs = [(obj, vec) for obj, vec in all_pairs if obj.is_primary]
         return primary_pairs if primary_pairs else all_pairs
 
+    def _evaluate_pair(
+        self,
+        *,
+        lost_post: Post,
+        found_post: Post,
+        lost_objs_vecs: list[tuple[DetectedObject, list[float]]],
+        found_objs_vecs: list[tuple[DetectedObject, list[float]]],
+        lost_card_ocr: Any | None,
+        found_card_ocr: Any | None,
+        algorithm: str,
+    ) -> dict[str, Any] | None:
+        """Chấm điểm trọn gói Full Model (greedy_bipartite + 55/25/12/8 + Semantic Gate + Card OCR) cho 1 cặp (Lost, Found)."""
+        if not lost_objs_vecs or not found_objs_vecs:
+            return None
+
+        lost_vecs_only = [v for _, v in lost_objs_vecs]
+        found_vecs_only = [v for _, v in found_objs_vecs]
+        pair_entries = []
+        for l_obj, l_vec in lost_objs_vecs:
+            for f_obj, f_vec in found_objs_vecs:
+                sim = compute_image_score(vec_a=l_vec, vec_b=f_vec)
+                pair_entries.append(
+                    {
+                        "row_id": l_obj.id,
+                        "col_id": f_obj.id,
+                        "similarity": sim,
+                        "lost_obj": l_obj,
+                        "found_obj": f_obj,
+                    }
+                )
+
+        agg = compute_multi_image_algorithms(
+            pair_entries,
+            vecs_a=lost_vecs_only,
+            vecs_b=found_vecs_only,
+            algorithm=algorithm,
+        )
+        best_entry = agg["best_entry"]
+        if best_entry is None:
+            return None
+
+        best_lost_obj: DetectedObject = best_entry["lost_obj"]
+        best_found_obj: DetectedObject = best_entry["found_obj"]
+
+        lost_radius = float(
+            getattr(lost_post, "radius_meters", None) or DEFAULT_ROUTE_RADIUS_METERS
+        )
+        found_lat = getattr(found_post, "latitude", None)
+        found_lng = getattr(found_post, "longitude", None)
+        lost_lat = getattr(lost_post, "latitude", None)
+        lost_lng = getattr(lost_post, "longitude", None)
+        lost_route = getattr(lost_post, "route_points", None)
+
+        full_scores = compute_match_scores(
+            aggregated_image_score=float(agg["image_score"]),
+            best_pair_image_score=float(agg["best_pair_score"]),
+            matched_views_count=int(agg["matched_views_count"]),
+            lost_category_id=lost_post.category_id,
+            found_category_id=found_post.category_id,
+            lost_label=best_lost_obj.label,
+            found_label=best_found_obj.label,
+            lost_title=lost_post.title,
+            found_title=found_post.title,
+            lost_location=lost_post.location_name,
+            found_location=found_post.location_name,
+            found_lat=found_lat,
+            found_lng=found_lng,
+            lost_route_points=lost_route,
+            lost_lat=lost_lat,
+            lost_lng=lost_lng,
+            radius_meters=lost_radius,
+            lost_event_time=lost_post.event_time,
+            found_event_time=found_post.event_time,
+            lost_card_ocr=lost_card_ocr,
+            found_card_ocr=found_card_ocr,
+        )
+        geo_eval = evaluate_route_match(
+            found_lat,
+            found_lng,
+            lost_route,
+            lost_lat=lost_lat,
+            lost_lng=lost_lng,
+            radius_meters=lost_radius,
+        )
+
+        return {
+            "lost_obj": best_lost_obj,
+            "found_obj": best_found_obj,
+            "algo_scores": {k: round(float(v), 4) for k, v in agg["algo_scores"].items()},
+            "scores": full_scores,
+            "geo_eval": geo_eval,
+        }
+
     def match_post(
         self,
         db: Session,
@@ -85,15 +210,13 @@ class MatchingService:
         *,
         top_k: int = 10,
         min_score: float = 0.30,
-        algorithm: str = "greedy_bipartite_bonus",
+        algorithm: str = DEFAULT_PRODUCTION_ALGORITHM,
     ) -> dict[str, Any]:
         post = db.query(Post).filter(Post.id == post_id).first()
         if post is None:
             raise LookupError(f"Post {post_id} not found.")
 
-        selected_algo = (
-            algorithm if algorithm in VALID_MULTI_IMAGE_ALGORITHMS else "greedy_bipartite_bonus"
-        )
+        selected_algo = self._resolve_algorithm(algorithm)
         target_post_type = (
             PostTypeEnum.found if post.post_type == PostTypeEnum.lost else PostTypeEnum.lost
         )
@@ -113,7 +236,6 @@ class MatchingService:
                 "matches_updated": 0,
             }
 
-        # Bước 1: Lấy tất cả bài đăng đối ứng đang active có vector L2 CLIP trong 1 query
         cand_rows = (
             db.query(DetectedObject, Post, ObjectEmbedding)
             .join(Post, Post.id == DetectedObject.post_id)
@@ -135,16 +257,15 @@ class MatchingService:
                 (c_obj, [float(x) for x in c_emb.image_embedding])
             )
 
-        # Bước 2: Tính ma trận N x M từ các vector L2 và chạy thuật toán Nhóm A được chọn + đối sánh OCR thẻ
         all_post_ids_for_ocr = list(cand_posts_map.keys()) + [post.id]
         ocr_by_post = card_ocr_repo.get_by_post_ids(db, all_post_ids_for_ocr)
         src_card_ocr = self._resolve_post_card_ocr(post, ocr_by_post)
 
-        src_vecs_only = [v for _, v in src_objs_vecs]
         scored_post_candidates: list[
             tuple[Post, DetectedObject, DetectedObject, dict[str, Any]]
         ] = []
 
+        is_source_lost = post.post_type == PostTypeEnum.lost
         for cand_post_id, cand_post in cand_posts_map.items():
             c_all = cand_objs_by_post.get(cand_post_id, [])
             c_primary = [(o, v) for o, v in c_all if o.is_primary]
@@ -152,59 +273,46 @@ class MatchingService:
             if not cand_objs_vecs:
                 continue
 
-            cand_vecs_only = [v for _, v in cand_objs_vecs]
-            pair_entries = []
-            for s_obj, s_vec in src_objs_vecs:
-                for c_obj, c_vec in cand_objs_vecs:
-                    sim = compute_image_score(vec_a=s_vec, vec_b=c_vec)
-                    pair_entries.append(
-                        {
-                            "row_id": s_obj.id,
-                            "col_id": c_obj.id,
-                            "similarity": sim,
-                            "src_obj": s_obj,
-                            "cand_obj": c_obj,
-                        }
-                    )
+            cand_card_ocr = self._resolve_post_card_ocr(cand_post, ocr_by_post)
+            if is_source_lost:
+                eval_res = self._evaluate_pair(
+                    lost_post=post,
+                    found_post=cand_post,
+                    lost_objs_vecs=src_objs_vecs,
+                    found_objs_vecs=cand_objs_vecs,
+                    lost_card_ocr=src_card_ocr,
+                    found_card_ocr=cand_card_ocr,
+                    algorithm=selected_algo,
+                )
+            else:
+                eval_res = self._evaluate_pair(
+                    lost_post=cand_post,
+                    found_post=post,
+                    lost_objs_vecs=cand_objs_vecs,
+                    found_objs_vecs=src_objs_vecs,
+                    lost_card_ocr=cand_card_ocr,
+                    found_card_ocr=src_card_ocr,
+                    algorithm=selected_algo,
+                )
 
-            agg = compute_multi_image_algorithms(
-                pair_entries,
-                vecs_a=src_vecs_only,
-                vecs_b=cand_vecs_only,
-                algorithm=selected_algo,
-            )
-            best_entry = agg["best_entry"]
-            if best_entry is None:
+            if eval_res is None:
                 continue
 
-            best_src_obj: DetectedObject = best_entry["src_obj"]
-            best_cand_obj: DetectedObject = best_entry["cand_obj"]
-
-            if post.post_type == PostTypeEnum.lost:
-                lost_obj, found_obj = best_src_obj, best_cand_obj
-            else:
-                lost_obj, found_obj = best_cand_obj, best_src_obj
-
-            img_score = float(agg["image_score"])
-            cand_card_ocr = self._resolve_post_card_ocr(cand_post, ocr_by_post)
-            ocr_eval = compute_card_ocr_score(src_card_ocr, cand_card_ocr)
-            final_score = apply_card_ocr_adjustment(img_score, ocr_eval)
-
-            if final_score >= min_score:
+            scores = eval_res["scores"]
+            if float(scores["total_score"]) >= min_score:
                 scored_post_candidates.append(
                     (
                         cand_post,
-                        lost_obj,
-                        found_obj,
+                        eval_res["lost_obj"],
+                        eval_res["found_obj"],
                         {
-                            "total_score": final_score,
-                            "image_score": img_score,
-                            "algo_scores": agg["algo_scores"],
+                            "total_score": float(scores["total_score"]),
+                            "image_score": float(scores["image_score"]),
+                            "category_score": float(scores["category_score"]),
                         },
                     )
                 )
 
-        # Bước 3: Sắp xếp giảm dần theo điểm của thuật toán được chọn và lưu Top-K trong 1 batch
         scored_post_candidates.sort(key=lambda item: item[3]["total_score"], reverse=True)
 
         existing_rows = (
@@ -227,7 +335,7 @@ class MatchingService:
         kept_match_ids: set[uuid.UUID] = set()
 
         for cand_post, lost_obj, found_obj, scores in scored_post_candidates[:top_k]:
-            if post.post_type == PostTypeEnum.lost:
+            if is_source_lost:
                 lost_post_id, found_post_id = post.id, cand_post.id
             else:
                 lost_post_id, found_post_id = cand_post.id, post.id
@@ -243,7 +351,7 @@ class MatchingService:
                 primary_rec.found_object_id = found_obj.id
                 primary_rec.total_score = scores["total_score"]
                 primary_rec.image_score = scores["image_score"]
-                primary_rec.category_score = 0.0
+                primary_rec.category_score = scores["category_score"]
                 kept_match_ids.add(primary_rec.id)
                 updated_count += 1
             else:
@@ -254,7 +362,7 @@ class MatchingService:
                     found_object_id=found_obj.id,
                     total_score=scores["total_score"],
                     image_score=scores["image_score"],
-                    category_score=0.0,
+                    category_score=scores["category_score"],
                     status=MatchStatusEnum.pending,
                 )
                 db.add(new_rec)
@@ -282,7 +390,7 @@ class MatchingService:
         *,
         top_k: int = 10,
         min_score: float = 0.30,
-        algorithm: str = "greedy_bipartite_bonus",
+        algorithm: str = DEFAULT_PRODUCTION_ALGORITHM,
     ) -> dict[str, Any]:
         try:
             return self.match_post(
@@ -308,15 +416,13 @@ class MatchingService:
         limit_posts: int = 200,
         top_k: int = 10,
         min_score: float = 0.30,
-        algorithm: str = "greedy_bipartite_bonus",
+        algorithm: str = DEFAULT_PRODUCTION_ALGORITHM,
     ) -> dict[str, Any]:
         """
-        Tối ưu hóa Batch In-Memory: Tải toàn bộ bài đăng active + vector L2 CLIP trong 1 truy vấn,
-        tính toán điểm theo thuật toán Nhóm A được chọn và đồng bộ vào bảng match_results trong 1 transaction.
+        Batch In-Memory: Tính điểm đồng nhất Full Model (greedy_bipartite + 55/25/12/8 + Semantic Gate + Card OCR)
+        cho mọi cặp bài đăng active và đồng bộ vào bảng match_results trong 1 transaction.
         """
-        selected_algo = (
-            algorithm if algorithm in VALID_MULTI_IMAGE_ALGORITHMS else "greedy_bipartite_bonus"
-        )
+        selected_algo = self._resolve_algorithm(algorithm)
 
         rows = (
             db.query(DetectedObject, Post, ObjectEmbedding)
@@ -340,57 +446,47 @@ class MatchingService:
         lost_posts = [p for p in posts_map.values() if p.post_type == PostTypeEnum.lost]
         found_posts = [p for p in posts_map.values() if p.post_type == PostTypeEnum.found]
 
-        # Tải sẵn toàn bộ MatchResult hiện có để upsert nhanh trong bộ nhớ
+        ocr_by_post = card_ocr_repo.get_by_post_ids(db, list(posts_map.keys()))
+        resolved_ocr = {
+            pid: self._resolve_post_card_ocr(p, ocr_by_post) for pid, p in posts_map.items()
+        }
+
         existing_all = db.query(MatchResult).all()
         existing_by_pair: dict[tuple[uuid.UUID, uuid.UUID], list[MatchResult]] = {}
         for r in existing_all:
             if r.lost_post_id and r.found_post_id:
                 existing_by_pair.setdefault((r.lost_post_id, r.found_post_id), []).append(r)
 
-        # Tính điểm cho mọi cặp (lost_post, found_post)
         pair_eval_cache: dict[tuple[uuid.UUID, uuid.UUID], dict[str, Any]] = {}
         for lp in lost_posts:
             l_all = objs_by_post.get(lp.id, [])
             l_prim = [(o, v) for o, v in l_all if o.is_primary]
             l_vecs = l_prim if l_prim else l_all
-            l_vecs_only = [v for _, v in l_vecs]
 
             for fp in found_posts:
                 f_all = objs_by_post.get(fp.id, [])
                 f_prim = [(o, v) for o, v in f_all if o.is_primary]
                 f_vecs = f_prim if f_prim else f_all
-                f_vecs_only = [v for _, v in f_vecs]
 
-                pair_entries = []
-                for lo, lv in l_vecs:
-                    for fo, fv in f_vecs:
-                        sim = compute_image_score(vec_a=lv, vec_b=fv)
-                        pair_entries.append(
-                            {
-                                "row_id": lo.id,
-                                "col_id": fo.id,
-                                "similarity": sim,
-                                "lost_obj": lo,
-                                "found_obj": fo,
-                            }
-                        )
-                agg = compute_multi_image_algorithms(
-                    pair_entries,
-                    vecs_a=l_vecs_only,
-                    vecs_b=f_vecs_only,
+                eval_res = self._evaluate_pair(
+                    lost_post=lp,
+                    found_post=fp,
+                    lost_objs_vecs=l_vecs,
+                    found_objs_vecs=f_vecs,
+                    lost_card_ocr=resolved_ocr.get(lp.id),
+                    found_card_ocr=resolved_ocr.get(fp.id),
                     algorithm=selected_algo,
                 )
-                if agg["best_entry"] is not None:
-                    pair_eval_cache[(lp.id, fp.id)] = agg
+                if eval_res is not None:
+                    pair_eval_cache[(lp.id, fp.id)] = eval_res
 
-        # Chọn các cặp nằm trong Top-K của mỗi bài Lost hoặc mỗi bài Found
         selected_pairs: set[tuple[uuid.UUID, uuid.UUID]] = set()
         for lp in lost_posts[:limit_posts]:
             cands = [
-                (fp.id, pair_eval_cache[(lp.id, fp.id)]["image_score"])
+                (fp.id, float(pair_eval_cache[(lp.id, fp.id)]["scores"]["total_score"]))
                 for fp in found_posts
                 if (lp.id, fp.id) in pair_eval_cache
-                and pair_eval_cache[(lp.id, fp.id)]["image_score"] >= min_score
+                and float(pair_eval_cache[(lp.id, fp.id)]["scores"]["total_score"]) >= min_score
             ]
             cands.sort(key=lambda x: x[1], reverse=True)
             for fp_id, _ in cands[:top_k]:
@@ -398,10 +494,10 @@ class MatchingService:
 
         for fp in found_posts[:limit_posts]:
             cands = [
-                (lp.id, pair_eval_cache[(lp.id, fp.id)]["image_score"])
+                (lp.id, float(pair_eval_cache[(lp.id, fp.id)]["scores"]["total_score"]))
                 for lp in lost_posts
                 if (lp.id, fp.id) in pair_eval_cache
-                and pair_eval_cache[(lp.id, fp.id)]["image_score"] >= min_score
+                and float(pair_eval_cache[(lp.id, fp.id)]["scores"]["total_score"]) >= min_score
             ]
             cands.sort(key=lambda x: x[1], reverse=True)
             for lp_id, _ in cands[:top_k]:
@@ -412,11 +508,10 @@ class MatchingService:
         kept_ids: set[uuid.UUID] = set()
 
         for lp_id, fp_id in selected_pairs:
-            agg = pair_eval_cache[(lp_id, fp_id)]
-            best_entry = agg["best_entry"]
-            lost_obj: DetectedObject = best_entry["lost_obj"]
-            found_obj: DetectedObject = best_entry["found_obj"]
-            score_val = float(agg["image_score"])
+            eval_res = pair_eval_cache[(lp_id, fp_id)]
+            lost_obj: DetectedObject = eval_res["lost_obj"]
+            found_obj: DetectedObject = eval_res["found_obj"]
+            scores = eval_res["scores"]
 
             existing_list = existing_by_pair.get((lp_id, fp_id), [])
             if existing_list:
@@ -426,9 +521,9 @@ class MatchingService:
                     db.delete(extra)
                 primary_rec.lost_object_id = lost_obj.id
                 primary_rec.found_object_id = found_obj.id
-                primary_rec.total_score = score_val
-                primary_rec.image_score = score_val
-                primary_rec.category_score = 0.0
+                primary_rec.total_score = float(scores["total_score"])
+                primary_rec.image_score = float(scores["image_score"])
+                primary_rec.category_score = float(scores["category_score"])
                 kept_ids.add(primary_rec.id)
                 total_updated += 1
             else:
@@ -437,21 +532,21 @@ class MatchingService:
                     found_post_id=fp_id,
                     lost_object_id=lost_obj.id,
                     found_object_id=found_obj.id,
-                    total_score=score_val,
-                    image_score=score_val,
-                    category_score=0.0,
+                    total_score=float(scores["total_score"]),
+                    image_score=float(scores["image_score"]),
+                    category_score=float(scores["category_score"]),
                     status=MatchStatusEnum.pending,
                 )
                 db.add(new_rec)
                 total_created += 1
 
-        # Xóa các bản ghi pending cũ không còn nằm trong selected_pairs
         for rec in existing_all:
             if rec.status == MatchStatusEnum.pending and rec.id not in kept_ids:
                 db.delete(rec)
 
         db.commit()
         return {
+            "algorithm": selected_algo,
             "posts_processed": min(len(posts_map), limit_posts),
             "matches_created": total_created,
             "matches_updated": total_updated,
@@ -464,15 +559,14 @@ class MatchingService:
         *,
         min_score: float = 0.0,
         limit: int = 20,
-        algorithm: str = "greedy_bipartite_bonus",
+        algorithm: str = DEFAULT_PRODUCTION_ALGORITHM,
+        current_user: User | None = None,
     ) -> dict[str, Any]:
         post = db.query(Post).filter(Post.id == post_id).first()
         if post is None:
             raise LookupError(f"Post {post_id} not found.")
 
-        selected_algo = (
-            algorithm if algorithm in VALID_MULTI_IMAGE_ALGORITHMS else "greedy_bipartite_bonus"
-        )
+        selected_algo = self._resolve_algorithm(algorithm)
 
         records = (
             db.query(MatchResult)
@@ -504,8 +598,8 @@ class MatchingService:
             deduped_records.append(r)
 
         cand_post_ids = list(seen_counterparts)
-
         cand_posts_map = {p.id: p for p in db.query(Post).filter(Post.id.in_(cand_post_ids)).all()}
+
         cat_ids = {p.category_id for p in cand_posts_map.values() if p.category_id is not None}
         if post.category_id:
             cat_ids.add(post.category_id)
@@ -514,6 +608,15 @@ class MatchingService:
             if cat_ids
             else {}
         )
+
+        user_ids = list(
+            {
+                p.user_id
+                for p in [post, *cand_posts_map.values()]
+                if getattr(p, "user_id", None) is not None
+            }
+        )
+        users_map = user_repo.get_by_ids(db, user_ids)
 
         all_images = (
             db.query(PostImage)
@@ -546,13 +649,11 @@ class MatchingService:
         s_all = [(o, v) for o, v in objs_by_post.get(post.id, []) if v is not None]
         s_primary = [(o, v) for o, v in s_all if o.is_primary]
         src_objs_vecs = s_primary if s_primary else s_all
-        src_vecs_only = [v for _, v in src_objs_vecs if v is not None]
 
         ocr_by_post = card_ocr_repo.get_by_post_ids(db, all_involved_post_ids)
         src_card_ocr = self._resolve_post_card_ocr(post, ocr_by_post)
 
         items: list[dict[str, Any]] = []
-
         for r in deduped_records:
             cand_post_id = r.found_post_id if is_source_lost else r.lost_post_id
             src_obj_id = r.lost_object_id if is_source_lost else r.found_object_id
@@ -568,35 +669,57 @@ class MatchingService:
             c_all = [(o, v) for o, v in objs_by_post.get(cand_post.id, []) if v is not None]
             c_primary = [(o, v) for o, v in c_all if o.is_primary]
             cand_objs_vecs = c_primary if c_primary else c_all
-            cand_vecs_only = [v for _, v in cand_objs_vecs if v is not None]
-
-            pair_entries = []
-            for s_o, s_v in src_objs_vecs:
-                for c_o, c_v in cand_objs_vecs:
-                    if s_v is not None and c_v is not None:
-                        sim = compute_image_score(vec_a=s_v, vec_b=c_v)
-                        pair_entries.append({"row_id": s_o.id, "col_id": c_o.id, "similarity": sim})
-
-            if pair_entries:
-                agg = compute_multi_image_algorithms(
-                    pair_entries,
-                    vecs_a=src_vecs_only,
-                    vecs_b=cand_vecs_only,
-                    algorithm=selected_algo,
-                )
-                algo_score = float(agg["image_score"])
-                best_pair_sim = float(agg["best_pair_score"])
-                views_count = int(agg["matched_views_count"])
-                algo_scores = {k: round(float(v), 4) for k, v in agg["algo_scores"].items()}
-            else:
-                algo_score = float(r.image_score or r.total_score or 0.0)
-                best_pair_sim = algo_score
-                views_count = 1
-                algo_scores = {}
 
             cand_card_ocr = self._resolve_post_card_ocr(cand_post, ocr_by_post)
-            ocr_eval = compute_card_ocr_score(src_card_ocr, cand_card_ocr)
-            final_total_score = apply_card_ocr_adjustment(algo_score, ocr_eval)
+            lost_p = post if is_source_lost else cand_post
+            found_p = cand_post if is_source_lost else post
+
+            eval_res = self._evaluate_pair(
+                lost_post=lost_p,
+                found_post=found_p,
+                lost_objs_vecs=src_objs_vecs if is_source_lost else cand_objs_vecs,
+                found_objs_vecs=cand_objs_vecs if is_source_lost else src_objs_vecs,
+                lost_card_ocr=src_card_ocr if is_source_lost else cand_card_ocr,
+                found_card_ocr=cand_card_ocr if is_source_lost else src_card_ocr,
+                algorithm=selected_algo,
+            )
+
+            if eval_res is not None:
+                sc = eval_res["scores"]
+                geo_eval = eval_res["geo_eval"]
+                algo_scores = eval_res["algo_scores"]
+                final_total_score = float(sc["total_score"])
+            else:
+                final_total_score = float(r.total_score or r.image_score or 0.0)
+                geo_eval = evaluate_route_match(
+                    getattr(found_p, "latitude", None),
+                    getattr(found_p, "longitude", None),
+                    getattr(lost_p, "route_points", None),
+                    lost_lat=getattr(lost_p, "latitude", None),
+                    lost_lng=getattr(lost_p, "longitude", None),
+                    radius_meters=float(
+                        getattr(lost_p, "radius_meters", None) or DEFAULT_ROUTE_RADIUS_METERS
+                    ),
+                )
+                algo_scores = {}
+                sc = {
+                    "total_score": final_total_score,
+                    "image_score": float(r.image_score or final_total_score),
+                    "best_pair_image_score": float(r.image_score or final_total_score),
+                    "matched_views_count": 1,
+                    "category_score": float(r.category_score)
+                    if r.category_score is not None
+                    else None,
+                    "location_score": geo_eval["location_score"],
+                    "time_score": None,
+                    "ocr_score": None,
+                    "ocr_identity_status": "neutral",
+                    "raw_total_score": final_total_score,
+                    "semantic_mismatch": False,
+                    "active_weights_sum": 1.0,
+                    "canonical_lost_group": None,
+                    "canonical_found_group": None,
+                }
 
             if final_total_score < min_score:
                 continue
@@ -610,44 +733,50 @@ class MatchingService:
             image_urls = [img.original_url for img in cand_images if img.original_url]
             primary_img_url = image_urls[0] if image_urls else None
 
-            lost_p = post if is_source_lost else cand_post
-            found_p = cand_post if is_source_lost else post
-            geo_eval = evaluate_route_match(
-                getattr(found_p, "latitude", None),
-                getattr(found_p, "longitude", None),
-                getattr(lost_p, "route_points", None),
-                lost_lat=getattr(lost_p, "latitude", None),
-                lost_lng=getattr(lost_p, "longitude", None),
-                radius_meters=float(
-                    getattr(lost_p, "radius_meters", None) or DEFAULT_ROUTE_RADIUS_METERS
-                ),
+            cand_author = users_map.get(cand_post.user_id) if cand_post.user_id else None
+            can_view_contact = (
+                r.status == MatchStatusEnum.confirmed
+                and current_user is not None
+                and (
+                    getattr(current_user, "role", "user") == "admin"
+                    or current_user.id in (post.user_id, cand_post.user_id)
+                )
             )
+            contact_unlocked = r.status == MatchStatusEnum.confirmed
+            counterpart_contact = _serialize_contact(cand_author) if can_view_contact else None
+
             cand_lat = getattr(cand_post, "latitude", None)
             cand_lng = getattr(cand_post, "longitude", None)
-            cand_route = getattr(cand_post, "route_points", None) or (
-                [{"order": 1, "latitude": float(cand_lat), "longitude": float(cand_lng)}]
-                if cand_lat is not None and cand_lng is not None
-                else []
+            cand_group = (
+                sc["canonical_found_group"] if is_source_lost else sc["canonical_lost_group"]
             )
 
             items.append(
                 {
                     "match_id": str(r.id),
                     "status": r.status,
+                    "lost_confirmed": bool(getattr(r, "lost_confirmed", False)),
+                    "found_confirmed": bool(getattr(r, "found_confirmed", False)),
+                    "confirmed_at": getattr(r, "confirmed_at", None),
+                    "verification_note": getattr(r, "verification_note", None),
+                    "contact_unlocked": contact_unlocked,
+                    "counterpart_contact": counterpart_contact,
                     "created_at": r.created_at,
                     "scores": {
                         "total_score": round(final_total_score, 4),
-                        "image_score": round(algo_score, 4),
-                        "ocr_score": ocr_eval["ocr_score"],
-                        "ocr_identity_status": ocr_eval["identity_status"],
+                        "image_score": round(float(sc["image_score"]), 4),
                         "selected_algorithm": selected_algo,
                         "algo_scores": algo_scores,
-                        "best_pair_image_score": round(best_pair_sim, 4),
-                        "matched_views_count": views_count,
-                        "category_score": None,
+                        "best_pair_image_score": round(float(sc["best_pair_image_score"]), 4),
+                        "matched_views_count": int(sc["matched_views_count"]),
+                        "category_score": (
+                            round(float(sc["category_score"]), 4)
+                            if sc["category_score"] is not None
+                            else None
+                        ),
                         "location_score": (
-                            round(float(geo_eval["location_score"]), 4)
-                            if geo_eval["location_score"] is not None
+                            round(float(sc["location_score"]), 4)
+                            if sc["location_score"] is not None
                             else None
                         ),
                         "distance_meters": geo_eval["distance_meters"],
@@ -657,44 +786,66 @@ class MatchingService:
                             if geo_eval["distance_meters"] is not None
                             else None
                         ),
-                        "time_score": None,
-                        "active_weights_sum": 1.0,
-                        "canonical_lost_group": None,
-                        "canonical_found_group": None,
+                        "time_score": (
+                            round(float(sc["time_score"]), 4)
+                            if sc["time_score"] is not None
+                            else None
+                        ),
+                        "ocr_score": sc["ocr_score"],
+                        "ocr_identity_status": sc["ocr_identity_status"],
+                        "raw_total_score": (
+                            round(float(sc["raw_total_score"]), 4)
+                            if sc.get("raw_total_score") is not None
+                            else None
+                        ),
+                        "semantic_mismatch": bool(sc.get("semantic_mismatch", False)),
+                        "active_weights_sum": float(sc.get("active_weights_sum", 1.0)),
+                        "canonical_lost_group": sc.get("canonical_lost_group"),
+                        "canonical_found_group": sc.get("canonical_found_group"),
                     },
-                    "source_object": {
-                        "id": str(src_obj.id),
-                        "label": src_obj.label,
-                        "confidence": float(src_obj.confidence),
-                        "crop_image_url": src_obj.crop_image_url,
-                    }
-                    if src_obj
-                    else None,
-                    "candidate_object": {
-                        "id": str(cand_obj.id),
-                        "label": cand_obj.label,
-                        "confidence": float(cand_obj.confidence),
-                        "crop_image_url": cand_obj.crop_image_url,
-                    }
-                    if cand_obj
-                    else None,
+                    "source_object": (
+                        {
+                            "id": str(src_obj.id),
+                            "label": src_obj.label,
+                            "confidence": float(src_obj.confidence),
+                            "crop_image_url": src_obj.crop_image_url,
+                        }
+                        if src_obj
+                        else None
+                    ),
+                    "candidate_object": (
+                        {
+                            "id": str(cand_obj.id),
+                            "label": cand_obj.label,
+                            "confidence": float(cand_obj.confidence),
+                            "crop_image_url": cand_obj.crop_image_url,
+                        }
+                        if cand_obj
+                        else None
+                    ),
                     "candidate_post": {
                         "id": str(cand_post.id),
                         "title": cand_post.title,
                         "description": cand_post.description,
                         "post_type": cand_post.post_type,
+                        "status": cand_post.status,
                         "category_id": str(cand_post.category_id)
                         if cand_post.category_id
                         else None,
                         "category_name": cat_name,
-                        "canonical_group": None,
+                        "canonical_group": cand_group,
+                        "author": (
+                            {"id": str(cand_author.id), "full_name": cand_author.full_name}
+                            if cand_author
+                            else None
+                        ),
                         "location_name": cand_post.location_name,
                         "latitude": float(cand_lat) if cand_lat is not None else None,
                         "longitude": float(cand_lng) if cand_lng is not None else None,
                         "radius_meters": float(
                             getattr(cand_post, "radius_meters", None) or DEFAULT_ROUTE_RADIUS_METERS
                         ),
-                        "route_points": cand_route,
+                        "route_points": _serialize_route(cand_post),
                         "event_time": cand_post.event_time,
                         "created_at": cand_post.created_at,
                         "primary_image_url": primary_img_url,
@@ -713,20 +864,362 @@ class MatchingService:
             "items": items,
         }
 
+    def _load_match_and_posts(
+        self, db: Session, match_id: uuid.UUID
+    ) -> tuple[MatchResult, Post, Post]:
+        record = match_result_repo.get(db, match_id)
+        if record is None:
+            raise LookupError(f"MatchResult {match_id} not found.")
+        post_ids = [pid for pid in (record.lost_post_id, record.found_post_id) if pid is not None]
+        posts = {p.id: p for p in db.query(Post).filter(Post.id.in_(post_ids)).all()}
+        lost_post = posts.get(record.lost_post_id)
+        found_post = posts.get(record.found_post_id)
+        if lost_post is None or found_post is None:
+            raise LookupError("Không tìm thấy bài đăng liên quan tới kết quả ghép cặp.")
+        return record, lost_post, found_post
+
+    def _resolve_actor_side(self, lost_post: Post, found_post: Post, current_user: User) -> str:
+        # Ưu tiên xác định đúng vai trò chủ bài Mất / chủ bài Nhặt TRƯỚC khi xét role='admin'
+        # để tài khoản admin khi đăng bài vẫn tuân thủ nghiêm ngặt xác nhận 2 chiều.
+        is_lost_owner = lost_post.user_id is not None and lost_post.user_id == current_user.id
+        is_found_owner = found_post.user_id is not None and found_post.user_id == current_user.id
+        if is_lost_owner and not is_found_owner:
+            return "lost"
+        if is_found_owner and not is_lost_owner:
+            return "found"
+        if is_lost_owner and is_found_owner:
+            return "both"
+        if getattr(current_user, "role", "user") == "admin":
+            return "admin"
+        raise PermissionError(
+            "Chỉ chủ bài đăng Mất, chủ bài đăng Nhặt hoặc Admin mới có quyền thao tác."
+        )
+
+    def confirm_match(
+        self,
+        db: Session,
+        match_id: uuid.UUID,
+        *,
+        current_user: User,
+        verification_note: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Luồng xác nhận 2 chiều nghiêm ngặt (Kiểu 2):
+        - Ghi nhận xác nhận từ phía người mất hoặc người nhặt (kèm đặc điểm bí mật đối soát nếu có).
+        - Chỉ khi CẢ HAI phía cùng xác nhận (kể cả khi 1 trong 2 chủ bài có role='admin') thì mới
+          chuyển sang `confirmed` và mở khóa thông tin liên hệ (SĐT/Email) của đối phương.
+        """
+        record, lost_post, found_post = self._load_match_and_posts(db, match_id)
+        side = self._resolve_actor_side(lost_post, found_post, current_user)
+
+        if record.status == MatchStatusEnum.rejected:
+            raise ValueError("Gợi ý ghép cặp này đã bị từ chối trước đó.")
+
+        if verification_note is not None and verification_note.strip():
+            record.verification_note = verification_note.strip()
+
+        if side == "lost":
+            record.lost_confirmed = True
+            if found_post.user_id is None:
+                record.found_confirmed = True
+        elif side == "found":
+            record.found_confirmed = True
+            if lost_post.user_id is None:
+                record.lost_confirmed = True
+        elif side == "both":
+            record.lost_confirmed = True
+            record.found_confirmed = True
+        elif side == "admin":
+            if lost_post.user_id is not None and found_post.user_id is not None:
+                raise PermissionError(
+                    "Cần cả hai chủ bài đăng tự xác nhận để bảo vệ quyền riêng tư SĐT/Email."
+                )
+            record.lost_confirmed = True
+            record.found_confirmed = True
+
+        if record.lost_confirmed and record.found_confirmed:
+            record.status = MatchStatusEnum.confirmed
+            if record.confirmed_at is None:
+                record.confirmed_at = datetime.now(timezone.utc)
+        else:
+            record.status = MatchStatusEnum.pending
+
+        db.commit()
+
+        contact_unlocked = record.status == MatchStatusEnum.confirmed
+        counterpart_contact = None
+        if contact_unlocked:
+            counterpart_uid = found_post.user_id if side == "lost" else lost_post.user_id
+            if side == "admin":
+                counterpart_uid = found_post.user_id or lost_post.user_id
+            if counterpart_uid is not None:
+                users_map = user_repo.get_by_ids(db, [counterpart_uid])
+                counterpart_contact = _serialize_contact(users_map.get(counterpart_uid))
+
+        return {
+            "match_id": str(record.id),
+            "status": record.status,
+            "lost_confirmed": bool(record.lost_confirmed),
+            "found_confirmed": bool(record.found_confirmed),
+            "confirmed_at": record.confirmed_at,
+            "verification_note": getattr(record, "verification_note", None),
+            "contact_unlocked": contact_unlocked,
+            "counterpart_contact": counterpart_contact,
+        }
+
+    def reject_match(
+        self,
+        db: Session,
+        match_id: uuid.UUID,
+        *,
+        current_user: User,
+    ) -> dict[str, Any]:
+        """Từ chối gợi ý ghép cặp (kể cả sau khi liên hệ không khớp); hai bài đăng giữ nguyên trạng thái active."""
+        record, lost_post, found_post = self._load_match_and_posts(db, match_id)
+        self._resolve_actor_side(lost_post, found_post, current_user)
+
+        record.status = MatchStatusEnum.rejected
+        record.lost_confirmed = False
+        record.found_confirmed = False
+        record.confirmed_at = None
+        db.commit()
+
+        return {
+            "match_id": str(record.id),
+            "status": record.status,
+            "lost_confirmed": False,
+            "found_confirmed": False,
+            "confirmed_at": None,
+            "contact_unlocked": False,
+            "counterpart_contact": None,
+        }
+
+    def resolve_match(
+        self,
+        db: Session,
+        match_id: uuid.UUID,
+        *,
+        current_user: User,
+    ) -> dict[str, Any]:
+        """
+        Hoàn tất trao trả đồ sau khi 2 bên đã xác nhận khớp (`confirmed`):
+        1. Chuyển cả `lost_post` và `found_post` sang `resolved`.
+        2. Đóng toàn bộ các `match_results` khác còn đang `pending` của 2 bài đăng này sang `rejected`.
+        """
+        record, lost_post, found_post = self._load_match_and_posts(db, match_id)
+        self._resolve_actor_side(lost_post, found_post, current_user)
+
+        if record.status != MatchStatusEnum.confirmed:
+            raise ValueError("Cần cả hai bên xác nhận khớp (confirmed) trước khi hoàn tất trả đồ.")
+
+        lost_post.status = PostStatusEnum.resolved
+        found_post.status = PostStatusEnum.resolved
+
+        other_pending = (
+            db.query(MatchResult)
+            .filter(
+                MatchResult.id != record.id,
+                MatchResult.status == MatchStatusEnum.pending,
+                or_(
+                    MatchResult.lost_post_id == lost_post.id,
+                    MatchResult.found_post_id == found_post.id,
+                ),
+            )
+            .all()
+        )
+        for other in other_pending:
+            other.status = MatchStatusEnum.rejected
+            other.lost_confirmed = False
+            other.found_confirmed = False
+
+        db.commit()
+        return {
+            "match_id": str(record.id),
+            "resolved": True,
+            "lost_post_id": str(lost_post.id),
+            "found_post_id": str(found_post.id),
+            "closed_pending_matches": len(other_pending),
+        }
+
     def update_match_status(
         self,
         db: Session,
         match_id: uuid.UUID,
         status: MatchStatusEnum,
+        *,
+        current_user: User,
+        verification_note: str | None = None,
     ) -> dict[str, Any]:
-        record = match_result_repo.update_status(db, match_id, status)
-        if record is None:
-            raise LookupError(f"MatchResult {match_id} not found.")
+        """Tương thích endpoint PATCH /{match_id}/status: điều hướng về luồng xác nhận 2 chiều / từ chối."""
+        if status == MatchStatusEnum.confirmed:
+            return self.confirm_match(
+                db,
+                match_id,
+                current_user=current_user,
+                verification_note=verification_note,
+            )
+        if status == MatchStatusEnum.rejected:
+            return self.reject_match(db, match_id, current_user=current_user)
+
+        # Đặt lại về pending chỉ cho admin
+        record, lost_post, found_post = self._load_match_and_posts(db, match_id)
+        side = self._resolve_actor_side(lost_post, found_post, current_user)
+        if side != "admin":
+            raise PermissionError("Chỉ quản trị viên mới có thể đặt lại trạng thái về pending.")
+        record.status = MatchStatusEnum.pending
+        record.lost_confirmed = False
+        record.found_confirmed = False
+        record.confirmed_at = None
         db.commit()
         return {
             "match_id": str(record.id),
             "status": record.status,
+            "lost_confirmed": False,
+            "found_confirmed": False,
+            "confirmed_at": None,
+            "contact_unlocked": False,
+            "counterpart_contact": None,
         }
+
+    def get_my_matches(
+        self,
+        db: Session,
+        current_user: User,
+        *,
+        status: MatchStatusEnum | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Lấy toàn bộ gợi ý ghép cặp liên quan tới các bài đăng của người dùng hiện tại."""
+        my_posts = db.query(Post).filter(Post.user_id == current_user.id).all()
+        if not my_posts:
+            return {"user_id": str(current_user.id), "total": 0, "items": []}
+
+        my_posts_map = {p.id: p for p in my_posts}
+        my_post_ids = list(my_posts_map.keys())
+
+        query = db.query(MatchResult).filter(
+            or_(
+                MatchResult.lost_post_id.in_(my_post_ids),
+                MatchResult.found_post_id.in_(my_post_ids),
+            )
+        )
+        if status is not None:
+            query = query.filter(MatchResult.status == status)
+
+        records = query.order_by(MatchResult.total_score.desc()).limit(limit).all()
+        if not records:
+            return {"user_id": str(current_user.id), "total": 0, "items": []}
+
+        counterpart_ids: set[uuid.UUID] = set()
+        for r in records:
+            if r.lost_post_id in my_posts_map and r.found_post_id:
+                counterpart_ids.add(r.found_post_id)
+            elif r.found_post_id in my_posts_map and r.lost_post_id:
+                counterpart_ids.add(r.lost_post_id)
+
+        cp_posts_map = (
+            {p.id: p for p in db.query(Post).filter(Post.id.in_(counterpart_ids)).all()}
+            if counterpart_ids
+            else {}
+        )
+        cat_ids = {p.category_id for p in cp_posts_map.values() if p.category_id is not None}
+        categories_map = (
+            {c.id: c for c in db.query(Category).filter(Category.id.in_(cat_ids)).all()}
+            if cat_ids
+            else {}
+        )
+        cp_user_ids = list({p.user_id for p in cp_posts_map.values() if p.user_id is not None})
+        users_map = user_repo.get_by_ids(db, cp_user_ids)
+
+        all_images = (
+            db.query(PostImage)
+            .filter(PostImage.post_id.in_(counterpart_ids))
+            .order_by(PostImage.is_primary.desc(), PostImage.display_order.asc())
+            .all()
+            if counterpart_ids
+            else []
+        )
+        images_by_post: dict[uuid.UUID, list[PostImage]] = {}
+        for img in all_images:
+            images_by_post.setdefault(img.post_id, []).append(img)
+
+        items: list[dict[str, Any]] = []
+        for r in records:
+            if r.lost_post_id in my_posts_map:
+                my_post = my_posts_map[r.lost_post_id]
+                cp_post = cp_posts_map.get(r.found_post_id) if r.found_post_id else None
+                my_conf = bool(getattr(r, "lost_confirmed", False))
+                cp_conf = bool(getattr(r, "found_confirmed", False))
+            else:
+                my_post = my_posts_map.get(r.found_post_id)
+                cp_post = cp_posts_map.get(r.lost_post_id) if r.lost_post_id else None
+                my_conf = bool(getattr(r, "found_confirmed", False))
+                cp_conf = bool(getattr(r, "lost_confirmed", False))
+
+            if my_post is None or cp_post is None:
+                continue
+
+            cp_cat = categories_map.get(cp_post.category_id) if cp_post.category_id else None
+            cp_author = users_map.get(cp_post.user_id) if cp_post.user_id else None
+            cp_imgs = images_by_post.get(cp_post.id, [])
+            img_urls = [img.original_url for img in cp_imgs if img.original_url]
+            unlocked = r.status == MatchStatusEnum.confirmed
+
+            items.append(
+                {
+                    "match_id": str(r.id),
+                    "status": r.status,
+                    "my_post_id": str(my_post.id),
+                    "my_post_title": my_post.title,
+                    "my_post_type": my_post.post_type,
+                    "my_confirmed": my_conf,
+                    "counterpart_confirmed": cp_conf,
+                    "lost_confirmed": bool(getattr(r, "lost_confirmed", False)),
+                    "found_confirmed": bool(getattr(r, "found_confirmed", False)),
+                    "confirmed_at": getattr(r, "confirmed_at", None),
+                    "verification_note": getattr(r, "verification_note", None),
+                    "contact_unlocked": unlocked,
+                    "counterpart_contact": _serialize_contact(cp_author) if unlocked else None,
+                    "total_score": round(float(r.total_score or 0.0), 4),
+                    "image_score": round(float(r.image_score or 0.0), 4),
+                    "category_score": (
+                        round(float(r.category_score), 4) if r.category_score is not None else None
+                    ),
+                    "created_at": r.created_at,
+                    "counterpart_post": {
+                        "id": str(cp_post.id),
+                        "title": cp_post.title,
+                        "description": cp_post.description,
+                        "post_type": cp_post.post_type,
+                        "status": cp_post.status,
+                        "category_id": str(cp_post.category_id) if cp_post.category_id else None,
+                        "category_name": (cp_cat.name_vi or cp_cat.name) if cp_cat else None,
+                        "canonical_group": None,
+                        "author": (
+                            {"id": str(cp_author.id), "full_name": cp_author.full_name}
+                            if cp_author
+                            else None
+                        ),
+                        "location_name": cp_post.location_name,
+                        "latitude": float(cp_post.latitude)
+                        if cp_post.latitude is not None
+                        else None,
+                        "longitude": float(cp_post.longitude)
+                        if cp_post.longitude is not None
+                        else None,
+                        "radius_meters": float(
+                            getattr(cp_post, "radius_meters", None) or DEFAULT_ROUTE_RADIUS_METERS
+                        ),
+                        "route_points": _serialize_route(cp_post),
+                        "event_time": cp_post.event_time,
+                        "created_at": cp_post.created_at,
+                        "primary_image_url": img_urls[0] if img_urls else None,
+                        "image_urls": img_urls,
+                    },
+                }
+            )
+
+        return {"user_id": str(current_user.id), "total": len(items), "items": items}
 
     def get_stats(self, db: Session) -> dict[str, int]:
         return match_result_repo.get_stats(db)

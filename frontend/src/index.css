@@ -2,13 +2,17 @@
 @import "leaflet/dist/leaflet.css";
 
 @layer base {
+  html,
   body {
-    @apply bg-gray-50 text-gray-900;
+    font-family: "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background-color: #f8fafc;
+    color: #0d1c2e;
+    -webkit-font-smoothing: antialiased;
   }
 }
 
 .leaflet-container {
-  font-family: inherit;
+  font-family: "Be Vietnam Pro", sans-serif;
   z-index: 10;
 }
 
