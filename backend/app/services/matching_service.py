@@ -3,11 +3,13 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import or_
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app.ai.matching.scorer import (
+    DEFAULT_DB_MIN_SCORE,
     DEFAULT_ROUTE_RADIUS_METERS,
+    DEFAULT_UI_MIN_SCORE,
     VALID_MULTI_IMAGE_ALGORITHMS,
     compute_image_score,
     compute_match_scores,
@@ -209,7 +211,7 @@ class MatchingService:
         post_id: uuid.UUID,
         *,
         top_k: int = 10,
-        min_score: float = 0.30,
+        min_score: float = DEFAULT_DB_MIN_SCORE,
         algorithm: str = DEFAULT_PRODUCTION_ALGORITHM,
     ) -> dict[str, Any]:
         post = db.query(Post).filter(Post.id == post_id).first()
@@ -334,7 +336,12 @@ class MatchingService:
         updated_count = 0
         kept_match_ids: set[uuid.UUID] = set()
 
-        for cand_post, lost_obj, found_obj, scores in scored_post_candidates[:top_k]:
+        # Bài Lost giữ top_k gợi ý tốt nhất; bài Found chạy ngầm cần đẩy vào TẤT CẢ bài Lost đạt ngưỡng
+        selected_candidates = (
+            scored_post_candidates[:top_k] if is_source_lost else scored_post_candidates
+        )
+
+        for cand_post, lost_obj, found_obj, scores in selected_candidates:
             if is_source_lost:
                 lost_post_id, found_post_id = post.id, cand_post.id
             else:
@@ -369,7 +376,14 @@ class MatchingService:
                 created_count += 1
 
         for rec in existing_rows:
-            if rec.status == MatchStatusEnum.pending and rec.id not in kept_match_ids:
+            has_any_confirmation = bool(
+                getattr(rec, "lost_confirmed", False) or getattr(rec, "found_confirmed", False)
+            )
+            if (
+                rec.status == MatchStatusEnum.pending
+                and not has_any_confirmation
+                and rec.id not in kept_match_ids
+            ):
                 db.delete(rec)
 
         db.commit()
@@ -389,7 +403,7 @@ class MatchingService:
         post_id: uuid.UUID,
         *,
         top_k: int = 10,
-        min_score: float = 0.30,
+        min_score: float = DEFAULT_DB_MIN_SCORE,
         algorithm: str = DEFAULT_PRODUCTION_ALGORITHM,
     ) -> dict[str, Any]:
         try:
@@ -415,7 +429,7 @@ class MatchingService:
         *,
         limit_posts: int = 200,
         top_k: int = 10,
-        min_score: float = 0.30,
+        min_score: float = DEFAULT_DB_MIN_SCORE,
         algorithm: str = DEFAULT_PRODUCTION_ALGORITHM,
     ) -> dict[str, Any]:
         """
@@ -552,12 +566,44 @@ class MatchingService:
             "matches_updated": total_updated,
         }
 
+    def assert_can_view_post_matches(self, post: Post, current_user: User | None) -> None:
+        """
+        Quy tắc phân quyền xem danh sách ghép cặp trên từng bài đăng:
+        - Khách chưa đăng nhập hoặc người không phải chủ bài (trừ Admin) đều bị chặn.
+        - Chủ bài Báo mất (`lost`) / Admin: xem được toàn bộ Gợi ý khớp AI của bài đó.
+        - Chủ bài Nhặt được (`found`) / Admin: chỉ xem được các Yêu cầu nhận đồ đã có chủ đồ gửi xác minh.
+        """
+        if current_user is None:
+            raise PermissionError(
+                "Vui lòng đăng nhập bằng tài khoản chủ bài viết để xem thông tin ghép cặp."
+            )
+        is_admin = getattr(current_user, "role", "user") == "admin"
+        is_owner = post.user_id is not None and post.user_id == current_user.id
+        if not (is_owner or is_admin):
+            raise PermissionError(
+                "Chỉ chủ bài đăng hoặc Quản trị viên mới có quyền xem thông tin ghép cặp của bài viết này."
+            )
+
+    def assert_can_trigger_post_matching(
+        self,
+        db: Session,
+        post_id: uuid.UUID,
+        current_user: User,
+    ) -> Post:
+        post = db.query(Post).filter(Post.id == post_id).first()
+        if post is None:
+            raise LookupError(f"Post {post_id} not found.")
+        if post.post_type != PostTypeEnum.lost:
+            raise PermissionError("Chỉ chủ bài đăng Báo mất mới có thể quét lại gợi ý khớp AI.")
+        self.assert_can_view_post_matches(post, current_user)
+        return post
+
     def get_post_matches(
         self,
         db: Session,
         post_id: uuid.UUID,
         *,
-        min_score: float = 0.0,
+        min_score: float = DEFAULT_UI_MIN_SCORE,
         limit: int = 20,
         algorithm: str = DEFAULT_PRODUCTION_ALGORITHM,
         current_user: User | None = None,
@@ -565,20 +611,34 @@ class MatchingService:
         post = db.query(Post).filter(Post.id == post_id).first()
         if post is None:
             raise LookupError(f"Post {post_id} not found.")
+        self.assert_can_view_post_matches(post, current_user)
 
         selected_algo = self._resolve_algorithm(algorithm)
+        is_source_lost = post.post_type == PostTypeEnum.lost
 
-        records = (
-            db.query(MatchResult)
-            .filter(
+        query = db.query(MatchResult).filter(
+            or_(
+                MatchResult.lost_post_id == post.id,
+                MatchResult.found_post_id == post.id,
+            )
+        )
+        # Bài Nhặt được (found): KHÔNG trả gợi ý AI thô; CHỈ trả yêu cầu nhận đồ đã được người mất gửi xác minh
+        if not is_source_lost:
+            query = query.filter(
                 or_(
-                    MatchResult.lost_post_id == post.id,
-                    MatchResult.found_post_id == post.id,
+                    MatchResult.lost_confirmed.is_(True),
+                    MatchResult.status == MatchStatusEnum.confirmed,
                 )
             )
-            .order_by(MatchResult.total_score.desc())
-            .all()
-        )
+
+        records = query.order_by(MatchResult.total_score.desc()).all()
+        if not is_source_lost:
+            records = [
+                r
+                for r in records
+                if bool(getattr(r, "lost_confirmed", False))
+                or r.status == MatchStatusEnum.confirmed
+            ]
         if not records:
             return {
                 "post_id": str(post.id),
@@ -587,7 +647,6 @@ class MatchingService:
                 "items": [],
             }
 
-        is_source_lost = post.post_type == PostTypeEnum.lost
         deduped_records: list[MatchResult] = []
         seen_counterparts: set[uuid.UUID] = set()
         for r in records:
@@ -721,7 +780,12 @@ class MatchingService:
                     "canonical_found_group": None,
                 }
 
-            if final_total_score < min_score:
+            # Các cặp đã confirmed hoặc đã có người mất gửi xác minh (lost_confirmed=True)
+            # LUÔN được giữ lại hiển thị bất kể điểm số để không bị mất liên hệ / yêu cầu đang trao đổi.
+            is_protected_claim = r.status == MatchStatusEnum.confirmed or bool(
+                getattr(r, "lost_confirmed", False)
+            )
+            if final_total_score < min_score and not is_protected_claim:
                 continue
 
             cat_name = None
@@ -751,10 +815,16 @@ class MatchingService:
                 sc["canonical_found_group"] if is_source_lost else sc["canonical_lost_group"]
             )
 
+            is_handover_resolved = r.status == MatchStatusEnum.confirmed and (
+                post.status == PostStatusEnum.resolved
+                or cand_post.status == PostStatusEnum.resolved
+            )
+
             items.append(
                 {
                     "match_id": str(r.id),
                     "status": r.status,
+                    "is_resolved": is_handover_resolved,
                     "lost_confirmed": bool(getattr(r, "lost_confirmed", False)),
                     "found_confirmed": bool(getattr(r, "found_confirmed", False)),
                     "confirmed_at": getattr(r, "confirmed_at", None),
@@ -978,6 +1048,13 @@ class MatchingService:
         record, lost_post, found_post = self._load_match_and_posts(db, match_id)
         self._resolve_actor_side(lost_post, found_post, current_user)
 
+        if (
+            record.status == MatchStatusEnum.confirmed
+            and lost_post.status == PostStatusEnum.resolved
+            and found_post.status == PostStatusEnum.resolved
+        ):
+            raise ValueError("Giao dịch này đã hoàn tất bàn giao đồ, không thể hủy.")
+
         record.status = MatchStatusEnum.rejected
         record.lost_confirmed = False
         record.found_confirmed = False
@@ -1097,10 +1174,18 @@ class MatchingService:
         my_posts_map = {p.id: p for p in my_posts}
         my_post_ids = list(my_posts_map.keys())
 
+        # Hộp thư Yêu cầu nhận / trả CHỈ chứa các ca đã có xác nhận/claim (loại bỏ sạch gợi ý AI thô cho cả Lost & Found)
         query = db.query(MatchResult).filter(
-            or_(
-                MatchResult.lost_post_id.in_(my_post_ids),
-                MatchResult.found_post_id.in_(my_post_ids),
+            and_(
+                or_(
+                    MatchResult.lost_post_id.in_(my_post_ids),
+                    MatchResult.found_post_id.in_(my_post_ids),
+                ),
+                or_(
+                    MatchResult.lost_confirmed.is_(True),
+                    MatchResult.found_confirmed.is_(True),
+                    MatchResult.status == MatchStatusEnum.confirmed,
+                ),
             )
         )
         if status is not None:
@@ -1159,19 +1244,33 @@ class MatchingService:
             if my_post is None or cp_post is None:
                 continue
 
+            has_active_claim = (
+                bool(getattr(r, "lost_confirmed", False))
+                or bool(getattr(r, "found_confirmed", False))
+                or r.status == MatchStatusEnum.confirmed
+            )
+            if not has_active_claim:
+                continue
+
             cp_cat = categories_map.get(cp_post.category_id) if cp_post.category_id else None
             cp_author = users_map.get(cp_post.user_id) if cp_post.user_id else None
             cp_imgs = images_by_post.get(cp_post.id, [])
             img_urls = [img.original_url for img in cp_imgs if img.original_url]
             unlocked = r.status == MatchStatusEnum.confirmed
+            is_handover_resolved = unlocked and (
+                my_post.status == PostStatusEnum.resolved
+                or cp_post.status == PostStatusEnum.resolved
+            )
 
             items.append(
                 {
                     "match_id": str(r.id),
                     "status": r.status,
+                    "is_resolved": is_handover_resolved,
                     "my_post_id": str(my_post.id),
                     "my_post_title": my_post.title,
                     "my_post_type": my_post.post_type,
+                    "my_post_status": my_post.status,
                     "my_confirmed": my_conf,
                     "counterpart_confirmed": cp_conf,
                     "lost_confirmed": bool(getattr(r, "lost_confirmed", False)),

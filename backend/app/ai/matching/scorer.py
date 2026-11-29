@@ -18,6 +18,12 @@ SEMANTIC_MISMATCH_PENALTY = 0.35
 # Hệ số phạt Cổng Định Danh (Identity Conflict Gate) khi OCR đọc rõ 2 thẻ cùng loại nhưng khác chủ thẻ
 IDENTITY_CONFLICT_PENALTY = 0.40
 
+# Bộ mốc min_score 2 tầng chuẩn:
+# - Tầng Lưu DB (0.45): cắt sạch vùng Semantic Gate (< 0.32) và OCR xung đột (< 0.40)
+# - Tầng Hiển thị UI (0.55): chỉ hiển thị gợi ý thực sự có khả năng khớp (trừ ca đã claim/confirmed)
+DEFAULT_DB_MIN_SCORE = 0.45
+DEFAULT_UI_MIN_SCORE = 0.55
+
 # Ngưỡng và hệ số thưởng đồng thuận đa góc chụp (Multi-Image Bonus)
 MULTI_VIEW_THRESHOLD = 0.70
 MULTI_VIEW_BONUS_WEIGHT = 0.15

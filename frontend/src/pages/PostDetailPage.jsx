@@ -104,14 +104,36 @@ const MiniRouteMap = ({ post }) => {
   return <div ref={mapRef} className="w-full h-64 rounded-2xl overflow-hidden border border-slate-200" />;
 };
 
+const UI_MIN_MATCH_SCORE = 0.55;
+const DEFAULT_VISIBLE_MATCHES = 5;
+const MAX_VISIBLE_MATCHES = 10;
+
+const getMatchConfidenceTier = (score) => {
+  const s = Number(score || 0);
+  if (s >= 0.8) {
+    return { label: 'Khớp rất cao', className: 'bg-emerald-700 text-white' };
+  }
+  if (s >= 0.65) {
+    return { label: 'Khả năng cao', className: 'bg-[#0f766e] text-white' };
+  }
+  if (s >= 0.55) {
+    return {
+      label: 'Cần kiểm tra thêm',
+      className: 'bg-amber-100 text-amber-900 border border-amber-300',
+    };
+  }
+  return { label: 'Đang xác minh', className: 'bg-slate-200 text-slate-800' };
+};
+
 const PostDetailPage = () => {
   const { postId } = useParams();
-  const { user, isAuthenticated, isAdmin } = useAuth();
+  const { user, loading: authLoading, isAuthenticated, isAdmin } = useAuth();
   const navigate = useNavigate();
 
   const [post, setPost] = useState(null);
   const [activeImage, setActiveImage] = useState(0);
   const [matches, setMatches] = useState([]);
+  const [showAllMatches, setShowAllMatches] = useState(false);
   const [loading, setLoading] = useState(true);
   const [matchingBusy, setMatchingBusy] = useState(false);
   const [error, setError] = useState('');
@@ -129,21 +151,36 @@ const PostDetailPage = () => {
   const [reportBusy, setReportBusy] = useState(false);
 
   const loadAll = useCallback(async () => {
+    if (authLoading) return;
     setLoading(true);
     setError('');
+    setShowAllMatches(false);
     try {
-      const [detailData, matchData] = await Promise.all([
-        getPostDetail(postId),
-        getPostMatches(postId, { limit: 12 }).catch(() => ({ items: [] })),
-      ]);
+      const detailData = await getPostDetail(postId);
       setPost(detailData);
-      setMatches(matchData.items || []);
+
+      const isPostLost = detailData?.post_type === 'lost';
+      const isPostOwner = Boolean(
+        isAuthenticated &&
+        user &&
+        detailData?.user_id &&
+        String(user.id) === String(detailData.user_id)
+      );
+      if (isPostOwner || isAdmin) {
+        const matchData = await getPostMatches(postId, {
+          min_score: isPostLost ? UI_MIN_MATCH_SCORE : 0,
+          limit: MAX_VISIBLE_MATCHES,
+        }).catch(() => ({ items: [] }));
+        setMatches(matchData.items || []);
+      } else {
+        setMatches([]);
+      }
     } catch {
       setError('Không tìm thấy bài đăng hoặc bài đăng đã bị xóa.');
     } finally {
       setLoading(false);
     }
-  }, [postId]);
+  }, [postId, authLoading, isAuthenticated, user, isAdmin]);
 
   useEffect(() => {
     loadAll();
@@ -154,13 +191,33 @@ const PostDetailPage = () => {
     setFeedback('');
     try {
       await triggerPostMatching(postId);
-      const matchData = await getPostMatches(postId, { limit: 12 });
+      const matchData = await getPostMatches(postId, {
+        min_score: UI_MIN_MATCH_SCORE,
+        limit: MAX_VISIBLE_MATCHES,
+      });
       setMatches(matchData.items || []);
       setFeedback('Đã cập nhật danh sách gợi ý khớp bằng AI (Greedy Bipartite + 55/25/12/8 + OCR).');
     } catch (err) {
       setFeedback(err?.response?.data?.detail || 'Không thể chạy quét khớp lúc này.');
     } finally {
       setMatchingBusy(false);
+    }
+  };
+
+  const handleDirectApproveClaim = async (matchId) => {
+    setActionBusyId(matchId);
+    try {
+      const res = await confirmMatch(matchId, null);
+      setFeedback(
+        res.contact_unlocked
+          ? 'Đã xác nhận đúng chủ! Thông tin liên hệ đã được mở khóa cho hai bên.'
+          : 'Đã xác nhận từ phía bạn.'
+      );
+      await loadAll();
+    } catch (err) {
+      setFeedback(err?.response?.data?.detail || 'Không thể xác nhận yêu cầu nhận đồ.');
+    } finally {
+      setActionBusyId(null);
     }
   };
 
@@ -254,6 +311,15 @@ const PostDetailPage = () => {
   }
 
   const isLost = post.post_type === 'lost';
+  const isOwner = Boolean(
+    isAuthenticated && user && post.user_id && String(user.id) === String(post.user_id)
+  );
+  const canViewAiMatches = Boolean(isLost && (isOwner || isAdmin));
+  const canViewFoundClaims = Boolean(!isLost && (isOwner || isAdmin));
+  const canViewMatchSection = canViewAiMatches || canViewFoundClaims;
+  const visibleMatches =
+    canViewAiMatches && !showAllMatches ? matches.slice(0, DEFAULT_VISIBLE_MATCHES) : matches;
+  const hasMoreMatches = canViewAiMatches && matches.length > DEFAULT_VISIBLE_MATCHES;
   const images = post.images || [];
   const currentImgUrl = images[activeImage]?.original_url || images[0]?.original_url || null;
   const hasGeo =
@@ -502,68 +568,168 @@ const PostDetailPage = () => {
           {/* Author + 2-Way Privacy Guarantee */}
           <div className="bg-white rounded-3xl border border-slate-200 p-6 space-y-4">
             <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-full bg-[#f0fdfa] border border-[#99f6e4] text-[#0f766e] font-extrabold flex items-center justify-center">
+              <div className="w-11 h-11 rounded-full bg-[#f0fdfa] border border-[#99f6e4] text-[#0f766e] font-extrabold flex items-center justify-center shrink-0">
                 {post.author?.full_name ? (
                   post.author.full_name.slice(0, 1).toUpperCase()
                 ) : (
                   <UserIcon size={18} />
                 )}
               </div>
-              <div>
-                <div className="text-sm font-extrabold text-[#0d1c2e]">
-                  {post.author?.full_name || 'Thành viên cộng đồng TìmLại'}
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-extrabold text-[#0d1c2e]">
+                    {post.author?.full_name || 'Thành viên cộng đồng TìmLại'}
+                  </span>
+                  {isOwner && (
+                    <span className="px-2 py-0.5 rounded-full bg-[#f0fdfa] border border-[#99f6e4] text-[10px] font-extrabold text-[#0f766e]">
+                      Bài đăng của bạn
+                    </span>
+                  )}
                 </div>
                 <div className="text-xs text-[#64748b]">Thành viên xác thực qua tài khoản</div>
               </div>
             </div>
 
+            {isOwner && user && (
+              <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-1.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-[#0d1c2e]">Thông tin liên hệ của bạn</span>
+                  <span className="text-[10px] font-bold text-[#64748b] inline-flex items-center gap-1">
+                    <Lock size={10} /> Chỉ mình bạn thấy
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[#3e4947]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Phone size={12} className="text-[#0f766e]" />
+                    {user.phone || 'Chưa cập nhật SĐT'}
+                  </span>
+                  {user.email && (
+                    <span className="inline-flex items-center gap-1.5">
+                      <Mail size={12} className="text-[#0f766e]" />
+                      {user.email}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
             <div className="p-3.5 rounded-2xl bg-[#eff4ff] border border-[#e6eeff] text-xs text-[#3e4947] leading-relaxed flex gap-2.5">
               <Lock size={16} className="text-[#0f766e] shrink-0 mt-0.5" />
               <span>
-                Số điện thoại và Email của người đăng được <strong>ẩn mặc định</strong>. Thông tin
-                liên lạc trực tiếp chỉ mở khóa khi cả hai bên xác nhận đúng đồ ở mục{' '}
-                <strong>Gợi ý khớp AI</strong> bên dưới.
+                {isOwner && isLost ? (
+                  <>
+                    SĐT và Email của bạn đang được <strong>ẩn với người lạ</strong>. Hãy kiểm tra
+                    mục <strong>Gợi ý khớp AI</strong> bên dưới để gửi đặc điểm xác minh tới người
+                    nhặt và mở khóa liên hệ 2 chiều.
+                  </>
+                ) : isOwner && !isLost ? (
+                  <>
+                    SĐT và Email của bạn đang được <strong>ẩn với người lạ</strong> để chống nhận
+                    vơ. Yêu cầu nhận đồ từ chủ nhân (kèm đặc điểm xác minh) sẽ hiển thị ngay{' '}
+                    <strong>bên dưới bài viết này</strong> và tại mục{' '}
+                    <Link to="/my-posts" className="font-bold text-[#0f766e] underline">
+                      Yêu cầu nhận / trả
+                    </Link>{' '}
+                    để bạn đối chiếu và duyệt.
+                  </>
+                ) : isAdmin ? (
+                  <>
+                    Chế độ quản trị: SĐT và Email của người đăng được{' '}
+                    <strong>ẩn mặc định với cộng đồng</strong> và chỉ mở khóa khi cả hai bên xác
+                    nhận đúng đồ.
+                  </>
+                ) : isLost ? (
+                  <>
+                    Số điện thoại và Email của chủ đồ được <strong>ẩn mặc định</strong>. Nếu bạn
+                    nhặt được món đồ này, hãy{' '}
+                    <Link to="/posts/new?type=found" className="font-bold text-[#0f766e] underline">
+                      đăng tin Nhặt được
+                    </Link>{' '}
+                    để AI tự động ghép khớp và gửi thông báo tới chủ đồ.
+                  </>
+                ) : (
+                  <>
+                    Số điện thoại và Email của người nhặt được <strong>ẩn mặc định</strong> để chống
+                    nhận vơ. Nếu đây là đồ bạn bị mất, hãy{' '}
+                    <Link to="/posts/new?type=lost" className="font-bold text-[#0f766e] underline">
+                      đăng tin Báo mất
+                    </Link>{' '}
+                    để AI tự động đối chiếu và gửi yêu cầu xác minh tới người nhặt.
+                  </>
+                )}
               </span>
             </div>
           </div>
         </div>
       </div>
 
-      {/* AI Smart Matching Suggestions Section */}
-      <section className="bg-white rounded-3xl border border-slate-200 p-6 space-y-5">
+      {/* Matching Section:
+          - Bài Báo mất (lost): Chủ bài / Admin xem Gợi ý khớp AI + nút Quét lại.
+          - Bài Nhặt được (found): Chủ bài / Admin CHỈ xem Yêu cầu nhận đồ đã được người mất gửi xác minh.
+          - Khách / người lạ: ẩn hoàn toàn. */}
+      {canViewMatchSection && (
+        <section className="bg-white rounded-3xl border border-slate-200 p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="text-lg font-extrabold text-[#0d1c2e] flex items-center gap-2">
-              <Sparkles size={19} className="text-[#0f766e]" />
-              Gợi ý khớp thông minh bằng AI ({matches.length})
+              {canViewAiMatches ? (
+                <Sparkles size={19} className="text-[#0f766e]" />
+              ) : (
+                <ShieldCheck size={19} className="text-[#0f766e]" />
+              )}
+              {canViewAiMatches
+                ? `Gợi ý khớp thông minh bằng AI (${matches.length})`
+                : `Yêu cầu nhận đồ gửi tới bài này (${matches.length})`}
             </h2>
             <p className="text-xs text-[#64748b] mt-0.5">
-              Thuật toán Greedy Bipartite + Đa tín hiệu (Ảnh 55% • Danh mục 25% • Vị trí 12% • Thời
-              gian 8% • Semantic Gate &amp; Card OCR)
+              {canViewAiMatches
+                ? 'Thuật toán Greedy Bipartite + Đa tín hiệu (Ảnh 55% • Danh mục 25% • Vị trí 12% • Thời gian 8% • Semantic Gate & Card OCR)'
+                : 'Chỉ hiển thị khi chủ đồ đã bấm xác minh đúng món đồ này kèm đặc điểm bí mật để bạn đối chiếu và mở khóa liên hệ.'}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={handleRunMatching}
-            disabled={matchingBusy}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#f0fdfa] hover:bg-[#ccfbf1] border border-[#99f6e4] text-[#0f766e] text-xs font-bold transition-colors cursor-pointer"
-          >
-            <RefreshCw size={14} className={matchingBusy ? 'animate-spin' : ''} />
-            {matchingBusy ? 'Đang quét AI...' : 'Quét lại gợi ý khớp'}
-          </button>
+          {canViewAiMatches && (
+            <button
+              type="button"
+              onClick={handleRunMatching}
+              disabled={matchingBusy}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#f0fdfa] hover:bg-[#ccfbf1] border border-[#99f6e4] text-[#0f766e] text-xs font-bold transition-colors cursor-pointer"
+            >
+              <RefreshCw size={14} className={matchingBusy ? 'animate-spin' : ''} />
+              {matchingBusy ? 'Đang quét AI...' : 'Quét lại gợi ý khớp'}
+            </button>
+          )}
         </div>
 
         {matches.length === 0 ? (
           <div className="p-8 rounded-2xl bg-slate-50 border border-dashed border-slate-200 text-center text-sm text-[#64748b]">
-            Chưa có bài đăng đối ứng nào đạt ngưỡng điểm tương đồng. Bấm{' '}
-            <strong>“Quét lại gợi ý khớp”</strong> khi có thêm bài đăng mới.
+            {canViewAiMatches ? (
+              <>
+                Chưa có gợi ý phù hợp (ngưỡng khớp ≥ 55%). Bấm{' '}
+                <strong>“Quét lại gợi ý khớp”</strong> khi có thêm bài đăng mới.
+              </>
+            ) : (
+              <>
+                Chưa có chủ đồ nào gửi yêu cầu xác minh nhận món đồ này. Khi có người mất gửi đặc
+                điểm đối soát, yêu cầu sẽ xuất hiện tại đây và ở tab{' '}
+                <Link to="/my-posts" className="font-bold text-[#0f766e] underline">
+                  Yêu cầu nhận / trả
+                </Link>
+                .
+              </>
+            )}
           </div>
         ) : (
+          <div className="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {matches.map((item) => {
+            {visibleMatches.map((item) => {
               const cp = item.candidate_post;
               const sc = item.scores;
+              const confidenceTier = getMatchConfidenceTier(sc.total_score);
               const isConfirmed = item.status === 'confirmed';
+              const isHandoverResolved = Boolean(
+                item.is_resolved ||
+                  (isConfirmed && (post.status === 'resolved' || cp.status === 'resolved'))
+              );
               const isRejected = item.status === 'rejected';
               const allowed = canActOnMatch(item);
               const myId = user ? String(user.id) : null;
@@ -603,18 +769,22 @@ const PostDetailPage = () => {
                     </Link>
 
                     <div className="flex-1 min-w-0 space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="px-2.5 py-0.5 rounded-full bg-[#0f766e] text-white text-xs font-extrabold">
-                          Khớp {formatPercent(sc.total_score)}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full text-xs font-extrabold ${confidenceTier.className}`}
+                        >
+                          {formatPercent(sc.total_score)} • {confidenceTier.label}
                         </span>
                         <span className="text-[11px] font-bold text-[#64748b]">
-                          {isConfirmed
-                            ? 'Đã xác nhận 2 chiều'
-                            : isRejected
-                              ? 'Đã từ chối'
-                              : item.lost_confirmed || item.found_confirmed
-                                ? 'Chờ bên kia xác nhận'
-                                : 'Đang chờ xác minh'}
+                          {isHandoverResolved
+                            ? '✓ Đã bàn giao xong'
+                            : isConfirmed
+                              ? 'Đã xác nhận 2 chiều'
+                              : isRejected
+                                ? 'Đã từ chối'
+                                : item.lost_confirmed || item.found_confirmed
+                                  ? 'Chờ bên kia xác nhận'
+                                  : 'Đang chờ xác minh'}
                         </span>
                       </div>
 
@@ -701,49 +871,88 @@ const PostDetailPage = () => {
                   )}
 
                   {/* Action Buttons */}
-                  {allowed && !isRejected && (
-                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
-                      {!isConfirmed ? (
-                        myAlreadyConfirmed ? (
-                          <span className="flex-1 py-2 px-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold text-center">
-                            Bạn đã xác nhận • Đang chờ đối phương xác nhận
-                          </span>
+                  {allowed &&
+                    !isRejected &&
+                    (isHandoverResolved ? (
+                      <div className="pt-2 border-t border-emerald-200 flex items-center gap-1.5 text-xs font-bold text-emerald-800">
+                        <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
+                        Đã hoàn tất bàn giao đồ thành công.
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+                        {!isConfirmed ? (
+                          myAlreadyConfirmed ? (
+                            <span className="flex-1 py-2 px-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold text-center">
+                              Bạn đã xác nhận • Đang chờ đối phương xác nhận
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={actionBusyId === item.match_id}
+                              onClick={() =>
+                                canViewFoundClaims
+                                  ? handleDirectApproveClaim(item.match_id)
+                                  : setConfirmTarget(item)
+                              }
+                              className="flex-1 py-2 px-3 rounded-xl bg-[#0f766e] hover:bg-[#005c55] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              <CheckCircle2 size={14} />{' '}
+                              {canViewFoundClaims
+                                ? 'Xác nhận đúng chủ — Mở khóa liên hệ'
+                                : 'Đây là đồ của tôi — Gửi xác minh'}
+                            </button>
+                          )
                         ) : (
                           <button
                             type="button"
                             disabled={actionBusyId === item.match_id}
-                            onClick={() => setConfirmTarget(item)}
-                            className="flex-1 py-2 px-3 rounded-xl bg-[#0f766e] hover:bg-[#005c55] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                            onClick={() => handleResolve(item.match_id)}
+                            className="flex-1 py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
                           >
-                            <CheckCircle2 size={14} /> Xác nhận đúng đồ
+                            <CheckCircle2 size={14} /> Xác nhận đã bàn giao xong
                           </button>
-                        )
-                      ) : (
+                        )}
                         <button
                           type="button"
                           disabled={actionBusyId === item.match_id}
-                          onClick={() => handleResolve(item.match_id)}
-                          className="flex-1 py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                          onClick={() => {
+                            if (
+                              isConfirmed &&
+                              !window.confirm(
+                                'Bạn chắc chắn muốn hủy ghép cặp này vì không đúng đồ?'
+                              )
+                            ) {
+                              return;
+                            }
+                            handleReject(item.match_id);
+                          }}
+                          className="py-2 px-3 rounded-xl border border-slate-200 hover:border-red-300 hover:text-[#dc2626] text-xs font-bold text-[#475569] inline-flex items-center gap-1 cursor-pointer"
                         >
-                          <CheckCircle2 size={14} /> Xác nhận đã bàn giao xong
+                          <XCircle size={14} /> {isConfirmed ? 'Hủy khớp' : 'Từ chối'}
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        disabled={actionBusyId === item.match_id}
-                        onClick={() => handleReject(item.match_id)}
-                        className="py-2 px-3 rounded-xl border border-slate-200 hover:border-red-300 hover:text-[#dc2626] text-xs font-bold text-[#475569] inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <XCircle size={14} /> Từ chối
-                      </button>
-                    </div>
-                  )}
+                      </div>
+                    ))}
                 </div>
               );
             })}
           </div>
+          {hasMoreMatches && (
+            <div className="flex justify-center pt-1">
+              <button
+                type="button"
+                onClick={() => setShowAllMatches((prev) => !prev)}
+                className="px-4 py-2 rounded-xl border border-slate-200 bg-white hover:border-[#0f766e] text-[#0f766e] text-xs font-bold transition-colors cursor-pointer"
+              >
+                {showAllMatches
+                  ? 'Thu gọn về Top 5 gợi ý tốt nhất'
+                  : `Xem thêm ${matches.length - DEFAULT_VISIBLE_MATCHES} gợi ý khác (Top ${matches.length})`}
+              </button>
+            </div>
+          )}
+          </div>
         )}
-      </section>
+        </section>
+      )}
 
       {/* Confirm Match with Verification Note Modal */}
       {confirmTarget && (

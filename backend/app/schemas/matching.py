@@ -60,6 +60,7 @@ class CandidatePostSummary(BaseModel):
 class MatchingSuggestionItem(BaseModel):
     match_id: str
     status: MatchStatusEnum
+    is_resolved: bool = False
     lost_confirmed: bool = False
     found_confirmed: bool = False
     confirmed_at: datetime | None = None
@@ -111,9 +112,11 @@ class MatchResolveResponse(BaseModel):
 class MyMatchItem(BaseModel):
     match_id: str
     status: MatchStatusEnum
+    is_resolved: bool = False
     my_post_id: str
     my_post_title: str
     my_post_type: str
+    my_post_status: str | None = None
     my_confirmed: bool
     counterpart_confirmed: bool
     lost_confirmed: bool
