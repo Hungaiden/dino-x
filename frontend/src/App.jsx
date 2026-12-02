@@ -22,7 +22,6 @@ const PublicLayout = () => (
     </main>
     <footer className="bg-white border-t border-slate-200 py-5 px-4 text-center text-xs text-[#64748b]">
       <strong>TìmLại</strong> — Cổng tìm kiếm &amp; trao trả đồ thất lạc thông minh bằng AI
-      (Grounding DINO • CLIP 512D • Card OCR • Point-to-Segment Route Matching)
     </footer>
   </div>
 );
