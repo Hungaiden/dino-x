@@ -79,7 +79,9 @@ class OCRService:
             resolved_post = db.query(Post).filter(Post.id == obj.post_id).first()
 
         resolved_cat_name = category_name
-        post_cat_id = getattr(resolved_post, "category_id", None) if resolved_post is not None else None
+        post_cat_id = (
+            getattr(resolved_post, "category_id", None) if resolved_post is not None else None
+        )
         if resolved_cat_name is None and post_cat_id:
             cat = db.query(Category).filter(Category.id == post_cat_id).first()
             resolved_cat_name = cat.name if cat else None

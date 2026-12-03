@@ -1,4 +1,4 @@
-.PHONY: install dev up down migrate test lint clean setup-gdino run-gdino backup backup-db backup-storage backup-list backup-verify restore restore-dry-run
+.PHONY: install dev up down up-full down-full migrate test lint clean setup-gdino run-gdino run-ocr run-worker backup backup-db backup-storage backup-list backup-verify restore restore-dry-run
 
 # Các biến môi trường cơ bản
 PYTHON_BIN = .venv/bin/python
@@ -21,13 +21,29 @@ run-gdino:
 	@echo "Starting Grounding DINO Local Microservice on port 8001..."
 	MPLBACKEND=Agg $(GDINO_UVICORN_BIN) gdino_service.server:app --host 0.0.0.0 --port 8001
 
+run-ocr:
+	@echo "Starting Card OCR Local Microservice on port 8002..."
+	$(UVICORN_BIN) ocr_service.server:app --host 0.0.0.0 --port 8002
+
+run-worker:
+	@echo "Starting RQ AI Pipeline Worker..."
+	$(PYTHON_BIN) -m app.infrastructure.queue.worker
+
 up:
-	@echo "Starting Docker containers (Grounding DINO)..."
-	docker compose up -d
+	@echo "Starting AI & Redis Docker containers (Redis :6379 + GDINO :8001 + OCR :8002)..."
+	docker compose -f ../docker-compose.dev.yml up -d --build
 
 down:
-	@echo "Stopping Docker containers..."
-	docker compose down
+	@echo "Stopping AI Docker containers..."
+	docker compose -f ../docker-compose.dev.yml down
+
+up-full:
+	@echo "Starting Full Production Docker Stack (Frontend + Backend + GDINO + OCR)..."
+	docker compose -f ../docker-compose.yml up -d --build
+
+down-full:
+	@echo "Stopping Full Production Docker Stack..."
+	docker compose -f ../docker-compose.yml down
 
 dev:
 	@echo "Starting FastAPI Development Server..."

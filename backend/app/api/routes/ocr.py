@@ -2,6 +2,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.api import dependencies
 from app.schemas.ocr import (
@@ -29,7 +30,8 @@ async def extract_card_ocr(
         raise HTTPException(status_code=400, detail="File ảnh rỗng.")
 
     try:
-        parsed = ocr_service.extract_card_from_bytes(
+        parsed = await run_in_threadpool(
+            ocr_service.extract_card_from_bytes,
             image_bytes,
             post_title=title,
             post_description=description,

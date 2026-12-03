@@ -17,6 +17,7 @@ from fastapi.params import Form as FormParam
 from sqlalchemy.orm import Session
 
 from app.api import dependencies
+from app.infrastructure.queue import ai_job_queue
 from app.models.enums import PostStatusEnum, PostTypeEnum
 from app.models.user import User
 from app.schemas.admin import PostReportCreateRequest, PostReportCreateResponse
@@ -160,12 +161,16 @@ def create_post(
         )
 
         pipeline_results = None
+        ai_job_id = None
+        ai_queue_backend = None
         if run_async:
-            background_tasks.add_task(
-                detection_service.process_post_images,
+            enqueue_info = ai_job_queue.enqueue_post_pipeline(
                 new_post.id,
+                background_tasks=background_tasks,
                 run_matching=run_matching,
             )
+            ai_job_id = enqueue_info.get("job_id")
+            ai_queue_backend = enqueue_info.get("backend")
         else:
             pipeline_results = detection_service.process_post_images(
                 new_post.id,
@@ -190,6 +195,8 @@ def create_post(
             "status": new_post.status,
             "created_at": new_post.created_at,
             "pipeline_results": pipeline_results,
+            "ai_job_id": ai_job_id,
+            "ai_queue_backend": ai_queue_backend,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Lỗi khi lưu dữ liệu: {e!s}") from e

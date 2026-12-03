@@ -5,10 +5,6 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from dds_cloudapi_sdk import Client, Config
-from dds_cloudapi_sdk.tasks.base import TaskStatus
-from dds_cloudapi_sdk.tasks.v2_task import V2Task
-
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -205,6 +201,10 @@ class DinoClient:
             "bbox_threshold": self.bbox_threshold,
             "iou_threshold": self.iou_threshold,
         }
+
+        from dds_cloudapi_sdk import Client, Config
+        from dds_cloudapi_sdk.tasks.base import TaskStatus
+        from dds_cloudapi_sdk.tasks.v2_task import V2Task
 
         config = Config(self.token)
         client = Client(config)

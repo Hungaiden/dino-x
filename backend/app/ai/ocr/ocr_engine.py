@@ -1,6 +1,10 @@
+import base64
 import io
+import json
 import logging
 import re
+import urllib.error
+import urllib.request
 from typing import Any
 
 import cv2
@@ -244,9 +248,10 @@ def _ensure_pillow_antialias_compat() -> None:
 
 class CardOCREngine:
     """
-    Pipeline OCR lai 2 tầng chạy 100% Local (Offline):
-    - Tầng 1: RapidOCR (PP-OCRv4 ONNX: Detection + Angle Classification + Digit Rec)
-    - Tầng 2: VietOCR (vgg_seq2seq: Nhận diện chữ tiếng Việt có dấu)
+    Pipeline OCR lai 2 tầng hỗ trợ 3 chế độ (OCR_PROVIDER):
+    - "remote": Gọi HTTP sang OCR Microservice container (RapidOCR PP-OCRv4 + VietOCR vgg_seq2seq).
+    - "local": Chạy trực tiếp in-process (dùng cho unit test hoặc dev không Docker).
+    - "hybrid": Ưu tiên gọi OCR Microservice; tự động fallback về local RapidOCR nếu service offline.
     """
 
     def __init__(
@@ -257,6 +262,9 @@ class CardOCREngine:
         use_vietocr: bool = True,
         vietocr_weights: str | None = None,
         device: str | None = None,
+        provider: str | None = None,
+        ocr_service_url: str | None = None,
+        timeout_seconds: float | None = None,
     ) -> None:
         self._rapid_ocr = rapid_ocr
         self._viet_ocr = viet_ocr
@@ -264,6 +272,25 @@ class CardOCREngine:
         self._vietocr_weights = vietocr_weights or settings.OCR_VIETOCR_WEIGHTS
         self._device = device or settings.OCR_DEVICE
         self._vietocr_failed = False
+
+        if provider is not None:
+            resolved_provider = provider.strip().lower()
+        elif rapid_ocr is not None or viet_ocr is not None:
+            resolved_provider = "local"
+        else:
+            resolved_provider = settings.OCR_PROVIDER.strip().lower()
+
+        if resolved_provider not in {"remote", "local", "hybrid"}:
+            logger.warning("Unknown OCR_PROVIDER '%s', falling back to 'hybrid'", resolved_provider)
+            resolved_provider = "hybrid"
+
+        self.provider = resolved_provider
+        self.ocr_service_url = (ocr_service_url or settings.OCR_SERVICE_URL).rstrip("/")
+        self.timeout_seconds = (
+            float(timeout_seconds)
+            if timeout_seconds is not None
+            else float(settings.OCR_TIMEOUT_SECONDS)
+        )
 
     def _get_rapid_ocr(self) -> Any:
         if self._rapid_ocr is None:
@@ -298,13 +325,59 @@ class CardOCREngine:
                 return None
         return self._viet_ocr
 
-    def extract_lines(
+    def _extract_lines_remote(
         self,
         image_bytes: bytes,
         *,
         apply_clahe: bool = True,
     ) -> list[OCRLine]:
-        """Phát hiện và nhận dạng toàn bộ dòng chữ từ ảnh thẻ (bytes)."""
+        """Gửi ảnh thẻ dạng base64 tới OCR Microservice (`POST /v1/ocr/lines`)."""
+        endpoint = f"{self.ocr_service_url}/v1/ocr/lines"
+        payload = json.dumps(
+            {
+                "image_base64": base64.b64encode(image_bytes).decode("ascii"),
+                "apply_clahe": apply_clahe,
+            }
+        ).encode("utf-8")
+
+        req = urllib.request.Request(
+            endpoint,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                raw_body = resp.read().decode("utf-8")
+        except (urllib.error.URLError, TimeoutError, OSError) as err:
+            raise RuntimeError(f"OCR service request failed ({endpoint}): {err}") from err
+
+        try:
+            data = json.loads(raw_body)
+        except json.JSONDecodeError as err:
+            raise RuntimeError(f"OCR service returned invalid JSON ({endpoint}): {err}") from err
+
+        if data.get("status") != "success" or not isinstance(data.get("lines"), list):
+            raise RuntimeError(f"OCR service returned unexpected payload: {data}")
+
+        lines: list[OCRLine] = []
+        for item in data["lines"]:
+            text = str(item.get("text", "")).strip()
+            if not text:
+                continue
+            conf = float(item.get("confidence", 0.0))
+            bbox_raw = item.get("bbox") or []
+            bbox = [[float(pt[0]), float(pt[1])] for pt in bbox_raw]
+            lines.append(OCRLine(text=text, confidence=conf, bbox=bbox))
+        return lines
+
+    def _extract_lines_local(
+        self,
+        image_bytes: bytes,
+        *,
+        apply_clahe: bool = True,
+    ) -> list[OCRLine]:
+        """Chạy OCR cục bộ in-process (RapidOCR + optional VietOCR)."""
         img_bgr = preprocess_card_image(image_bytes, apply_clahe=apply_clahe)
         rapid = self._get_rapid_ocr()
         raw_result, _ = rapid(img_bgr)
@@ -343,6 +416,29 @@ class CardOCREngine:
                 ocr_lines.append(OCRLine(text=final_text, confidence=final_conf, bbox=bbox))
 
         return sort_ocr_lines_reading_order(ocr_lines)
+
+    def extract_lines(
+        self,
+        image_bytes: bytes,
+        *,
+        apply_clahe: bool = True,
+    ) -> list[OCRLine]:
+        """Phát hiện và nhận dạng toàn bộ dòng chữ từ ảnh thẻ (bytes)."""
+        if self.provider == "local":
+            return self._extract_lines_local(image_bytes, apply_clahe=apply_clahe)
+
+        if self.provider == "remote":
+            return self._extract_lines_remote(image_bytes, apply_clahe=apply_clahe)
+
+        # Hybrid mode: ưu tiên OCR microservice (có đủ VietOCR), fallback local RapidOCR khi offline
+        try:
+            return self._extract_lines_remote(image_bytes, apply_clahe=apply_clahe)
+        except Exception as err:
+            logger.warning(
+                "OCR microservice unavailable (%s), falling back to local OCR engine.",
+                err,
+            )
+            return self._extract_lines_local(image_bytes, apply_clahe=apply_clahe)
 
     def extract_card(
         self,

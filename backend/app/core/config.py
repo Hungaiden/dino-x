@@ -32,11 +32,21 @@ class Settings(BaseSettings):
     DINOX_BBOX_THRESHOLD: float = 0.25
     DINOX_IOU_THRESHOLD: float = 0.8
 
-    # Card OCR Configuration (RapidOCR PP-OCRv4 ONNX + VietOCR)
+    # Card OCR Configuration (Microservice RapidOCR + VietOCR / Local Fallback)
     OCR_ENABLED: bool = True
+    OCR_PROVIDER: str = "hybrid"  # "remote" | "local" | "hybrid"
+    OCR_SERVICE_URL: str = "http://127.0.0.1:8002"
+    OCR_TIMEOUT_SECONDS: float = 30.0
     OCR_HASH_SALT: str = "dino-x-card-ocr-salt-v1"
     OCR_VIETOCR_WEIGHTS: str = "vgg_seq2seq"
     OCR_DEVICE: str = "cpu"
+
+    # Async AI Job Queue Configuration (Redis + RQ Worker)
+    QUEUE_BACKEND: str = "auto"  # "redis" | "background_tasks" | "auto"
+    REDIS_URL: str = "redis://127.0.0.1:6379/0"
+    AI_QUEUE_NAME: str = "ai_pipeline"
+    AI_JOB_TIMEOUT_SECONDS: int = 300
+    AI_JOB_MAX_RETRIES: int = 3
 
     # Authentication & JWT Configuration
     JWT_SECRET_KEY: str = "dino-x-dev-secret-change-in-production"

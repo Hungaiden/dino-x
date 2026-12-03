@@ -218,8 +218,14 @@ VIETNAM_UNIVERSITIES: list[tuple[tuple[str, ...], str]] = [
     (("dai hoc ngoai thuong", "ftu"), "Trường Đại học Ngoại thương"),
     (("dai hoc kinh te quoc dan", "neu"), "Đại học Kinh tế Quốc dân"),
     (("dai hoc kinh te tp", "dai hoc kinh te thanh pho", "ueh"), "Đại học Kinh tế TP. Hồ Chí Minh"),
-    (("dai hoc tai chinh marketing", "tai chinh - marketing", "ufm"), "Trường Đại học Tài chính - Marketing"),
-    (("dai hoc ngan hang tp", "ngan hang tp.hcm", "hub"), "Trường Đại học Ngân hàng TP. Hồ Chí Minh"),
+    (
+        ("dai hoc tai chinh marketing", "tai chinh - marketing", "ufm"),
+        "Trường Đại học Tài chính - Marketing",
+    ),
+    (
+        ("dai hoc ngan hang tp", "ngan hang tp.hcm", "hub"),
+        "Trường Đại học Ngân hàng TP. Hồ Chí Minh",
+    ),
     (("dai hoc sai gon", "sgu"), "Trường Đại học Sài Gòn"),
     (("dai hoc cong nghiep tp", "iuh"), "Trường Đại học Công nghiệp TP. Hồ Chí Minh"),
     (("dai hoc cong nghiep ha noi", "haui"), "Trường Đại học Công nghiệp Hà Nội"),
@@ -659,8 +665,7 @@ def _extract_holder_name_from_lines(ocr_lines: list[OCRLine], card_type: str) ->
     for idx, line in enumerate(lines):
         norm = normalize_vn_text(line)
         if any(
-            lbl in norm
-            for lbl in ("ho va ten", "ho ten", "full name", "full naine", "sinh vien")
+            lbl in norm for lbl in ("ho va ten", "ho ten", "full name", "full naine", "sinh vien")
         ):
             m_inline = label_inline_re.search(line)
             if m_inline:
@@ -907,12 +912,23 @@ def _extract_card_number(ocr_lines: list[OCRLine], card_type: str) -> str | None
         return None
 
     if card_type == "student_card":
-        mssv_labels = ("mssv", "ma sv", "ma sy", "masv", "mlsv", "ma so sinh vien", "student id", "ma hoc vien")
+        mssv_labels = (
+            "mssv",
+            "ma sv",
+            "ma sy",
+            "masv",
+            "mlsv",
+            "ma so sinh vien",
+            "student id",
+            "ma hoc vien",
+        )
         # Ưu tiên 1: Tìm trên cùng dòng hoặc 1-2 dòng ngay sau nhãn 'Mã SV' / 'MSSV'
         for idx, line in enumerate(lines):
             norm = normalize_vn_text(line)
             if any(lbl in norm for lbl in mssv_labels):
-                after = re.split(r"[:\-]", line, maxsplit=1)[-1] if (":" in line or "-" in line) else ""
+                after = (
+                    re.split(r"[:\-]", line, maxsplit=1)[-1] if (":" in line or "-" in line) else ""
+                )
                 for tok in re.findall(r"\b([A-Za-z0-9]{6,14})\b", after):
                     if _is_valid_student_code_token(tok):
                         return _repair_alnum_student_code(tok)

@@ -853,7 +853,12 @@ def compute_card_ocr_score(
         }
 
     # 2. Khớp 4 số cuối + trùng họ tên (hoặc trùng ngày sinh/tổ chức phát hành)
-    if last4_a and last4_b and last4_a == last4_b and (name_sim >= 0.75 or (dob_a and dob_a == dob_b)):
+    if (
+        last4_a
+        and last4_b
+        and last4_a == last4_b
+        and (name_sim >= 0.75 or (dob_a and dob_a == dob_b))
+    ):
         return {
             "identity_status": "exact_match",
             "ocr_score": 1.0,
@@ -863,7 +868,14 @@ def compute_card_ocr_score(
 
     # 3. Khớp mạnh họ tên chủ thẻ (ngay cả khi số thẻ bị che/mờ)
     if has_valid_name_a and has_valid_name_b and name_sim >= 0.85:
-        bonus = 0.05 if ((dob_a and dob_a == dob_b) or (org_a and org_b and _name_token_similarity(org_a, org_b) >= 0.6)) else 0.0
+        bonus = (
+            0.05
+            if (
+                (dob_a and dob_a == dob_b)
+                or (org_a and org_b and _name_token_similarity(org_a, org_b) >= 0.6)
+            )
+            else 0.0
+        )
         return {
             "identity_status": "name_match",
             "ocr_score": min(0.95, round(0.90 + bonus, 4)),
@@ -887,7 +899,14 @@ def compute_card_ocr_score(
         }
 
     # 5. Xung đột khi cả 2 cùng có 4 số cuối khác nhau và không trùng tên
-    if last4_a and last4_b and last4_a != last4_b and conf_a >= 0.75 and conf_b >= 0.75 and name_sim < 0.75:
+    if (
+        last4_a
+        and last4_b
+        and last4_a != last4_b
+        and conf_a >= 0.75
+        and conf_b >= 0.75
+        and name_sim < 0.75
+    ):
         return {
             "identity_status": "identity_conflict",
             "ocr_score": 0.0,

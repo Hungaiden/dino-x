@@ -104,6 +104,7 @@ class PostDetailResponse(BaseModel):
     description: str | None = None
     post_type: PostTypeEnum
     status: PostStatusEnum
+    ai_processing_status: str = "completed"
     category: PostCategorySummary | None = None
     author: UserPublicSummary | None = None
     location_name: str | None = None
@@ -144,3 +145,5 @@ class PostResponse(BaseModel):
     status: PostStatusEnum
     created_at: datetime
     pipeline_results: list[dict[str, Any]] | None = None
+    ai_job_id: str | None = None
+    ai_queue_backend: str | None = None

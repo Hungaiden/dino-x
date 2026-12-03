@@ -159,6 +159,16 @@ export const triggerPostMatching = async (postId, params = {}) => {
   return data;
 };
 
+export const triggerPostDetection = async (
+  postId,
+  { runAsync = true, forceReprocess = true } = {}
+) => {
+  const { data } = await api.post(`/detection/process-post/${postId}`, null, {
+    params: { run_async: runAsync, force_reprocess: forceReprocess },
+  });
+  return data;
+};
+
 export const getMyMatches = async (params = {}) => {
   const { data } = await api.get('/matching/my-matches', { params });
   return data;

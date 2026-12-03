@@ -1,0 +1,14 @@
+.venv
+.venv-gdino
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+.cache
+backups
+dataset
+gdino_service
+ocr_service
+tests
+.env
+*.log

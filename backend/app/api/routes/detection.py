@@ -4,6 +4,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.api import dependencies
+from app.infrastructure.queue import ai_job_queue
 from app.services.detection_service import detection_service
 
 router = APIRouter()
@@ -24,11 +25,18 @@ def trigger_post_detection(
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
 
     if run_async:
-        background_tasks.add_task(detection_service.process_post_images, post_id, force_reprocess)
+        enqueue_info = ai_job_queue.enqueue_post_pipeline(
+            post_id,
+            background_tasks=background_tasks,
+            force_reprocess=force_reprocess,
+            run_matching=True,
+        )
         return {
             "message": f"Đã bắt đầu xử lý detection bất đồng bộ cho bài đăng {post_id}.",
             "post_id": str(post_id),
             "status": "processing_queued",
+            "ai_job_id": enqueue_info.get("job_id"),
+            "ai_queue_backend": enqueue_info.get("backend"),
         }
 
     results = detection_service.process_post_images(post_id, force_reprocess, db=db)

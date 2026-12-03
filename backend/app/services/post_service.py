@@ -15,10 +15,16 @@ from app.ai.matching.scorer import (
     compute_category_score,
     evaluate_route_match,
 )
+from app.infrastructure.queue import ai_job_queue
 from app.infrastructure.storage.s3 import storage_client
 from app.models.category import Category
 from app.models.detected_object import DetectedObject
-from app.models.enums import MatchStatusEnum, PostStatusEnum, PostTypeEnum
+from app.models.enums import (
+    MatchStatusEnum,
+    PostStatusEnum,
+    PostTypeEnum,
+    ProcessingStatusEnum,
+)
 from app.models.match_result import MatchResult
 from app.models.object_embedding import ObjectEmbedding
 from app.models.post import Post
@@ -30,6 +36,35 @@ from app.repositories.post_repo import post_repo
 from app.repositories.user_repo import user_repo
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_post_ai_processing_status(
+    images: list[Any],
+    job_status: str | None = None,
+) -> str:
+    """
+    Tổng hợp trạng thái pipeline AI của một bài đăng từ RQ job (Redis) và trạng thái ảnh (DB).
+    Ưu tiên trạng thái job đang chạy/chờ trong Redis để Frontend chờ xong cả bước Matching.
+    """
+    if job_status in {"queued", "scheduled", "deferred"}:
+        return "pending"
+    if job_status == "started":
+        return "processing"
+    if job_status == "failed":
+        return "failed"
+
+    statuses = {
+        getattr(img.processing_status, "value", img.processing_status) for img in (images or [])
+    }
+    if ProcessingStatusEnum.processing.value in statuses:
+        return "processing"
+    if ProcessingStatusEnum.pending.value in statuses:
+        return "pending"
+    if ProcessingStatusEnum.failed.value in statuses and (
+        ProcessingStatusEnum.completed.value not in statuses
+    ):
+        return "failed"
+    return "completed"
 
 
 def _assert_post_owner_or_admin(post: Post, current_user: User) -> None:
@@ -377,6 +412,8 @@ class PostService:
             embedded_ids = {r[0] for r in emb_rows}
 
         ocr_records = card_ocr_repo.get_by_post_id(db, post.id)
+        job_status = ai_job_queue.get_post_job_status(post.id)
+        ai_processing_status = resolve_post_ai_processing_status(images, job_status=job_status)
 
         return {
             "id": str(post.id),
@@ -385,6 +422,7 @@ class PostService:
             "description": post.description,
             "post_type": post.post_type,
             "status": post.status,
+            "ai_processing_status": ai_processing_status,
             "category": (
                 {
                     "id": str(cat.id),
