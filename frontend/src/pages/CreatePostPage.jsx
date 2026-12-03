@@ -126,7 +126,7 @@ const CreatePostPage = () => {
       }
       files.forEach((file) => formData.append('files', file));
 
-      const created = await createPost(formData, { runAsync: false, runMatching: true });
+      const created = await createPost(formData, { runAsync: true, runMatching: true });
       navigate(`/posts/${created.id}`);
     } catch (err) {
       setError(
@@ -477,7 +477,7 @@ const CreatePostPage = () => {
             >
               {submitting ? (
                 <>
-                  <Loader2 size={17} className="animate-spin" /> Đang tải ảnh &amp; phân tích AI...
+                  <Loader2 size={17} className="animate-spin" /> Đang tải ảnh lên...
                 </>
               ) : (
                 <>

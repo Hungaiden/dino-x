@@ -28,6 +28,7 @@ import {
   rejectMatch,
   reportPost,
   resolveMatch,
+  triggerPostDetection,
   triggerPostMatching,
 } from '../api/client';
 import { useAuth } from '../context/AuthContext';
@@ -134,7 +135,9 @@ const PostDetailPage = () => {
   const [showAllMatches, setShowAllMatches] = useState(false);
   const [loading, setLoading] = useState(true);
   const [matchingBusy, setMatchingBusy] = useState(false);
+  const [retryingAi, setRetryingAi] = useState(false);
   const [error, setError] = useState('');
+  const pollAttemptsRef = useRef(0);
 
   // Confirmation modal/note state
   const [confirmTarget, setConfirmTarget] = useState(null);
@@ -148,15 +151,8 @@ const PostDetailPage = () => {
   const [reportDetails, setReportDetails] = useState('');
   const [reportBusy, setReportBusy] = useState(false);
 
-  const loadAll = useCallback(async () => {
-    if (authLoading) return;
-    setLoading(true);
-    setError('');
-    setShowAllMatches(false);
-    try {
-      const detailData = await getPostDetail(postId);
-      setPost(detailData);
-
+  const fetchMatchesForPost = useCallback(
+    async (detailData) => {
       const isPostLost = detailData?.post_type === 'lost';
       const isPostOwner = Boolean(
         isAuthenticated &&
@@ -173,16 +169,79 @@ const PostDetailPage = () => {
       } else {
         setMatches([]);
       }
+    },
+    [postId, isAuthenticated, user, isAdmin]
+  );
+
+  const loadAll = useCallback(async () => {
+    if (authLoading) return;
+    setLoading(true);
+    setError('');
+    setShowAllMatches(false);
+    pollAttemptsRef.current = 0;
+    try {
+      const detailData = await getPostDetail(postId);
+      setPost(detailData);
+      await fetchMatchesForPost(detailData);
     } catch {
       setError('Không tìm thấy bài đăng hoặc bài đăng đã bị xóa.');
     } finally {
       setLoading(false);
     }
-  }, [postId, authLoading, isAuthenticated, user, isAdmin]);
+  }, [postId, authLoading, fetchMatchesForPost]);
+
+  const refreshSilently = useCallback(async () => {
+    try {
+      const detailData = await getPostDetail(postId);
+      setPost(detailData);
+      const aiStatus = detailData?.ai_processing_status || 'completed';
+      if (aiStatus === 'completed') {
+        await fetchMatchesForPost(detailData);
+      }
+    } catch {
+      // Ignore transient background polling errors
+    }
+  }, [postId, fetchMatchesForPost]);
 
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  const aiProcessingStatus = post?.ai_processing_status || 'completed';
+  const isAiRunning = aiProcessingStatus === 'pending' || aiProcessingStatus === 'processing';
+
+  useEffect(() => {
+    if (!isAiRunning) {
+      pollAttemptsRef.current = 0;
+      return undefined;
+    }
+
+    const timer = window.setInterval(() => {
+      pollAttemptsRef.current += 1;
+      if (pollAttemptsRef.current > 60) {
+        window.clearInterval(timer);
+        return;
+      }
+      refreshSilently();
+    }, 2500);
+
+    return () => window.clearInterval(timer);
+  }, [isAiRunning, refreshSilently]);
+
+  const handleRetryAiPipeline = async () => {
+    setRetryingAi(true);
+    setFeedback('');
+    try {
+      await triggerPostDetection(postId, { runAsync: true, forceReprocess: true });
+      pollAttemptsRef.current = 0;
+      setPost((prev) => (prev ? { ...prev, ai_processing_status: 'pending' } : prev));
+      setFeedback('Đã đưa bài đăng vào hàng đợi xử lý AI lại.');
+    } catch (err) {
+      setFeedback(err?.response?.data?.detail || 'Không thể khởi động lại phân tích AI.');
+    } finally {
+      setRetryingAi(false);
+    }
+  };
 
   const handleRunMatching = async () => {
     setMatchingBusy(true);
@@ -194,7 +253,7 @@ const PostDetailPage = () => {
         limit: MAX_VISIBLE_MATCHES,
       });
       setMatches(matchData.items || []);
-      setFeedback('Đã cập nhật danh sách gợi ý khớp bằng AI (Greedy Bipartite + 55/25/12/8 + OCR).');
+      setFeedback('Đã cập nhật danh sách gợi ý khớp bằng AI.');
     } catch (err) {
       setFeedback(err?.response?.data?.detail || 'Không thể chạy quét khớp lúc này.');
     } finally {
@@ -357,6 +416,49 @@ const PostDetailPage = () => {
           <span>{feedback}</span>
           <button type="button" onClick={() => setFeedback('')} className="cursor-pointer">
             <X size={16} />
+          </button>
+        </div>
+      )}
+
+      {isAiRunning && (
+        <div className="px-4 py-3.5 rounded-2xl bg-sky-50 border border-sky-200 text-sm text-sky-900 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <Loader2 size={18} className="animate-spin text-sky-600 shrink-0" />
+            <div>
+              <div className="font-bold">
+                {aiProcessingStatus === 'pending'
+                  ? 'Bài đăng đang trong hàng đợi xử lý AI...'
+                  : 'AI Worker đang nhận diện vật thể, trích xuất OCR và tìm gợi ý khớp...'}
+              </div>
+              <div className="text-xs text-sky-700">
+                Kết quả sẽ tự động cập nhật sau vài giây, bạn không cần tải lại trang.
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={refreshSilently}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-sky-200 text-xs font-bold text-sky-800 hover:bg-sky-100 cursor-pointer"
+          >
+            <RefreshCw size={13} /> Kiểm tra ngay
+          </button>
+        </div>
+      )}
+
+      {aiProcessingStatus === 'failed' && (isOwner || isAdmin) && (
+        <div className="px-4 py-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-sm text-amber-900 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <AlertTriangle size={18} className="text-amber-600 shrink-0" />
+            <span>Quá trình phân tích AI cho bài đăng này gặp gián đoạn.</span>
+          </div>
+          <button
+            type="button"
+            onClick={handleRetryAiPipeline}
+            disabled={retryingAi}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-amber-300 text-xs font-bold text-amber-900 hover:bg-amber-100 cursor-pointer disabled:opacity-60"
+          >
+            <RefreshCw size={13} className={retryingAi ? 'animate-spin' : ''} />
+            {retryingAi ? 'Đang gửi lại...' : 'Chạy lại phân tích AI'}
           </button>
         </div>
       )}

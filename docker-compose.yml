@@ -1,0 +1,155 @@
+# ==============================================================================
+# Full Production Docker Compose Stack
+# Chạy trọn bộ 6 container (Frontend Nginx + Backend + AI Worker + Redis + GDINO + OCR)
+# trên mạng nội bộ `timlai_net`. Chỉ mở duy nhất cổng Web của Frontend ra ngoài.
+#
+# Khởi chạy:
+#   docker compose up -d --build
+# Tùy chỉnh cổng web bên ngoài (mặc định 80):
+#   FRONTEND_PORT=5173 docker compose up -d --build
+# ==============================================================================
+name: timlai
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: timlai_redis
+    command: ["redis-server", "--appendonly", "yes"]
+    expose:
+      - "6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 5
+    networks:
+      - timlai_net
+    restart: unless-stopped
+
+  gdino:
+    build:
+      context: ./backend/gdino_service
+      dockerfile: Dockerfile
+    container_name: timlai_gdino
+    expose:
+      - "8001"
+    volumes:
+      - ./backend/gdino_service/weights:/app/weights
+      - gdino_hf_cache:/root/.cache/huggingface
+    networks:
+      - timlai_net
+    restart: unless-stopped
+
+  ocr:
+    build:
+      context: ./backend/ocr_service
+      dockerfile: Dockerfile
+    container_name: timlai_ocr
+    expose:
+      - "8002"
+    environment:
+      OCR_VIETOCR_WEIGHTS: ${OCR_VIETOCR_WEIGHTS:-vgg_seq2seq}
+      OCR_DEVICE: ${OCR_DEVICE:-cpu}
+    volumes:
+      - ocr_weights_cache:/app/cache
+    networks:
+      - timlai_net
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: timlai-backend:latest
+    container_name: timlai_backend
+    env_file:
+      - ./backend/.env
+    environment:
+      DETECTION_PROVIDER: grounding_dino
+      GDINO_SERVICE_URL: http://gdino:8001
+      OCR_ENABLED: "True"
+      OCR_PROVIDER: remote
+      OCR_SERVICE_URL: http://ocr:8002
+      QUEUE_BACKEND: redis
+      REDIS_URL: redis://redis:6379/0
+      FASTEMBED_CACHE_PATH: /app/.cache/fastembed
+    expose:
+      - "8000"
+    volumes:
+      - backend_ai_cache:/app/.cache
+    depends_on:
+      redis:
+        condition: service_healthy
+      gdino:
+        condition: service_healthy
+      ocr:
+        condition: service_healthy
+    networks:
+      - timlai_net
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: timlai-backend:latest
+    container_name: timlai_worker
+    command: ["python", "-m", "app.infrastructure.queue.worker"]
+    env_file:
+      - ./backend/.env
+    environment:
+      DETECTION_PROVIDER: grounding_dino
+      GDINO_SERVICE_URL: http://gdino:8001
+      OCR_ENABLED: "True"
+      OCR_PROVIDER: remote
+      OCR_SERVICE_URL: http://ocr:8002
+      QUEUE_BACKEND: redis
+      REDIS_URL: redis://redis:6379/0
+      FASTEMBED_CACHE_PATH: /app/.cache/fastembed
+    volumes:
+      - backend_ai_cache:/app/.cache
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os; from redis import Redis; Redis.from_url(os.environ['REDIS_URL']).ping()"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
+    depends_on:
+      redis:
+        condition: service_healthy
+      gdino:
+        condition: service_healthy
+      ocr:
+        condition: service_healthy
+    networks:
+      - timlai_net
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: /api
+    container_name: timlai_frontend
+    ports:
+      - "${FRONTEND_PORT:-80}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - timlai_net
+    restart: unless-stopped
+
+networks:
+  timlai_net:
+    driver: bridge
+
+volumes:
+  redis_data:
+  gdino_hf_cache:
+  ocr_weights_cache:
+  backend_ai_cache:
