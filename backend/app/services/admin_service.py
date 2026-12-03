@@ -98,7 +98,8 @@ class AdminService:
                 cat = categories_map.get(post.category_id) if post.category_id else None
                 author = users_map.get(post.user_id) if post.user_id else None
                 p_imgs = images_by_post.get(post.id, [])
-                img_urls = [img.original_url for img in p_imgs if img.original_url]
+                raw_img_urls = [img.original_url for img in p_imgs if img.original_url]
+                blurred_img_urls = [img.blurred_url for img in p_imgs if img.blurred_url]
                 post_summary = {
                     "id": str(post.id),
                     "title": post.title,
@@ -107,8 +108,10 @@ class AdminService:
                     "category_name": (cat.name_vi or cat.name) if cat else None,
                     "location_name": post.location_name,
                     "author_name": author.full_name if author else None,
-                    "primary_image_url": img_urls[0] if img_urls else None,
-                    "image_urls": img_urls,
+                    "primary_image_url": raw_img_urls[0] if raw_img_urls else None,
+                    "image_urls": raw_img_urls,
+                    "raw_image_urls": raw_img_urls,
+                    "blurred_image_urls": blurred_img_urls,
                     "card_ocr_results": ocr_by_post.get(post.id, []),
                     "created_at": post.created_at,
                 }

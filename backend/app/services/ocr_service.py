@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.ai.crop.cropper import crop_image_bbox
 from app.ai.ocr.card_parser import ParsedCardInfo, is_card_candidate
 from app.ai.ocr.ocr_engine import card_ocr_engine
+from app.ai.privacy.card_redactor import ocr_lines_from_metadata, redact_card_on_full_image
 from app.core.config import settings
 from app.infrastructure.storage.minio import minio_storage
 from app.models.card_ocr_result import CardOCRResult
@@ -79,7 +80,9 @@ class OCRService:
             resolved_post = db.query(Post).filter(Post.id == obj.post_id).first()
 
         resolved_cat_name = category_name
-        post_cat_id = getattr(resolved_post, "category_id", None) if resolved_post is not None else None
+        post_cat_id = (
+            getattr(resolved_post, "category_id", None) if resolved_post is not None else None
+        )
         if resolved_cat_name is None and post_cat_id:
             cat = db.query(Category).filter(Category.id == post_cat_id).first()
             resolved_cat_name = cat.name if cat else None
@@ -261,6 +264,184 @@ class OCRService:
             summary["non_card_skipped"] += res["non_card_skipped"]
             summary["failed"] += res["failed"]
             summary["errors"].extend(res["errors"])
+
+        return summary
+
+    def redact_post_image_cards(
+        self,
+        db: Session,
+        image: PostImage,
+        *,
+        original_bytes: bytes | None = None,
+        force_recompute: bool = False,
+    ) -> tuple[str | None, str, int]:
+        """
+        Tạo ảnh làm mờ thông tin nhạy cảm (số CCCD/16 số thẻ/MSSV, CVV/MM-YY/MRZ, QR/Barcode)
+        cho 1 `PostImage` nếu ảnh đó chứa thẻ/giấy tờ. Lưu file `blurred_*.jpg` lên S3 Storage
+        và cập nhật `image.blurred_url`.
+        """
+        if image.blurred_url and not force_recompute:
+            return image.blurred_url, "skipped", 0
+
+        if not image.original_url:
+            return None, "no_card", 0
+
+        objs = db.query(DetectedObject).filter(DetectedObject.image_id == image.id).all()
+        if not objs:
+            return None, "no_card", 0
+
+        post = db.query(Post).filter(Post.id == image.post_id).first()
+        cat_name: str | None = None
+        if post is not None and post.category_id is not None:
+            cat = db.query(Category).filter(Category.id == post.category_id).first()
+            cat_name = cat.name if cat else None
+
+        obj_ids = [o.id for o in objs]
+        ocr_rows = db.query(CardOCRResult).filter(CardOCRResult.object_id.in_(obj_ids)).all()
+        ocr_by_obj = {r.object_id: r for r in ocr_rows}
+
+        card_items: list[dict[str, Any]] = []
+        for obj in objs:
+            ocr_rec = ocr_by_obj.get(obj.id)
+            is_card = ocr_rec is not None or is_card_candidate(
+                label=obj.label,
+                title=post.title if post else None,
+                description=post.description if post else None,
+                category_name=cat_name,
+            )
+            if not is_card:
+                continue
+
+            ocr_lines = ocr_lines_from_metadata(ocr_rec.extracted_metadata) if ocr_rec else []
+            card_items.append(
+                {
+                    "bbox": obj.bbox,
+                    "ocr_lines": ocr_lines,
+                    "parsed_card": ocr_rec,
+                    "card_type": ocr_rec.card_type if ocr_rec else "other_card",
+                }
+            )
+
+        if not card_items:
+            return None, "no_card", 0
+
+        raw_bytes = (
+            original_bytes
+            if original_bytes is not None
+            else minio_storage.get_file_bytes(image.original_url)
+        )
+        blurred_bytes, redacted_count = redact_card_on_full_image(raw_bytes, card_items)
+        if not blurred_bytes or redacted_count <= 0:
+            if force_recompute and image.blurred_url:
+                old_key = image.blurred_url.rstrip("/").split("/")[-1]
+                image.blurred_url = None
+                if old_key:
+                    try:
+                        minio_storage.delete_file(old_key)
+                    except Exception:
+                        pass
+            return None, "no_sensitive_regions", 0
+
+        old_blurred_url = image.blurred_url
+        saved_key = minio_storage.upload_bytes(
+            blurred_bytes,
+            f"blurred_{image.id}.jpg",
+            content_type="image/jpeg",
+        )
+        new_blurred_url = minio_storage.get_file_url(saved_key)
+        image.blurred_url = new_blurred_url
+
+        if force_recompute and old_blurred_url and old_blurred_url != new_blurred_url:
+            old_key = old_blurred_url.rstrip("/").split("/")[-1]
+            if old_key:
+                try:
+                    minio_storage.delete_file(old_key)
+                except Exception:
+                    pass
+
+        return new_blurred_url, "blurred", redacted_count
+
+    def redact_image_safely(
+        self,
+        db: Session,
+        image: PostImage,
+        *,
+        original_bytes: bytes | None = None,
+        force_recompute: bool = False,
+    ) -> dict[str, Any]:
+        """Chạy làm mờ ảnh thẻ an toàn, không bao giờ ném ngoại lệ ra ngoài làm gãy luồng AI chính."""
+        try:
+            blurred_url, status, redacted_count = self.redact_post_image_cards(
+                db,
+                image,
+                original_bytes=original_bytes,
+                force_recompute=force_recompute,
+            )
+            if status == "blurred" or force_recompute:
+                db.commit()
+            return {
+                "image_id": str(image.id),
+                "status": status,
+                "blurred_url": blurred_url,
+                "redacted_regions": redacted_count,
+            }
+        except Exception as err:
+            db.rollback()
+            logger.warning("Card privacy blur failed for PostImage %s: %s", image.id, err)
+            return {
+                "image_id": str(image.id),
+                "status": "failed",
+                "blurred_url": image.blurred_url,
+                "redacted_regions": 0,
+                "error": str(err),
+            }
+
+    def backfill_card_blur(
+        self,
+        db: Session,
+        *,
+        limit: int = 100,
+        force_recompute: bool = False,
+    ) -> dict[str, Any]:
+        """Tạo hàng loạt ảnh làm mờ (`blurred_url`) cho toàn bộ ảnh thẻ đã có kết quả OCR trong DB."""
+        safe_limit = max(1, min(int(limit), 300))
+
+        image_ids_subq = (
+            db.query(DetectedObject.image_id)
+            .join(CardOCRResult, CardOCRResult.object_id == DetectedObject.id)
+            .filter(DetectedObject.image_id.isnot(None))
+            .distinct()
+        )
+        query = db.query(PostImage).filter(PostImage.id.in_(image_ids_subq))
+        if not force_recompute:
+            query = query.filter(PostImage.blurred_url.is_(None))
+
+        images = query.order_by(PostImage.created_at.desc()).limit(safe_limit).all()
+
+        summary: dict[str, Any] = {
+            "total": len(images),
+            "blurred": 0,
+            "skipped": 0,
+            "no_sensitive_regions": 0,
+            "failed": 0,
+            "limit": safe_limit,
+            "errors": [],
+        }
+
+        for img in images:
+            res = self.redact_image_safely(db, img, force_recompute=force_recompute)
+            st = res["status"]
+            if st == "blurred":
+                summary["blurred"] += 1
+            elif st == "skipped":
+                summary["skipped"] += 1
+            elif st in {"no_sensitive_regions", "no_card"}:
+                summary["no_sensitive_regions"] += 1
+            else:
+                summary["failed"] += 1
+                summary["errors"].append(
+                    {"image_id": str(img.id), "error": str(res.get("error") or "Unknown error")}
+                )
 
         return summary
 

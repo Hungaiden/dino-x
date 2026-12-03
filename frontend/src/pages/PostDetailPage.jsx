@@ -386,6 +386,12 @@ const PostDetailPage = () => {
               >
                 {isLost ? 'Báo mất' : 'Nhặt được'}
               </span>
+              {images[activeImage]?.is_blurred && (
+                <span className="absolute top-3 right-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-[#0d1c2e]/75 text-white backdrop-blur-sm shadow">
+                  <ShieldCheck size={13} className="text-[#5eead4]" />
+                  Đã làm mờ mã bảo mật
+                </span>
+              )}
             </div>
 
             {images.length > 1 && (
