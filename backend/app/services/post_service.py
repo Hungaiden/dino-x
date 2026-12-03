@@ -15,6 +15,7 @@ from app.ai.matching.scorer import (
     compute_category_score,
     evaluate_route_match,
 )
+from app.ai.privacy.card_redactor import resolve_public_crop_url, resolve_public_image_url
 from app.infrastructure.queue import ai_job_queue
 from app.infrastructure.storage.s3 import storage_client
 from app.models.category import Category
@@ -84,7 +85,7 @@ def _serialize_route_points(post: Post) -> list[dict[str, Any]]:
 
 
 def _extract_storage_key(url_or_key: str | None) -> str | None:
-    if not url_or_key:
+    if not url_or_key or not isinstance(url_or_key, str):
         return None
     cleaned = url_or_key.strip()
     if not cleaned:
@@ -340,7 +341,7 @@ class PostService:
             cat = categories_map.get(p.category_id) if p.category_id else None
             author = users_map.get(p.user_id) if p.user_id else None
             p_imgs = images_by_post.get(p.id, [])
-            img_urls = [img.original_url for img in p_imgs if img.original_url]
+            img_urls = [u for u in (resolve_public_image_url(img) for img in p_imgs) if u]
             items.append(
                 {
                     "id": str(p.id),
@@ -414,6 +415,7 @@ class PostService:
         ocr_records = card_ocr_repo.get_by_post_id(db, post.id)
         job_status = ai_job_queue.get_post_job_status(post.id)
         ai_processing_status = resolve_post_ai_processing_status(images, job_status=job_status)
+        images_by_id = {img.id: img for img in images}
 
         return {
             "id": str(post.id),
@@ -446,8 +448,9 @@ class PostService:
             "images": [
                 {
                     "id": str(img.id),
-                    "original_url": img.original_url,
+                    "original_url": resolve_public_image_url(img) or "",
                     "thumbnail_url": img.thumbnail_url,
+                    "is_blurred": bool(img.blurred_url),
                     "display_order": int(img.display_order or 0),
                     "is_primary": bool(img.is_primary),
                     "processing_status": img.processing_status,
@@ -461,7 +464,7 @@ class PostService:
                     "label": o.label,
                     "confidence": float(o.confidence) if o.confidence is not None else None,
                     "bbox": o.bbox,
-                    "crop_image_url": o.crop_image_url,
+                    "crop_image_url": resolve_public_crop_url(o, images_by_id.get(o.image_id)),
                     "auto_description": o.auto_description,
                     "is_primary": bool(o.is_primary),
                     "has_embedding": o.id in embedded_ids,
@@ -538,7 +541,7 @@ class PostService:
         objects = db.query(DetectedObject).filter(DetectedObject.post_id == post.id).all()
         storage_keys: set[str] = set()
         for img in images:
-            for url in (img.original_url, img.thumbnail_url):
+            for url in (img.original_url, img.blurred_url, img.thumbnail_url):
                 key = _extract_storage_key(url)
                 if key:
                     storage_keys.add(key)
@@ -647,7 +650,8 @@ class PostService:
         for p in posts:
             cat = categories_map.get(p.category_id) if p.category_id else None
             p_imgs = images_by_post.get(p.id, [])
-            primary_url = p_imgs[0].original_url if p_imgs else None
+            img_urls = [u for u in (resolve_public_image_url(img) for img in p_imgs) if u]
+            primary_url = img_urls[0] if img_urls else None
             route_pts = _serialize_route_points(p)
             result.append(
                 {
@@ -664,7 +668,7 @@ class PostService:
                     "radius_meters": float(p.radius_meters or DEFAULT_ROUTE_RADIUS_METERS),
                     "route_points": route_pts,
                     "primary_image_url": primary_url,
-                    "image_urls": [img.original_url for img in p_imgs if img.original_url],
+                    "image_urls": img_urls,
                     "event_time": p.event_time,
                     "created_at": p.created_at,
                 }
@@ -784,7 +788,9 @@ class PostService:
                         "longitude": float(cand.longitude) if cand.longitude is not None else None,
                         "radius_meters": float(cand.radius_meters or DEFAULT_ROUTE_RADIUS_METERS),
                         "route_points": cand_route,
-                        "primary_image_url": cand_imgs[0].original_url if cand_imgs else None,
+                        "primary_image_url": (
+                            resolve_public_image_url(cand_imgs[0]) if cand_imgs else None
+                        ),
                         "event_time": cand.event_time,
                         "created_at": cand.created_at,
                     },
@@ -813,7 +819,7 @@ class PostService:
                 "longitude": float(post.longitude) if post.longitude is not None else None,
                 "radius_meters": float(post.radius_meters or DEFAULT_ROUTE_RADIUS_METERS),
                 "route_points": src_route_pts,
-                "primary_image_url": src_imgs[0].original_url if src_imgs else None,
+                "primary_image_url": resolve_public_image_url(src_imgs[0]) if src_imgs else None,
                 "event_time": post.event_time,
                 "created_at": post.created_at,
             },

@@ -48,6 +48,7 @@ class PostImageSummary(BaseModel):
     id: str
     original_url: str
     thumbnail_url: str | None = None
+    is_blurred: bool = False
     display_order: int = 0
     is_primary: bool = False
     processing_status: ProcessingStatusEnum = ProcessingStatusEnum.pending

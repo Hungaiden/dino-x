@@ -8,6 +8,7 @@ from app.api import dependencies
 from app.schemas.ocr import (
     CardOCRExtractResponse,
     OCRBackfillResponse,
+    OCRBlurBackfillResponse,
     PostCardOCRListResponse,
 )
 from app.services.ocr_service import ocr_service
@@ -75,3 +76,15 @@ def backfill_card_ocr(
 ):
     """Chạy OCR hàng loạt cho các bài đăng nhóm thẻ hiện có trong database."""
     return ocr_service.backfill_card_ocr(db, limit=limit, force_recompute=force_recompute)
+
+
+@router.post("/backfill-blur", response_model=OCRBlurBackfillResponse)
+def backfill_card_blur(
+    limit: int = Query(100, ge=1, le=300, description="Số ảnh thẻ tối đa làm mờ trong 1 lần"),
+    force_recompute: bool = Query(
+        False, description="Tạo lại ảnh làm mờ kể cả khi đã có blurred_url"
+    ),
+    db: Session = Depends(dependencies.get_db),
+):
+    """Tạo và tải lên ảnh làm mờ (blurred_url) hàng loạt cho các bài đăng nhóm thẻ hiện có."""
+    return ocr_service.backfill_card_blur(db, limit=limit, force_recompute=force_recompute)

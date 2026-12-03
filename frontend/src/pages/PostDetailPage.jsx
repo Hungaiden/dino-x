@@ -7,7 +7,6 @@ import {
   Calendar,
   CheckCircle2,
   Copy,
-  CreditCard,
   Flag,
   Loader2,
   Lock,
@@ -34,7 +33,6 @@ import {
 } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import {
-  CARD_TYPE_LABELS,
   OCR_STATUS_LABELS,
   POST_STATUS_LABELS,
   REPORT_REASON_LABELS,
@@ -490,6 +488,12 @@ const PostDetailPage = () => {
               >
                 {isLost ? 'Báo mất' : 'Nhặt được'}
               </span>
+              {images[activeImage]?.is_blurred && (
+                <span className="absolute top-3 right-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-[#0d1c2e]/75 text-white backdrop-blur-sm shadow">
+                  <ShieldCheck size={13} className="text-[#5eead4]" />
+                  Đã làm mờ mã bảo mật
+                </span>
+              )}
             </div>
 
             {images.length > 1 && (
@@ -506,85 +510,6 @@ const PostDetailPage = () => {
                     <img src={img.original_url} alt="" className="w-full h-full object-cover" />
                   </button>
                 ))}
-              </div>
-            )}
-          </div>
-
-          {/* Description + AI Detected Objects + OCR Card PII-masked */}
-          <div className="bg-white rounded-3xl border border-slate-200 p-6 space-y-5">
-            <div>
-              <h2 className="text-base font-extrabold text-[#0d1c2e] mb-2">
-                Mô tả chi tiết đồ vật
-              </h2>
-              <p className="text-sm text-[#3e4947] leading-relaxed whitespace-pre-line">
-                {post.description || 'Người đăng không nhập thêm mô tả chi tiết.'}
-              </p>
-            </div>
-
-            {post.card_ocr_results && post.card_ocr_results.length > 0 && (
-              <div className="p-4 rounded-2xl bg-[#f0fdfa] border border-[#99f6e4] space-y-2">
-                <div className="flex items-center gap-2 text-xs font-extrabold text-[#0f766e] uppercase">
-                  <CreditCard size={15} /> Thông tin thẻ trích xuất bằng AI OCR (đã che PII bảo mật)
-                </div>
-                {post.card_ocr_results.map((rec) => (
-                  <div
-                    key={rec.id}
-                    className="grid sm:grid-cols-2 gap-1.5 text-xs text-[#0d1c2e] bg-white/80 rounded-xl p-3 border border-[#ccfbf1]"
-                  >
-                    <span>
-                      <strong>Loại giấy tờ:</strong>{' '}
-                      {CARD_TYPE_LABELS[rec.card_type] || rec.card_type}
-                    </span>
-                    {rec.holder_name && (
-                      <span>
-                        <strong>Chủ thẻ:</strong> {rec.holder_name}
-                      </span>
-                    )}
-                    {rec.card_number_masked && (
-                      <span>
-                        <strong>Số định danh:</strong> {rec.card_number_masked}
-                      </span>
-                    )}
-                    {rec.issuer_org && (
-                      <span>
-                        <strong>Đơn vị cấp:</strong> {rec.issuer_org}
-                      </span>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {post.detected_objects && post.detected_objects.length > 0 && (
-              <div>
-                <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#64748b] mb-2.5">
-                  Vật thể AI nhận diện ({post.detected_objects.length})
-                </h3>
-                <div className="flex flex-wrap gap-2.5">
-                  {post.detected_objects.map((obj) => (
-                    <div
-                      key={obj.id}
-                      className="flex items-center gap-2.5 p-2 pr-3 rounded-xl bg-slate-50 border border-slate-200"
-                    >
-                      {obj.crop_image_url && (
-                        <img
-                          src={obj.crop_image_url}
-                          alt={obj.label}
-                          className="w-10 h-10 rounded-lg object-cover border border-slate-200"
-                        />
-                      )}
-                      <div className="text-xs">
-                        <div className="font-bold text-[#0d1c2e] capitalize">
-                          {obj.label || 'Vật thể'}
-                        </div>
-                        <div className="text-[11px] text-[#64748b]">
-                          Tin cậy {formatPercent(obj.confidence)}
-                          {obj.has_embedding ? ' • CLIP 512D' : ''}
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
               </div>
             )}
           </div>
@@ -663,6 +588,15 @@ const PostDetailPage = () => {
                     {post.location_name || 'Chưa cập nhật'}
                   </div>
                 </div>
+              </div>
+
+              <div className="pt-3 border-t border-slate-100">
+                <div className="text-[11px] font-bold uppercase text-[#64748b] mb-1">
+                  Mô tả chi tiết đồ vật
+                </div>
+                <p className="text-sm text-[#3e4947] leading-relaxed whitespace-pre-line">
+                  {post.description || 'Người đăng không nhập thêm mô tả chi tiết.'}
+                </p>
               </div>
             </div>
           </div>

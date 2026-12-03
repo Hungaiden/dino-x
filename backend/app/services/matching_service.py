@@ -17,6 +17,7 @@ from app.ai.matching.scorer import (
     evaluate_route_match,
 )
 from app.ai.ocr.card_parser import extract_card_info_from_post_text
+from app.ai.privacy.card_redactor import resolve_public_crop_url, resolve_public_image_url
 from app.models.category import Category
 from app.models.detected_object import DetectedObject
 from app.models.enums import MatchStatusEnum, PostStatusEnum, PostTypeEnum
@@ -677,17 +678,19 @@ class MatchingService:
         )
         users_map = user_repo.get_by_ids(db, user_ids)
 
+        all_involved_post_ids = list(set(cand_post_ids) | {post.id})
         all_images = (
             db.query(PostImage)
-            .filter(PostImage.post_id.in_(cand_post_ids))
+            .filter(PostImage.post_id.in_(all_involved_post_ids))
             .order_by(PostImage.is_primary.desc(), PostImage.display_order.asc())
             .all()
         )
         images_by_post: dict[uuid.UUID, list[PostImage]] = {}
+        images_by_id: dict[uuid.UUID, PostImage] = {}
         for img in all_images:
             images_by_post.setdefault(img.post_id, []).append(img)
+            images_by_id[img.id] = img
 
-        all_involved_post_ids = list(set(cand_post_ids) | {post.id})
         all_objs_with_emb = (
             db.query(DetectedObject, ObjectEmbedding)
             .outerjoin(ObjectEmbedding, ObjectEmbedding.object_id == DetectedObject.id)
@@ -794,7 +797,7 @@ class MatchingService:
                 cat_name = cat.name_vi or cat.name
 
             cand_images = images_by_post.get(cand_post.id, [])
-            image_urls = [img.original_url for img in cand_images if img.original_url]
+            image_urls = [u for u in (resolve_public_image_url(img) for img in cand_images) if u]
             primary_img_url = image_urls[0] if image_urls else None
 
             cand_author = users_map.get(cand_post.user_id) if cand_post.user_id else None
@@ -878,7 +881,9 @@ class MatchingService:
                             "id": str(src_obj.id),
                             "label": src_obj.label,
                             "confidence": float(src_obj.confidence),
-                            "crop_image_url": src_obj.crop_image_url,
+                            "crop_image_url": resolve_public_crop_url(
+                                src_obj, images_by_id.get(src_obj.image_id)
+                            ),
                         }
                         if src_obj
                         else None
@@ -888,7 +893,9 @@ class MatchingService:
                             "id": str(cand_obj.id),
                             "label": cand_obj.label,
                             "confidence": float(cand_obj.confidence),
-                            "crop_image_url": cand_obj.crop_image_url,
+                            "crop_image_url": resolve_public_crop_url(
+                                cand_obj, images_by_id.get(cand_obj.image_id)
+                            ),
                         }
                         if cand_obj
                         else None

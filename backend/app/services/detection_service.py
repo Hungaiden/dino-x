@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.ai.crop.cropper import crop_image_bbox
 from app.ai.detection.dino_client import dino_client
 from app.ai.detection.prompt_builder import build_detection_prompt
+from app.ai.privacy.card_redactor import resolve_public_crop_url, resolve_public_image_url
 from app.core.database import SessionLocal
 from app.infrastructure.storage.s3 import storage_client
 from app.models.category import Category
@@ -219,24 +220,45 @@ class DetectionService:
                 original_bytes=original_bytes,
             )
 
+            # 8C. [Step 3C - Card Privacy Blur] Redact sensitive card numbers/CVV/expiry/MRZ/QR/Barcode
+            # on a separate public display copy (`image.blurred_url`), keeping `original_url` untouched for AI & Admin.
+            blur_summary: dict[str, Any] = {
+                "status": "no_card",
+                "blurred_url": image.blurred_url,
+                "redacted_regions": 0,
+            }
+            if (
+                ocr_summary.get("processed", 0)
+                + ocr_summary.get("skipped", 0)
+                + ocr_summary.get("empty_skipped", 0)
+            ) > 0:
+                blur_summary = ocr_service.redact_image_safely(
+                    db,
+                    image,
+                    original_bytes=original_bytes,
+                    force_recompute=force_reprocess,
+                )
+
             # 9. [Optional Step 4 - Object Matching] Only run if explicitly requested.
             matching_summary = {"matches_created": 0, "matches_updated": 0}
             if run_matching:
                 matching_summary = matching_service.match_post_safely(db, post.id)
 
             logger.info(
-                "Image %s successfully processed. %d object(s) saved (specific_mode=%s, embedded=%d, ocr=%d).",
+                "Image %s successfully processed. %d object(s) saved (specific_mode=%s, embedded=%d, ocr=%d, blur=%s).",
                 image.id,
                 len(created_objects),
                 is_specific_extracted,
                 embedding_summary.get("embedded", 0),
                 ocr_summary.get("processed", 0),
+                blur_summary.get("status"),
             )
 
             return {
                 "image_id": str(image.id),
                 "status": "completed",
                 "fallback_mode": fallback_mode,
+                "blurred_url": image.blurred_url,
                 "detected_count": len(created_objects),
                 "objects": [
                     {
@@ -244,7 +266,7 @@ class DetectionService:
                         "label": o.label,
                         "confidence": o.confidence,
                         "bbox": o.bbox,
-                        "crop_image_url": o.crop_image_url,
+                        "crop_image_url": resolve_public_crop_url(o, image),
                         "auto_description": o.auto_description,
                         "is_primary": o.is_primary,
                         "has_embedding": has_emb,
@@ -261,6 +283,10 @@ class DetectionService:
                     "skipped": ocr_summary["skipped"],
                     "non_card_skipped": ocr_summary["non_card_skipped"],
                     "failed": ocr_summary["failed"],
+                },
+                "privacy_blur": {
+                    "status": blur_summary.get("status"),
+                    "redacted_regions": blur_summary.get("redacted_regions", 0),
                 },
                 "matching": {
                     "matches_created": matching_summary.get("matches_created", 0),
@@ -410,13 +436,16 @@ class DetectionService:
             )
             embedded_ids = {r[0] for r in emb_records}
 
+        images_by_id = {img.id: img for img in images}
+
         return {
             "post_id": str(post_id),
             "post_title": post.title,
             "images": [
                 {
                     "id": str(img.id),
-                    "original_url": img.original_url,
+                    "original_url": resolve_public_image_url(img),
+                    "is_blurred": bool(img.blurred_url),
                     "processing_status": img.processing_status,
                     "is_primary": img.is_primary,
                 }
@@ -429,7 +458,7 @@ class DetectionService:
                     "label": obj.label,
                     "confidence": obj.confidence,
                     "bbox": obj.bbox,
-                    "crop_image_url": obj.crop_image_url,
+                    "crop_image_url": resolve_public_crop_url(obj, images_by_id.get(obj.image_id)),
                     "auto_description": obj.auto_description,
                     "is_primary": obj.is_primary,
                     "has_embedding": obj.id in embedded_ids,
@@ -514,8 +543,10 @@ class DetectionService:
 
         all_images = db.query(PostImage).filter(PostImage.post_id.in_(post_ids)).all()
         images_by_post: dict[uuid.UUID, list[PostImage]] = {}
+        images_by_id: dict[uuid.UUID, PostImage] = {}
         for img in all_images:
             images_by_post.setdefault(img.post_id, []).append(img)
+            images_by_id[img.id] = img
 
         all_objs = db.query(DetectedObject).filter(DetectedObject.post_id.in_(post_ids)).all()
         objs_by_post: dict[uuid.UUID, list[DetectedObject]] = {}
@@ -589,7 +620,8 @@ class DetectionService:
                     "images": [
                         {
                             "id": str(img.id),
-                            "original_url": img.original_url,
+                            "original_url": resolve_public_image_url(img),
+                            "is_blurred": bool(img.blurred_url),
                             "processing_status": img.processing_status,
                             "is_primary": img.is_primary,
                         }
@@ -602,7 +634,9 @@ class DetectionService:
                             "label": o.label,
                             "confidence": o.confidence,
                             "bbox": o.bbox,
-                            "crop_image_url": o.crop_image_url,
+                            "crop_image_url": resolve_public_crop_url(
+                                o, images_by_id.get(o.image_id)
+                            ),
                             "auto_description": o.auto_description,
                             "is_primary": o.is_primary,
                             "has_embedding": o.id in embedded_ids,

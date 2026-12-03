@@ -877,8 +877,8 @@ def _is_valid_student_code_token(token: str) -> bool:
     cand = _repair_alnum_student_code(token)
     if re.fullmatch(r"0\d{11}", cand):
         return False
-    # Mã số thuần số 7-10 chữ số (VD: 2412920025, 2110456)
-    if re.fullmatch(r"\d{7,10}", cand):
+    # Mã số thuần số 7-12 chữ số (VD: 2110456, 2412920025, 17510201355 - ĐH Kiến trúc/UTH/Y Dược...)
+    if re.fullmatch(r"\d{7,12}", cand):
         return True
     # Mã PTIT / ĐH chữ-số 8-12 ký tự (VD: B23DCAT201, B23DCMR149, B15DCAT072, B21DCCN123)
     if re.fullmatch(r"[A-Z]\d{2}[A-Z]{2,5}\d{3,4}", cand):
