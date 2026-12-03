@@ -54,3 +54,13 @@ class OCRBackfillResponse(BaseModel):
     failed: int
     limit: int
     errors: list[dict[str, str]]
+
+
+class OCRBlurBackfillResponse(BaseModel):
+    total: int
+    blurred: int
+    skipped: int
+    no_sensitive_regions: int
+    failed: int
+    limit: int
+    errors: list[dict[str, str]]

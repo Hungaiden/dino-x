@@ -100,6 +100,28 @@ def test_parse_student_card_alphanumeric_mssv_format():
     assert "buu chinh vien thong" in (info.issuer_org_norm or "")
 
 
+def test_parse_student_card_11_digit_mssv_separate_line():
+    # Tái hiện bài đăng c86ae46b-de49-4bac-9047-dcaa5afad4e9 (ĐH Kiến trúc TP.HCM - UAH: MSSV 11 chữ số '17510201355')
+    lines = [
+        OCRLine("TRƯƠNG ĐAI HOC KIẾN TRUC", 0.86),
+        OCRLine("THANHPHOHOCHIMINH", 0.82),
+        OCRLine("UAH", 0.81),
+        OCRLine("THẻ SINH VIÊN", 0.88),
+        OCRLine("Họ và tên: TRẦN NGHIÊM PHƯƠNG VI", 0.89),
+        OCRLine("Ngày sinh:", 0.91),
+        OCRLine("MSSV:", 0.75),
+        OCRLine("17510201355", 0.9987),
+        OCRLine("Lớp: KT17/A3 Khoa: 2017 - 2022", 0.87),
+    ]
+
+    info = parse_card_ocr_lines(lines, post_title="Tôi nhặt được thẻ sinh viên")
+
+    assert info.card_type == "student_card"
+    assert info.holder_name == "TRẦN NGHIÊM PHƯƠNG VI"
+    assert info.card_number_masked == "17510201355"
+    assert info.card_number_last4 == "1355"
+
+
 def test_parse_bank_card_enforces_pci_masking_and_extracts_bank_and_holder():
     lines = [
         OCRLine("Vietcombank", 0.97),
