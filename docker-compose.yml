@@ -95,7 +95,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    image: timlai-backend:latest
+    image: timlai-worker:latest
     container_name: timlai_worker
     command: ["python", "-m", "app.infrastructure.queue.worker"]
     env_file:
