@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import {
   AUTH_TOKEN_KEY,
+  AUTH_UNAUTHORIZED_EVENT,
   getCurrentUser,
   loginUser,
   registerUser,
@@ -35,6 +36,28 @@ export const AuthProvider = ({ children }) => {
 
   useEffect(() => {
     refreshMe();
+  }, [refreshMe]);
+
+  useEffect(() => {
+    const handleUnauthorized = () => {
+      setUser(null);
+      setLoading(false);
+    };
+    const handleStorage = (event) => {
+      if (event.key === AUTH_TOKEN_KEY) {
+        if (!event.newValue) {
+          setUser(null);
+        } else {
+          refreshMe();
+        }
+      }
+    };
+    window.addEventListener(AUTH_UNAUTHORIZED_EVENT, handleUnauthorized);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener(AUTH_UNAUTHORIZED_EVENT, handleUnauthorized);
+      window.removeEventListener('storage', handleStorage);
+    };
   }, [refreshMe]);
 
   const login = useCallback(async (email, password) => {

@@ -7,6 +7,7 @@ import {
   Calendar,
   CheckCircle2,
   Copy,
+  CreditCard,
   Flag,
   Loader2,
   Lock,
@@ -23,6 +24,7 @@ import {
 } from 'lucide-react';
 import {
   confirmMatch,
+  extractApiErrorMessage,
   getPostDetail,
   getPostMatches,
   rejectMatch,
@@ -33,6 +35,7 @@ import {
 } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import {
+  CARD_TYPE_LABELS,
   OCR_STATUS_LABELS,
   POST_STATUS_LABELS,
   REPORT_REASON_LABELS,
@@ -45,14 +48,21 @@ import { setupVietnamMapLayers } from '../utils/leafletVietnamMap';
 
 const MiniRouteMap = ({ post }) => {
   const mapRef = useRef(null);
+  const postId = post?.id;
+  const postType = post?.post_type;
+  const lat = post?.latitude;
+  const lng = post?.longitude;
+  const radius = Number(post?.radius_meters || 300);
+  const routeKey = JSON.stringify(post?.route_points || []);
 
   useEffect(() => {
-    if (!mapRef.current || !post) return undefined;
+    if (!mapRef.current || !postId) return undefined;
+    const parsedRoute = JSON.parse(routeKey);
     const pts =
-      Array.isArray(post.route_points) && post.route_points.length > 0
-        ? post.route_points
-        : post.latitude != null && post.longitude != null
-          ? [{ order: 1, latitude: post.latitude, longitude: post.longitude }]
+      Array.isArray(parsedRoute) && parsedRoute.length > 0
+        ? parsedRoute
+        : lat != null && lng != null
+          ? [{ order: 1, latitude: lat, longitude: lng }]
           : [];
     if (pts.length === 0) return undefined;
 
@@ -63,18 +73,18 @@ const MiniRouteMap = ({ post }) => {
     });
     setupVietnamMapLayers(map);
 
-    const color = post.post_type === 'found' ? '#0f766e' : '#dc2626';
+    const color = postType === 'found' ? '#0f766e' : '#dc2626';
     const latlngs = pts.map((p) => [p.latitude, p.longitude]);
 
-    if (latlngs.length === 1) {
+    if (latlngs.length === 1 && postType === 'lost') {
       L.circle(latlngs[0], {
-        radius: Number(post.radius_meters || 300),
+        radius,
         color,
         fillColor: color,
         fillOpacity: 0.14,
         weight: 2,
       }).addTo(map);
-    } else {
+    } else if (latlngs.length > 1) {
       L.polyline(latlngs, { color, weight: 4, dashArray: '8, 6' }).addTo(map);
     }
 
@@ -98,7 +108,7 @@ const MiniRouteMap = ({ post }) => {
     return () => {
       map.remove();
     };
-  }, [post]);
+  }, [postId, postType, lat, lng, radius, routeKey]);
 
   return <div ref={mapRef} className="w-full h-64 rounded-2xl overflow-hidden border border-slate-200" />;
 };
@@ -137,7 +147,8 @@ const PostDetailPage = () => {
   const [matchingBusy, setMatchingBusy] = useState(false);
   const [retryingAi, setRetryingAi] = useState(false);
   const [error, setError] = useState('');
-  const pollAttemptsRef = useRef(0);
+  const [pollTimedOut, setPollTimedOut] = useState(false);
+  const activePostIdRef = useRef(postId);
 
   // Confirmation modal/note state
   const [confirmTarget, setConfirmTarget] = useState(null);
@@ -175,31 +186,43 @@ const PostDetailPage = () => {
 
   const loadAll = useCallback(async () => {
     if (authLoading) return;
+    activePostIdRef.current = postId;
     setLoading(true);
     setError('');
+    setActiveImage(0);
     setShowAllMatches(false);
-    pollAttemptsRef.current = 0;
+    setFeedback('');
+    setConfirmTarget(null);
+    setReportOpen(false);
+    setPollTimedOut(false);
     try {
       const detailData = await getPostDetail(postId);
+      if (activePostIdRef.current !== postId) return;
       setPost(detailData);
       await fetchMatchesForPost(detailData);
     } catch {
-      setError('Không tìm thấy bài đăng hoặc bài đăng đã bị xóa.');
+      if (activePostIdRef.current === postId) {
+        setError('Không tìm thấy bài đăng hoặc bài đăng đã bị xóa.');
+      }
     } finally {
-      setLoading(false);
+      if (activePostIdRef.current === postId) {
+        setLoading(false);
+      }
     }
   }, [postId, authLoading, fetchMatchesForPost]);
 
   const refreshSilently = useCallback(async () => {
     try {
       const detailData = await getPostDetail(postId);
+      if (activePostIdRef.current !== postId) return null;
       setPost(detailData);
       const aiStatus = detailData?.ai_processing_status || 'completed';
       if (aiStatus === 'completed') {
         await fetchMatchesForPost(detailData);
       }
+      return aiStatus;
     } catch {
-      // Ignore transient background polling errors
+      return null;
     }
   }, [postId, fetchMatchesForPost]);
 
@@ -212,32 +235,45 @@ const PostDetailPage = () => {
 
   useEffect(() => {
     if (!isAiRunning) {
-      pollAttemptsRef.current = 0;
       return undefined;
     }
 
-    const timer = window.setInterval(() => {
-      pollAttemptsRef.current += 1;
-      if (pollAttemptsRef.current > 60) {
-        window.clearInterval(timer);
+    let cancelled = false;
+    let attempts = 0;
+    let timerId = null;
+
+    const tick = async () => {
+      attempts += 1;
+      if (attempts > 60) {
+        if (!cancelled) setPollTimedOut(true);
         return;
       }
-      refreshSilently();
-    }, 2500);
+      const nextStatus = await refreshSilently();
+      if (cancelled) return;
+      if (nextStatus === 'completed' || nextStatus === 'failed') {
+        return;
+      }
+      timerId = window.setTimeout(tick, 2500);
+    };
 
-    return () => window.clearInterval(timer);
-  }, [isAiRunning, refreshSilently]);
+    timerId = window.setTimeout(tick, 2500);
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [isAiRunning, postId, refreshSilently]);
 
   const handleRetryAiPipeline = async () => {
     setRetryingAi(true);
     setFeedback('');
+    setPollTimedOut(false);
     try {
       await triggerPostDetection(postId, { runAsync: true, forceReprocess: true });
-      pollAttemptsRef.current = 0;
       setPost((prev) => (prev ? { ...prev, ai_processing_status: 'pending' } : prev));
       setFeedback('Đã đưa bài đăng vào hàng đợi xử lý AI lại.');
     } catch (err) {
-      setFeedback(err?.response?.data?.detail || 'Không thể khởi động lại phân tích AI.');
+      setFeedback(extractApiErrorMessage(err, 'Không thể khởi động lại phân tích AI.'));
     } finally {
       setRetryingAi(false);
     }
@@ -255,7 +291,7 @@ const PostDetailPage = () => {
       setMatches(matchData.items || []);
       setFeedback('Đã cập nhật danh sách gợi ý khớp bằng AI.');
     } catch (err) {
-      setFeedback(err?.response?.data?.detail || 'Không thể chạy quét khớp lúc này.');
+      setFeedback(extractApiErrorMessage(err, 'Không thể chạy quét khớp lúc này.'));
     } finally {
       setMatchingBusy(false);
     }
@@ -272,7 +308,7 @@ const PostDetailPage = () => {
       );
       await loadAll();
     } catch (err) {
-      setFeedback(err?.response?.data?.detail || 'Không thể xác nhận yêu cầu nhận đồ.');
+      setFeedback(extractApiErrorMessage(err, 'Không thể xác nhận yêu cầu nhận đồ.'));
     } finally {
       setActionBusyId(null);
     }
@@ -293,7 +329,7 @@ const PostDetailPage = () => {
       );
       await loadAll();
     } catch (err) {
-      setFeedback(err?.response?.data?.detail || 'Không thể gửi xác nhận khớp.');
+      setFeedback(extractApiErrorMessage(err, 'Không thể gửi xác nhận khớp.'));
     } finally {
       setActionBusyId(null);
     }
@@ -306,7 +342,7 @@ const PostDetailPage = () => {
       setFeedback('Đã từ chối gợi ý ghép cặp này.');
       await loadAll();
     } catch (err) {
-      setFeedback(err?.response?.data?.detail || 'Không thể từ chối gợi ý.');
+      setFeedback(extractApiErrorMessage(err, 'Không thể từ chối gợi ý.'));
     } finally {
       setActionBusyId(null);
     }
@@ -319,7 +355,7 @@ const PostDetailPage = () => {
       setFeedback('Chúc mừng! Đã hoàn tất bàn giao đồ và đóng cả hai bài đăng sang trạng thái Đã trao trả.');
       await loadAll();
     } catch (err) {
-      setFeedback(err?.response?.data?.detail || 'Không thể hoàn tất bàn giao.');
+      setFeedback(extractApiErrorMessage(err, 'Không thể hoàn tất bàn giao.'));
     } finally {
       setActionBusyId(null);
     }
@@ -338,7 +374,7 @@ const PostDetailPage = () => {
       setReportDetails('');
       setFeedback('Đã gửi báo cáo vi phạm cho Quản trị viên kiểm duyệt. Cảm ơn bạn!');
     } catch (err) {
-      setFeedback(err?.response?.data?.detail || 'Không thể gửi báo cáo vi phạm.');
+      setFeedback(extractApiErrorMessage(err, 'Không thể gửi báo cáo vi phạm.'));
     } finally {
       setReportBusy(false);
     }
@@ -388,6 +424,15 @@ const PostDetailPage = () => {
     const myId = String(user.id);
     return myId === String(post.user_id) || myId === String(item.candidate_post?.author?.id);
   };
+  const canConfirmMatch = (item) => {
+    if (!isAuthenticated || !user) return false;
+    const myId = String(user.id);
+    const ownsEitherSide =
+      myId === String(post.user_id) || myId === String(item.candidate_post?.author?.id);
+    if (ownsEitherSide) return true;
+    // Admin không phải chủ bài chỉ được xác nhận thay khi 1 trong 2 bài không có chủ sở hữu
+    return Boolean(isAdmin && (!post.user_id || !item.candidate_post?.author?.id));
+  };
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
@@ -423,21 +468,29 @@ const PostDetailPage = () => {
       {isAiRunning && (
         <div className="px-4 py-3.5 rounded-2xl bg-sky-50 border border-sky-200 text-sm text-sky-900 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <Loader2 size={18} className="animate-spin text-sky-600 shrink-0" />
+            {pollTimedOut ? (
+              <AlertTriangle size={18} className="text-amber-600 shrink-0" />
+            ) : (
+              <Loader2 size={18} className="animate-spin text-sky-600 shrink-0" />
+            )}
             <div>
               <div className="font-bold">
-                {aiProcessingStatus === 'pending'
-                  ? 'Bài đăng đang trong hàng đợi xử lý AI...'
-                  : 'AI Worker đang nhận diện vật thể, trích xuất OCR và tìm gợi ý khớp...'}
+                {pollTimedOut
+                  ? 'Quá trình xử lý AI đang mất nhiều thời gian hơn dự kiến.'
+                  : aiProcessingStatus === 'pending'
+                    ? 'Bài đăng đang trong hàng đợi xử lý AI...'
+                    : 'AI Worker đang nhận diện vật thể, trích xuất OCR và tìm gợi ý khớp...'}
               </div>
               <div className="text-xs text-sky-700">
-                Kết quả sẽ tự động cập nhật sau vài giây, bạn không cần tải lại trang.
+                {pollTimedOut
+                  ? 'Bạn có thể bấm “Kiểm tra ngay” để cập nhật lại kết quả mới nhất.'
+                  : 'Kết quả sẽ tự động cập nhật sau vài giây, bạn không cần tải lại trang.'}
               </div>
             </div>
           </div>
           <button
             type="button"
-            onClick={refreshSilently}
+            onClick={pollTimedOut ? loadAll : refreshSilently}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-sky-200 text-xs font-bold text-sky-800 hover:bg-sky-100 cursor-pointer"
           >
             <RefreshCw size={13} /> Kiểm tra ngay
@@ -514,14 +567,59 @@ const PostDetailPage = () => {
             )}
           </div>
 
+          {/* Masked Card OCR Info (when present) */}
+          {Array.isArray(post.card_ocr_results) && post.card_ocr_results.length > 0 && (
+            <div className="bg-white rounded-3xl border border-slate-200 p-6 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-base font-extrabold text-[#0d1c2e] flex items-center gap-2">
+                  <CreditCard size={18} className="text-[#0f766e]" />
+                  Thông tin giấy tờ / thẻ nhận diện bởi AI (đã bảo vệ PII)
+                </h2>
+                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[#f0fdfa] text-[#0f766e] border border-[#99f6e4]">
+                  Tự động che số nhạy cảm
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {post.card_ocr_results.map((ocr) => (
+                  <div
+                    key={ocr.id}
+                    className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 text-xs space-y-1.5"
+                  >
+                    <div className="font-extrabold text-[#0f766e]">
+                      {CARD_TYPE_LABELS[ocr.card_type] || ocr.card_type || 'Thẻ / Giấy tờ'}
+                    </div>
+                    {ocr.holder_name && (
+                      <div className="text-[#0d1c2e]">
+                        <span className="text-[#64748b]">Chủ thẻ:</span>{' '}
+                        <strong>{ocr.holder_name}</strong>
+                      </div>
+                    )}
+                    {ocr.card_number_masked && (
+                      <div className="text-[#0d1c2e]">
+                        <span className="text-[#64748b]">Mã / Số thẻ:</span>{' '}
+                        <strong className="font-mono">{ocr.card_number_masked}</strong>
+                      </div>
+                    )}
+                    {ocr.issuer_org && (
+                      <div className="text-[#0d1c2e]">
+                        <span className="text-[#64748b]">Đơn vị cấp:</span>{' '}
+                        <strong>{ocr.issuer_org}</strong>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Interactive Route Map */}
           {hasGeo && (
             <div className="bg-white rounded-3xl border border-slate-200 p-6 space-y-3">
               <div className="flex items-center justify-between">
                 <h2 className="text-base font-extrabold text-[#0d1c2e] flex items-center gap-2">
                   <Route size={18} className="text-[#0f766e]" />
-                  Vị trí &amp; Lộ trình ({post.route_points?.length || 1} điểm • Bán kính{' '}
-                  {Math.round(post.radius_meters || 300)}m)
+                  Vị trí &amp; Lộ trình ({post.route_points?.length || 1} điểm
+                  {isLost ? ` • Bán kính ${Math.round(post.radius_meters || 300)}m` : ''})
                 </h2>
                 <Link
                   to={`/map?postId=${post.id}`}
@@ -663,7 +761,7 @@ const PostDetailPage = () => {
                     SĐT và Email của bạn đang được <strong>ẩn với người lạ</strong> để chống nhận
                     vơ. Yêu cầu nhận đồ từ chủ nhân (kèm đặc điểm xác minh) sẽ hiển thị ngay{' '}
                     <strong>bên dưới bài viết này</strong> và tại mục{' '}
-                    <Link to="/my-posts" className="font-bold text-[#0f766e] underline">
+                    <Link to="/my-posts?tab=matches" className="font-bold text-[#0f766e] underline">
                       Yêu cầu nhận / trả
                     </Link>{' '}
                     để bạn đối chiếu và duyệt.
@@ -727,11 +825,15 @@ const PostDetailPage = () => {
             <button
               type="button"
               onClick={handleRunMatching}
-              disabled={matchingBusy}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#f0fdfa] hover:bg-[#ccfbf1] border border-[#99f6e4] text-[#0f766e] text-xs font-bold transition-colors cursor-pointer"
+              disabled={matchingBusy || isAiRunning}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#f0fdfa] hover:bg-[#ccfbf1] disabled:opacity-50 border border-[#99f6e4] text-[#0f766e] text-xs font-bold transition-colors cursor-pointer"
             >
               <RefreshCw size={14} className={matchingBusy ? 'animate-spin' : ''} />
-              {matchingBusy ? 'Đang quét AI...' : 'Quét lại gợi ý khớp'}
+              {isAiRunning
+                ? 'Đang chờ AI xử lý ảnh...'
+                : matchingBusy
+                  ? 'Đang quét AI...'
+                  : 'Quét lại gợi ý khớp'}
             </button>
           )}
         </div>
@@ -921,7 +1023,7 @@ const PostDetailPage = () => {
                             <span className="flex-1 py-2 px-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold text-center">
                               Bạn đã xác nhận • Đang chờ đối phương xác nhận
                             </span>
-                          ) : (
+                          ) : canConfirmMatch(item) ? (
                             <button
                               type="button"
                               disabled={actionBusyId === item.match_id}
@@ -937,6 +1039,10 @@ const PostDetailPage = () => {
                                 ? 'Xác nhận đúng chủ — Mở khóa liên hệ'
                                 : 'Đây là đồ của tôi — Gửi xác minh'}
                             </button>
+                          ) : (
+                            <span className="flex-1 py-2 px-3 rounded-xl bg-slate-100 text-[#475569] text-xs font-semibold text-center">
+                              Chế độ xem quản trị (chờ hai chủ bài tự xác nhận)
+                            </span>
                           )
                         ) : (
                           <button

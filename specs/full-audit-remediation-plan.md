@@ -2,7 +2,7 @@
 
 - **Ngày tạo:** 2026-12-04
 - **Phạm vi (Scope):** `fullstack` (`backend`, `frontend`, `ai-services`, `docker`, `infra`)
-- **Trạng thái:** `implementing` (Đợt 0–3: `verified`, Đợt 4: `implementing`, Đợt 5–6: `pending`)
+- **Trạng thái:** `implementing` (Đợt 0–4: `verified`, Đợt 5–6: `pending`)
 
 ---
 
@@ -33,7 +33,7 @@ Tài liệu này là hồ sơ duy nhất theo dõi toàn bộ lỗi đã phát h
 
 ---
 
-### Đợt 1 — Vá Bảo Mật & Rò Rỉ PII (`verified`)
+### Đợt 1 — Vá Bảo Mật & Rò Rỉ PII (`verified` — Commit `5fe9b13`)
 
 | # | Mức độ | Lỗi phát hiện | Cách đã sửa | Trạng thái |
 | :- | :--- | :--- | :--- | :--- |
@@ -49,7 +49,7 @@ Tài liệu này là hồ sơ duy nhất theo dõi toàn bộ lỗi đã phát h
 
 ---
 
-### Đợt 2 — Ổn Định AI Pipeline & Redis RQ Worker (`verified`)
+### Đợt 2 — Ổn Định AI Pipeline & Redis RQ Worker (`verified` — Commit `ec086ed`)
 
 | # | Mức độ | Lỗi phát hiện | Cách đã sửa | Trạng thái |
 | :- | :--- | :--- | :--- | :--- |
@@ -63,7 +63,7 @@ Tài liệu này là hồ sơ duy nhất theo dõi toàn bộ lỗi đã phát h
 
 ---
 
-### Đợt 3 — Logic Nghiệp Vụ Backend, Hợp Đồng API & DB Migration (`verified`)
+### Đợt 3 — Logic Nghiệp Vụ Backend, Hợp Đồng API & DB Migration (`verified` — Commit `030b506`)
 
 | # | Mức độ | Lỗi phát hiện | Cách đã sửa | Trạng thái |
 | :- | :--- | :--- | :--- | :--- |
@@ -76,14 +76,16 @@ Tài liệu này là hồ sơ duy nhất theo dõi toàn bộ lỗi đã phát h
 
 ---
 
-### Đợt 4 — Sửa Lỗi Crash & Tích Hợp API Frontend (`pending`)
+### Đợt 4 — Sửa Lỗi Crash & Tích Hợp API Frontend (`verified`)
 
-- [ ] **4.1 `[Nghiêm trọng]`** Helper `extractApiErrorMessage(err, fallback)` xử lý mảng 422 FastAPI trên mọi trang + thêm `ErrorBoundary` ở `App.jsx`.
-- [ ] **4.2 `[Cao]`** Thêm Axios 401 response interceptor + đồng bộ đăng xuất giữa các tab (`storage` event); xóa file trùng `src/api.js`.
-- [ ] **4.3 `[Cao]`** Sửa `MyPostsPage`: gửi `phone: profilePhone.trim()` để xóa được SĐT; chống double-click bằng per-item busy; đọc `?tab=matches`; sửa badge pending; ẩn nút mở lại với bài `closed`; thêm phân trang.
-- [ ] **4.4 `[Cao]`** Sửa `PostDetailPage`: `MiniRouteMap` không re-init mỗi 2.5s; reset `activeImage`/modal khi đổi `postId`; polling bằng `setTimeout` tuần tự + timeout UI; disable nút quét lại khi AI đang chạy; ẩn Confirm với Admin không phải chủ bài; **hiển thị khối thông tin Card OCR**.
-- [ ] **4.5 `[Cao]`** Sửa trang Admin (`AdminOverviewPage`, `AdminPostsReportsPage`, `AdminUsersCategoriesPage`): hết treo spinner khi lỗi API, sửa biểu đồ tràn 100%, thêm phân trang, empty-state, link xem bài trong drawer, ẩn nút duyệt ở report đã xử lý, chặn Admin tự khóa/hạ quyền mình + modal xác nhận.
-- [ ] **4.6 `[Cao]`** Sửa `CreatePostPage`, `MapPicker`, `MapRoutePage`: bỏ fetch thừa `/categories`, `revokeObjectURL`, reset input file, race condition geocode, GPS không xóa lộ trình, debounce search 300ms, sửa `initialPostId` snap-back & vẽ đủ tuyến đối lập.
+| # | Mức độ | Lỗi phát hiện | Cách đã sửa | Trạng thái |
+| :- | :--- | :--- | :--- | :--- |
+| 4.1 | Nghiêm trọng | React crash trắng trang khi hiển thị lỗi 422 FastAPI (`detail` là mảng object `{loc, msg, type}`) và không có ErrorBoundary toàn ứng dụng. | Thêm helper `extractApiErrorMessage(err, fallback)` trong `frontend/src/api/client.js`, áp dụng trên toàn bộ trang FE; tạo `frontend/src/components/ErrorBoundary.jsx` bọc `App.jsx`. | ✅ Đã sửa |
+| 4.2 | Cao | Thiếu interceptor xử lý 401 khi token hết hạn/bị thu hồi, không đồng bộ đăng xuất giữa các tab, còn file trùng `src/api.js`. | Thêm `AUTH_UNAUTHORIZED_EVENT` + Axios 401 response interceptor trong `src/api/client.js`; lắng nghe `AUTH_UNAUTHORIZED_EVENT` & `storage` event trong `AuthContext.jsx`; xóa `src/api.js` và đổi import `MapPicker.jsx` sang `../api/client`; xử lý `redirectTo` an toàn & redirect user đã đăng nhập tại `LoginPage`/`RegisterPage`. | ✅ Đã sửa |
+| 4.3 | Cao | `MyPostsPage` gửi `phone: undefined` nên không xóa được SĐT; double-click gây lỗi 409; không đọc `?tab=matches`; sai badge pending; hiện nút mở lại cho bài `closed`; thiếu phân trang & báo lỗi tải. | Sửa gửi `phone: profilePhone.trim()`; thêm `actionBusyId` theo từng bài/match; đồng bộ `?tab=` với `useSearchParams`; tính `pendingIncomingCount` chuẩn; đổi bài `closed` sang badge `"Đã bị đóng / ẩn"`; thêm phân trang (`POSTS_PAGE_SIZE=20`), `authLoading` spinner và banner `loadError`. | ✅ Đã sửa |
+| 4.4 | Cao | `PostDetailPage`: `MiniRouteMap` re-init mỗi 2.5s do phụ thuộc object `post`; không reset state khi đổi `postId`; polling bằng `setInterval` chồng request; không disable nút quét lại; Admin không phải chủ bài thấy nút Confirm gây 403; chưa hiển thị dữ liệu `card_ocr_results`. | Ổn định deps của `MiniRouteMap` & chỉ vẽ vòng bán kính cho bài `lost`; reset `activeImage`/modal theo `postId`; đổi polling sang `setTimeout` tuần tự + `pollTimedOut` banner; disable nút quét lại khi AI đang chạy; kiểm tra `canConfirmMatch` ẩn nút 403 với non-owner Admin; hiển thị khối thông tin `card_ocr_results` đã che; dẫn link `/my-posts?tab=matches`. | ✅ Đã sửa |
+| 4.5 | Cao | Các trang Admin treo spinner vô hạn khi lỗi API (`AdminOverviewPage`), cột stacked chart tràn >100%, thiếu debounce/phân trang/empty-state/chọn tất cả, drawer report không có link bài & vẫn hiện nút duyệt cho report đã xử lý, Admin tự khóa/hạ quyền chính mình được. | Thêm `error` state + nút thử lại; chuẩn hóa chiều cao stacked chart; thêm debounce 300ms, chỉ fetch tab đang mở, phân trang 25 dòng, Select-All, empty-state; thêm link tới bài & ẩn nút duyệt khi `status !== 'pending'`; dùng `useAuth()` khóa nút tự hạ quyền/tự khóa + `window.confirm`, `actionBusy`/`actionBusyId`, `try/catch` xuất CSV. | ✅ Đã sửa |
+| 4.6 | Cao | `CreatePostPage` gọi thừa `/categories` khi đổi danh mục, rò rỉ blob URL preview, không chọn lại được cùng file, còn `ocrResult` cũ; `MapPicker` race condition geocode & nút GPS xóa mất lộ trình; `MapRoutePage` không debounce, `initialPostId` tự snap-back, thiếu stale-response guard & thiếu vẽ full tuyến đối lập. | Fetch `/categories` 1 lần, `URL.revokeObjectURL` trong cleanup, reset `e.target.value = ''`, xóa `ocrResult` khi đổi ảnh/danh mục; hủy geocode cũ theo request id & giữ waypoints khi bấm GPS ở chế độ `route`; thêm debounce 300ms, `initialAppliedRef`, stale guard `cancelled`, banner `mapError` + Retry và vẽ đầy đủ `route_points` đối lập ở `MapRoutePage`. | ✅ Đã sửa |
 
 ---
 
@@ -130,9 +132,15 @@ ruff check app/ tests/ ocr_service/ gdino_service/ -> All checks passed!
 pytest -q tests/ -> 142 passed, 2 warnings in 8.71s (gồm 8 test mới trong tests/test_ai_pipeline_phase2.py)
 ```
 
-### Đợt 3 (2026-12-04)
+### Đợt 3 (2026-12-04 — Commit `030b506`)
 ```text
 alembic upgrade head -> Running upgrade d67750630f27 -> f4dc9972233e (exit 0)
 ruff check app/ tests/ ocr_service/ gdino_service/ -> All checks passed!
 pytest -q tests/ -> 151 passed, 2 warnings in 8.59s (gồm 9 test mới trong tests/test_business_logic_phase3.py)
+```
+
+### Đợt 4 (2026-12-04)
+```text
+frontend npm run lint -> 0 errors, 13 warnings (sẽ dọn sạch về 0 ở Đợt 5)
+frontend npm run build -> built cleanly (452ms)
 ```

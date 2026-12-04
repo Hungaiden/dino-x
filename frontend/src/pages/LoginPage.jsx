@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -12,19 +12,30 @@ import {
   Search,
   ShieldCheck,
 } from 'lucide-react';
+import { extractApiErrorMessage } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 
 const LoginPage = () => {
-  const { login } = useAuth();
+  const { login, isAuthenticated, isAdmin, loading: authLoading } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
-  const redirectTo = location.state?.from || '/';
+  const rawRedirect = location.state?.from;
+  const redirectTo =
+    typeof rawRedirect === 'string' && rawRedirect.startsWith('/') && !rawRedirect.startsWith('//')
+      ? rawRedirect
+      : '/';
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (!authLoading && isAuthenticated) {
+      navigate(isAdmin && redirectTo === '/' ? '/admin' : redirectTo, { replace: true });
+    }
+  }, [authLoading, isAuthenticated, isAdmin, redirectTo, navigate]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -33,12 +44,12 @@ const LoginPage = () => {
     try {
       const user = await login(email.trim(), password);
       if (user?.role === 'admin' && redirectTo === '/') {
-        navigate('/admin');
+        navigate('/admin', { replace: true });
       } else {
-        navigate(redirectTo);
+        navigate(redirectTo, { replace: true });
       }
     } catch (err) {
-      setError(err?.response?.data?.detail || 'Email hoặc mật khẩu không chính xác.');
+      setError(extractApiErrorMessage(err, 'Email hoặc mật khẩu không chính xác.'));
     } finally {
       setSubmitting(false);
     }

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   Bell,
@@ -23,6 +23,7 @@ import {
   changePassword,
   confirmMatch,
   deletePost,
+  extractApiErrorMessage,
   getMyMatches,
   listMyPosts,
   rejectMatch,
@@ -38,17 +39,26 @@ import {
   formatShortCode,
 } from '../utils/formatters';
 
+const POSTS_PAGE_SIZE = 20;
+
 const MyPostsPage = () => {
   const { user, isAuthenticated, loading: authLoading, updateProfile } = useAuth();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialTab = searchParams.get('tab');
+  const validTab = ['posts', 'matches', 'profile'].includes(initialTab) ? initialTab : 'posts';
 
-  const [activeSection, setActiveSection] = useState('posts'); // 'posts' | 'matches' | 'profile'
+  const [activeSection, setActiveSection] = useState(validTab); // 'posts' | 'matches' | 'profile'
   const [myPosts, setMyPosts] = useState([]);
+  const [myPostsTotal, setMyPostsTotal] = useState(0);
+  const [postsPage, setPostsPage] = useState(1);
   const [myMatches, setMyMatches] = useState([]);
   const [claimRoleTab, setClaimRoleTab] = useState('found'); // 'found' (người mất xin nhận) | 'lost' (đồ tôi đã gửi xác minh)
   const [matchStatusFilter, setMatchStatusFilter] = useState('all');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [notice, setNotice] = useState('');
+  const [actionBusyId, setActionBusyId] = useState(null);
 
   // Edit post modal
   const [editingPost, setEditingPost] = useState(null);
@@ -77,26 +87,46 @@ const MyPostsPage = () => {
   const loadWorkspace = useCallback(async () => {
     if (!isAuthenticated) return;
     setLoading(true);
+    setLoadError('');
     try {
       const [postsRes, matchesRes] = await Promise.all([
-        listMyPosts({ limit: 50 }),
-        getMyMatches({ limit: 50 }),
+        listMyPosts({
+          skip: (postsPage - 1) * POSTS_PAGE_SIZE,
+          limit: POSTS_PAGE_SIZE,
+        }),
+        getMyMatches({ limit: 100 }),
       ]);
       setMyPosts(postsRes.items || []);
+      setMyPostsTotal(postsRes.total || 0);
       setMyMatches(matchesRes.items || []);
-    } catch {
+    } catch (err) {
+      setLoadError(extractApiErrorMessage(err, 'Không thể tải dữ liệu cá nhân. Vui lòng thử lại.'));
       setMyPosts([]);
       setMyMatches([]);
     } finally {
       setLoading(false);
     }
-  }, [isAuthenticated]);
+  }, [isAuthenticated, postsPage]);
 
   useEffect(() => {
     if (isAuthenticated) loadWorkspace();
   }, [isAuthenticated, loadWorkspace]);
 
-  if (!authLoading && !isAuthenticated) {
+  const switchSection = (sec) => {
+    setActiveSection(sec);
+    setSearchParams(sec === 'posts' ? {} : { tab: sec }, { replace: true });
+  };
+
+  if (authLoading) {
+    return (
+      <div className="py-24 flex flex-col items-center justify-center gap-3 text-[#64748b]">
+        <Loader2 size={28} className="animate-spin text-[#0f766e]" />
+        <span className="text-sm font-medium">Đang tải thông tin tài khoản...</span>
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
     return (
       <div className="max-w-lg mx-auto px-4 py-16 text-center">
         <div className="bg-white rounded-3xl border border-slate-200 p-8 shadow-sm space-y-4">
@@ -133,35 +163,42 @@ const MyPostsPage = () => {
       setNotice('Đã cập nhật nội dung bài đăng.');
       await loadWorkspace();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Lỗi khi cập nhật bài đăng.');
+      setNotice(extractApiErrorMessage(err, 'Lỗi khi cập nhật bài đăng.'));
     } finally {
       setBusy(false);
     }
   };
 
   const handleChangePostStatus = async (postId, status) => {
+    setActionBusyId(postId);
     try {
       await updatePostStatus(postId, status);
       setNotice(`Đã đổi trạng thái bài đăng sang: ${POST_STATUS_LABELS[status]}`);
       await loadWorkspace();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể cập nhật trạng thái.');
+      setNotice(extractApiErrorMessage(err, 'Không thể cập nhật trạng thái.'));
+    } finally {
+      setActionBusyId(null);
     }
   };
 
   const handleDeletePost = async (postId) => {
     if (!window.confirm('Bạn chắc chắn muốn xóa bài đăng này và toàn bộ ảnh liên quan?')) return;
+    setActionBusyId(postId);
     try {
       await deletePost(postId);
       setNotice('Đã xóa bài đăng thành công.');
       await loadWorkspace();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể xóa bài đăng.');
+      setNotice(extractApiErrorMessage(err, 'Không thể xóa bài đăng.'));
+    } finally {
+      setActionBusyId(null);
     }
   };
 
   const handleDirectApproveClaim = async (matchId) => {
     setBusy(true);
+    setActionBusyId(matchId);
     try {
       const res = await confirmMatch(matchId, null);
       setNotice(
@@ -171,9 +208,10 @@ const MyPostsPage = () => {
       );
       await loadWorkspace();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể xác nhận yêu cầu nhận đồ.');
+      setNotice(extractApiErrorMessage(err, 'Không thể xác nhận yêu cầu nhận đồ.'));
     } finally {
       setBusy(false);
+      setActionBusyId(null);
     }
   };
 
@@ -192,29 +230,35 @@ const MyPostsPage = () => {
       );
       await loadWorkspace();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể xác nhận.');
+      setNotice(extractApiErrorMessage(err, 'Không thể xác nhận.'));
     } finally {
       setBusy(false);
     }
   };
 
   const handleRejectMatch = async (matchId) => {
+    setActionBusyId(matchId);
     try {
       await rejectMatch(matchId);
       setNotice('Đã từ chối gợi ý khớp này.');
       await loadWorkspace();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể từ chối.');
+      setNotice(extractApiErrorMessage(err, 'Không thể từ chối.'));
+    } finally {
+      setActionBusyId(null);
     }
   };
 
   const handleResolveMatch = async (matchId) => {
+    setActionBusyId(matchId);
     try {
       await resolveMatch(matchId);
       setNotice('Đã xác nhận bàn giao đồ xong! Cả 2 bài đăng đã chuyển sang Đã trao trả.');
       await loadWorkspace();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể hoàn tất bàn giao.');
+      setNotice(extractApiErrorMessage(err, 'Không thể hoàn tất bàn giao.'));
+    } finally {
+      setActionBusyId(null);
     }
   };
 
@@ -222,10 +266,10 @@ const MyPostsPage = () => {
     e.preventDefault();
     setBusy(true);
     try {
-      await updateProfile({ full_name: profileName.trim(), phone: profilePhone.trim() || null });
+      await updateProfile({ full_name: profileName.trim(), phone: profilePhone.trim() });
       setNotice('Đã cập nhật hồ sơ cá nhân.');
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể cập nhật hồ sơ.');
+      setNotice(extractApiErrorMessage(err, 'Không thể cập nhật hồ sơ.'));
     } finally {
       setBusy(false);
     }
@@ -238,9 +282,9 @@ const MyPostsPage = () => {
       await changePassword({ current_password: currPw, new_password: newPw });
       setCurrPw('');
       setNewPw('');
-      setNotice('Đổi mật khẩu thành công.');
+      setNotice('Đổi mật khẩu thành công. Các phiên đăng nhập cũ sẽ cần đăng nhập lại.');
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Mật khẩu hiện tại không đúng.');
+      setNotice(extractApiErrorMessage(err, 'Mật khẩu hiện tại không đúng.'));
     } finally {
       setBusy(false);
     }
@@ -291,7 +335,7 @@ const MyPostsPage = () => {
             <nav className="space-y-1 pt-2 border-t border-slate-100">
               <button
                 type="button"
-                onClick={() => setActiveSection('posts')}
+                onClick={() => switchSection('posts')}
                 className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-bold cursor-pointer ${
                   activeSection === 'posts'
                     ? 'bg-[#f0fdfa] text-[#0f766e]'
@@ -308,7 +352,7 @@ const MyPostsPage = () => {
 
               <button
                 type="button"
-                onClick={() => setActiveSection('matches')}
+                onClick={() => switchSection('matches')}
                 className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-bold cursor-pointer ${
                   activeSection === 'matches'
                     ? 'bg-[#f0fdfa] text-[#0f766e]'
@@ -325,13 +369,13 @@ const MyPostsPage = () => {
                       : 'bg-white border border-slate-200'
                   }`}
                 >
-                  {myMatches.length}
+                  {pendingIncomingCount > 0 ? pendingIncomingCount : myMatches.length}
                 </span>
               </button>
 
               <button
                 type="button"
-                onClick={() => setActiveSection('profile')}
+                onClick={() => switchSection('profile')}
                 className={`w-full flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-sm font-bold cursor-pointer ${
                   activeSection === 'profile'
                     ? 'bg-[#f0fdfa] text-[#0f766e]'
@@ -357,6 +401,19 @@ const MyPostsPage = () => {
 
         {/* Right Workspace */}
         <section className="lg:col-span-9 space-y-4">
+          {loadError && (
+            <div className="px-4 py-3 rounded-2xl bg-red-50 border border-red-200 text-xs font-bold text-[#dc2626] flex items-center justify-between gap-2">
+              <span>{loadError}</span>
+              <button
+                type="button"
+                onClick={loadWorkspace}
+                className="px-3 py-1 rounded-lg bg-[#dc2626] text-white cursor-pointer"
+              >
+                Thử lại
+              </button>
+            </div>
+          )}
+
           {notice && (
             <div className="px-4 py-3 rounded-2xl bg-[#f0fdfa] border border-[#99f6e4] text-sm font-semibold text-[#0f766e] flex items-center justify-between">
               <span>{notice}</span>
@@ -384,7 +441,7 @@ const MyPostsPage = () => {
                     khớp AI cho đồ bạn báo mất, hãy bấm trực tiếp vào từng bài ở mục{' '}
                     <button
                       type="button"
-                      onClick={() => setActiveSection('posts')}
+                      onClick={() => switchSection('posts')}
                       className="font-bold text-[#0f766e] underline cursor-pointer"
                     >
                       Tin đã đăng của tôi
@@ -669,7 +726,7 @@ const MyPostsPage = () => {
                               {!isConfirmed && !m.my_confirmed && (
                                 <button
                                   type="button"
-                                  disabled={busy}
+                                  disabled={actionBusyId === m.match_id || busy}
                                   onClick={() =>
                                     isMyFoundPost
                                       ? handleDirectApproveClaim(m.match_id)
@@ -686,7 +743,7 @@ const MyPostsPage = () => {
                               {isConfirmed && (
                                 <button
                                   type="button"
-                                  disabled={busy}
+                                  disabled={actionBusyId === m.match_id || busy}
                                   onClick={() => handleResolveMatch(m.match_id)}
                                   className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                                 >
@@ -695,7 +752,7 @@ const MyPostsPage = () => {
                               )}
                               <button
                                 type="button"
-                                disabled={busy}
+                                disabled={actionBusyId === m.match_id || busy}
                                 onClick={() => {
                                   if (
                                     isConfirmed &&
@@ -707,7 +764,7 @@ const MyPostsPage = () => {
                                   }
                                   handleRejectMatch(m.match_id);
                                 }}
-                                className="px-4 py-2 rounded-xl border border-slate-200 hover:border-red-300 hover:text-[#dc2626] text-xs font-bold text-[#475569] inline-flex items-center gap-1 cursor-pointer"
+                                className="px-4 py-2 rounded-xl border border-slate-200 hover:border-red-300 hover:text-[#dc2626] disabled:opacity-60 text-xs font-bold text-[#475569] inline-flex items-center gap-1 cursor-pointer"
                               >
                                 <XCircle size={14} />{' '}
                                 {isConfirmed ? 'Hủy khớp (không đúng đồ)' : 'Từ chối'}
@@ -806,37 +863,45 @@ const MyPostsPage = () => {
                         {p.status === 'active' ? (
                           <button
                             type="button"
+                            disabled={actionBusyId === p.id}
                             onClick={() => handleChangePostStatus(p.id, 'resolved')}
-                            className="px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold cursor-pointer"
+                            className="px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 disabled:opacity-50 text-xs font-bold cursor-pointer"
                           >
                             Đánh dấu đã trả
                           </button>
+                        ) : p.status === 'closed' ? (
+                          <span className="px-3 py-1.5 rounded-xl bg-slate-100 text-[#64748b] text-xs font-bold">
+                            Đã bị đóng / ẩn
+                          </span>
                         ) : (
                           <button
                             type="button"
+                            disabled={actionBusyId === p.id}
                             onClick={() => handleChangePostStatus(p.id, 'active')}
-                            className="px-3 py-1.5 rounded-xl bg-[#f0fdfa] text-[#0f766e] border border-[#99f6e4] text-xs font-bold cursor-pointer"
+                            className="px-3 py-1.5 rounded-xl bg-[#f0fdfa] text-[#0f766e] border border-[#99f6e4] disabled:opacity-50 text-xs font-bold cursor-pointer"
                           >
                             Mở lại tin
                           </button>
                         )}
                         <button
                           type="button"
+                          disabled={actionBusyId === p.id}
                           onClick={() => {
                             setEditingPost(p);
                             setEditTitle(p.title);
                             setEditDesc(p.description || '');
                             setEditLocation(p.location_name || '');
                           }}
-                          className="p-2 rounded-xl border border-slate-200 text-[#475569] hover:text-[#0f766e] cursor-pointer"
+                          className="p-2 rounded-xl border border-slate-200 text-[#475569] hover:text-[#0f766e] disabled:opacity-50 cursor-pointer"
                           title="Chỉnh sửa"
                         >
                           <Edit3 size={15} />
                         </button>
                         <button
                           type="button"
+                          disabled={actionBusyId === p.id}
                           onClick={() => handleDeletePost(p.id)}
-                          className="p-2 rounded-xl border border-slate-200 text-[#475569] hover:text-[#dc2626] cursor-pointer"
+                          className="p-2 rounded-xl border border-slate-200 text-[#475569] hover:text-[#dc2626] disabled:opacity-50 cursor-pointer"
                           title="Xóa bài"
                         >
                           <Trash2 size={15} />
@@ -844,6 +909,32 @@ const MyPostsPage = () => {
                       </div>
                     </div>
                   ))}
+                  {myPostsTotal > POSTS_PAGE_SIZE && (
+                    <div className="flex items-center justify-between pt-3 text-xs font-semibold text-[#475569]">
+                      <span>
+                        Trang {postsPage} / {Math.ceil(myPostsTotal / POSTS_PAGE_SIZE)} ({myPostsTotal}{' '}
+                        tin)
+                      </span>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          disabled={postsPage <= 1}
+                          onClick={() => setPostsPage((p) => Math.max(1, p - 1))}
+                          className="px-3 py-1.5 rounded-xl border border-slate-200 disabled:opacity-40 cursor-pointer"
+                        >
+                          Trang trước
+                        </button>
+                        <button
+                          type="button"
+                          disabled={postsPage >= Math.ceil(myPostsTotal / POSTS_PAGE_SIZE)}
+                          onClick={() => setPostsPage((p) => p + 1)}
+                          className="px-3 py-1.5 rounded-xl border border-slate-200 disabled:opacity-40 cursor-pointer"
+                        >
+                          Trang sau
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

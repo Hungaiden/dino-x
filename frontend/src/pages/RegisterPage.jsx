@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   ArrowLeft,
   BellRing,
@@ -14,11 +14,18 @@ import {
   Sparkles,
   User as UserIcon,
 } from 'lucide-react';
+import { extractApiErrorMessage } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 
 const RegisterPage = () => {
-  const { register } = useAuth();
+  const { register, isAuthenticated, loading: authLoading } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  const rawRedirect = location.state?.from;
+  const redirectTo =
+    typeof rawRedirect === 'string' && rawRedirect.startsWith('/') && !rawRedirect.startsWith('//')
+      ? rawRedirect
+      : '/';
 
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -27,6 +34,12 @@ const RegisterPage = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (!authLoading && isAuthenticated) {
+      navigate(redirectTo, { replace: true });
+    }
+  }, [authLoading, isAuthenticated, redirectTo, navigate]);
 
   const passwordStrength = useMemo(() => {
     if (!password) return { label: '', color: 'bg-slate-200', width: '0%' };
@@ -42,18 +55,25 @@ const RegisterPage = () => {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    const cleanName = fullName.trim();
+    if (cleanName.length < 2) {
+      setError('Họ và tên phải có ít nhất 2 ký tự.');
+      return;
+    }
     setError('');
     setSubmitting(true);
     try {
       await register({
-        full_name: fullName.trim(),
+        full_name: cleanName,
         email: email.trim(),
         phone: phone.trim() || null,
         password,
       });
-      navigate('/');
+      navigate(redirectTo, { replace: true });
     } catch (err) {
-      setError(err?.response?.data?.detail || 'Không thể đăng ký tài khoản. Vui lòng kiểm tra lại.');
+      setError(
+        extractApiErrorMessage(err, 'Không thể đăng ký tài khoản. Vui lòng kiểm tra lại.')
+      );
     } finally {
       setSubmitting(false);
     }

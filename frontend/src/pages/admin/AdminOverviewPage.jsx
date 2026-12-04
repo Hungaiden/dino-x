@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import {
   downloadAdminPostsCsv,
+  extractApiErrorMessage,
   getAdminOverview,
   reviewAdminReport,
 } from '../../api/client';
@@ -25,15 +26,20 @@ const AdminOverviewPage = () => {
   const [days, setDays] = useState(30);
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [exporting, setExporting] = useState(false);
+  const [reviewBusyId, setReviewBusyId] = useState(null);
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
+    setError('');
     try {
       const res = await getAdminOverview(days);
       setData(res);
-    } catch {
+    } catch (err) {
       setData(null);
+      setError(extractApiErrorMessage(err, 'Không thể tải số liệu tổng quan. Vui lòng thử lại.'));
     } finally {
       setLoading(false);
     }
@@ -45,27 +51,52 @@ const AdminOverviewPage = () => {
 
   const handleExportCsv = async () => {
     setExporting(true);
+    setNotice('');
     try {
       await downloadAdminPostsCsv();
+    } catch (err) {
+      setNotice(extractApiErrorMessage(err, 'Không thể xuất file CSV lúc này.'));
     } finally {
       setExporting(false);
     }
   };
 
   const handleQuickReview = async (reportId, action) => {
+    setReviewBusyId(reportId);
+    setNotice('');
     try {
       await reviewAdminReport(reportId, action);
+      setNotice(action === 'hide_post' ? 'Đã ẩn bài viết vi phạm.' : 'Đã đánh dấu báo cáo an toàn.');
       await loadOverview();
-    } catch {
-      // handled silently, overview stays consistent
+    } catch (err) {
+      setNotice(extractApiErrorMessage(err, 'Không thể xử lý báo cáo lúc này.'));
+    } finally {
+      setReviewBusyId(null);
     }
   };
 
-  if (loading || !data) {
+  if (loading) {
     return (
       <div className="py-24 flex flex-col items-center gap-3 text-[#64748b]">
         <Loader2 size={28} className="animate-spin text-[#0f766e]" />
         <span className="text-sm font-medium">Đang tải số liệu tổng quan...</span>
+      </div>
+    );
+  }
+
+  if (error || !data) {
+    return (
+      <div className="py-20 flex flex-col items-center gap-4 text-center">
+        <p className="text-sm font-bold text-[#dc2626]">
+          {error || 'Không có dữ liệu tổng quan.'}
+        </p>
+        <button
+          type="button"
+          onClick={loadOverview}
+          className="px-4 py-2 rounded-xl bg-[#0f766e] text-white text-xs font-bold cursor-pointer"
+        >
+          Thử lại
+        </button>
       </div>
     );
   }
@@ -182,31 +213,37 @@ const AdminOverviewPage = () => {
 
           <div className="h-52 flex items-end gap-1.5 pt-4 border-b border-slate-100">
             {(data.daily_activity || []).map((pt) => {
-              const lostH = Math.round((pt.lost / maxDaily) * 100);
-              const foundH = Math.round((pt.found / maxDaily) * 100);
+              const totalDay = pt.lost + pt.found;
+              const barPct = totalDay > 0 ? Math.max(8, Math.min(100, Math.round((totalDay / maxDaily) * 100))) : 0;
+              const foundShare = totalDay > 0 ? Math.round((pt.found / totalDay) * 100) : 0;
+              const lostShare = totalDay > 0 ? 100 - foundShare : 0;
               return (
                 <div
                   key={pt.date}
                   title={`${pt.date}: ${pt.lost} mất, ${pt.found} nhặt, ${pt.resolved} đã trả`}
                   className="flex-1 flex flex-col justify-end items-center h-full group"
                 >
-                  <div className="w-full max-w-[18px] flex flex-col justify-end h-full gap-0.5">
-                    {pt.found > 0 && (
-                      <div
-                        className="w-full rounded-t bg-[#0f766e]/85 group-hover:bg-[#0f766e]"
-                        style={{ height: `${Math.max(6, foundH)}%` }}
-                      />
-                    )}
-                    {pt.lost > 0 && (
-                      <div
-                        className="w-full rounded-b bg-[#dc2626]/80 group-hover:bg-[#dc2626]"
-                        style={{ height: `${Math.max(6, lostH)}%` }}
-                      />
-                    )}
-                    {pt.lost === 0 && pt.found === 0 && (
-                      <div className="w-full h-1 bg-slate-100 rounded" />
-                    )}
-                  </div>
+                  {totalDay > 0 ? (
+                    <div
+                      className="w-full max-w-[18px] flex flex-col justify-end overflow-hidden rounded"
+                      style={{ height: `${barPct}%` }}
+                    >
+                      {pt.found > 0 && (
+                        <div
+                          className="w-full bg-[#0f766e]/85 group-hover:bg-[#0f766e]"
+                          style={{ height: `${foundShare}%` }}
+                        />
+                      )}
+                      {pt.lost > 0 && (
+                        <div
+                          className="w-full bg-[#dc2626]/80 group-hover:bg-[#dc2626]"
+                          style={{ height: `${lostShare}%` }}
+                        />
+                      )}
+                    </div>
+                  ) : (
+                    <div className="w-full max-w-[18px] h-1 bg-slate-100 rounded" />
+                  )}
                 </div>
               );
             })}
@@ -253,6 +290,19 @@ const AdminOverviewPage = () => {
           </div>
         </div>
       </div>
+
+      {notice && (
+        <div className="px-4 py-3 rounded-2xl bg-[#f0fdfa] border border-[#99f6e4] text-xs font-bold text-[#0f766e] flex items-center justify-between gap-2">
+          <span>{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice('')}
+            className="text-[#0f766e] hover:opacity-75 cursor-pointer"
+          >
+            Đóng
+          </button>
+        </div>
+      )}
 
       {/* Quick Pending Violation Reports Table */}
       <div className="bg-white rounded-3xl border border-slate-200 p-6 space-y-4">
@@ -321,15 +371,17 @@ const AdminOverviewPage = () => {
                       )}
                       <button
                         type="button"
+                        disabled={reviewBusyId === rep.id}
                         onClick={() => handleQuickReview(rep.id, 'hide_post')}
-                        className="px-2.5 py-1 rounded-lg bg-[#dc2626] text-white font-bold cursor-pointer"
+                        className="px-2.5 py-1 rounded-lg bg-[#dc2626] disabled:opacity-50 text-white font-bold cursor-pointer"
                       >
                         Ẩn bài
                       </button>
                       <button
                         type="button"
+                        disabled={reviewBusyId === rep.id}
                         onClick={() => handleQuickReview(rep.id, 'dismiss')}
-                        className="px-2.5 py-1 rounded-lg bg-slate-100 text-[#475569] font-bold cursor-pointer"
+                        className="px-2.5 py-1 rounded-lg bg-slate-100 disabled:opacity-50 text-[#475569] font-bold cursor-pointer"
                       >
                         Bỏ qua
                       </button>

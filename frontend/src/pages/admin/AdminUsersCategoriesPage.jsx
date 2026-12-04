@@ -14,20 +14,29 @@ import {
 import {
   createCategory,
   deleteCategory,
+  extractApiErrorMessage,
   getAdminCategories,
   getAdminUsers,
   updateAdminUser,
 } from '../../api/client';
+import { useAuth } from '../../context/AuthContext';
+
+const USERS_PAGE_SIZE = 25;
 
 const AdminUsersCategoriesPage = () => {
+  const { user: currentUser } = useAuth();
   const [activeTab, setActiveTab] = useState('users'); // 'users' | 'categories'
   const [usersData, setUsersData] = useState({ total: 0, active_count: 0, locked_count: 0, items: [] });
+  const [usersPage, setUsersPage] = useState(1);
   const [categories, setCategories] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [actionBusyId, setActionBusyId] = useState(null);
   const [notice, setNotice] = useState('');
 
   // Filters
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState('');
   const [activeFilter, setActiveFilter] = useState('');
 
@@ -37,33 +46,55 @@ const AdminUsersCategoriesPage = () => {
   const [catNameVi, setCatNameVi] = useState('');
   const [catIcon, setCatIcon] = useState('');
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+      setUsersPage(1);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  const loadCategories = useCallback(async () => {
     try {
-      const [uRes, cRes] = await Promise.all([
-        getAdminUsers({
-          role: roleFilter || undefined,
-          is_active: activeFilter === '' ? undefined : activeFilter === 'true',
-          search: search.trim() || undefined,
-          limit: 50,
-        }),
-        getAdminCategories(),
-      ]);
-      setUsersData(uRes);
+      const cRes = await getAdminCategories();
       setCategories(Array.isArray(cRes) ? cRes : []);
     } catch {
-      setUsersData({ total: 0, active_count: 0, locked_count: 0, items: [] });
       setCategories([]);
+    }
+  }, []);
+
+  const loadUsers = useCallback(async () => {
+    setLoading(true);
+    setLoadError('');
+    try {
+      const uRes = await getAdminUsers({
+        role: roleFilter || undefined,
+        is_active: activeFilter === '' ? undefined : activeFilter === 'true',
+        search: debouncedSearch || undefined,
+        skip: (usersPage - 1) * USERS_PAGE_SIZE,
+        limit: USERS_PAGE_SIZE,
+      });
+      setUsersData(uRes);
+    } catch (err) {
+      setLoadError(extractApiErrorMessage(err, 'Không thể tải danh sách người dùng.'));
+      setUsersData({ total: 0, active_count: 0, locked_count: 0, items: [] });
     } finally {
       setLoading(false);
     }
-  }, [roleFilter, activeFilter, search]);
+  }, [roleFilter, activeFilter, debouncedSearch, usersPage]);
 
   useEffect(() => {
-    loadAll();
-  }, [loadAll]);
+    loadCategories();
+  }, [loadCategories]);
+
+  useEffect(() => {
+    loadUsers();
+  }, [loadUsers]);
 
   const handleToggleLock = async (userItem) => {
+    const verb = userItem.is_active ? 'khóa' : 'mở khóa';
+    if (!window.confirm(`Bạn chắc chắn muốn ${verb} tài khoản ${userItem.email}?`)) return;
+    setActionBusyId(userItem.id);
     try {
       await updateAdminUser(userItem.id, { is_active: !userItem.is_active });
       setNotice(
@@ -71,25 +102,38 @@ const AdminUsersCategoriesPage = () => {
           ? `Đã khóa tài khoản ${userItem.email}.`
           : `Đã mở khóa tài khoản ${userItem.email}.`
       );
-      await loadAll();
+      await loadUsers();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể cập nhật trạng thái tài khoản.');
+      setNotice(extractApiErrorMessage(err, 'Không thể cập nhật trạng thái tài khoản.'));
+    } finally {
+      setActionBusyId(null);
     }
   };
 
   const handleToggleRole = async (userItem) => {
     const nextRole = userItem.role === 'admin' ? 'user' : 'admin';
+    if (
+      !window.confirm(
+        `Chuyển vai trò của ${userItem.email} sang ${nextRole === 'admin' ? 'Quản trị viên' : 'Thành viên'}?`
+      )
+    ) {
+      return;
+    }
+    setActionBusyId(userItem.id);
     try {
       await updateAdminUser(userItem.id, { role: nextRole });
       setNotice(`Đã chuyển vai trò ${userItem.email} sang ${nextRole}.`);
-      await loadAll();
+      await loadUsers();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể đổi vai trò tài khoản.');
+      setNotice(extractApiErrorMessage(err, 'Không thể đổi vai trò tài khoản.'));
+    } finally {
+      setActionBusyId(null);
     }
   };
 
   const handleCreateCategory = async (e) => {
     e.preventDefault();
+    setActionBusyId('create-cat');
     try {
       await createCategory({
         name: catName.trim(),
@@ -101,20 +145,25 @@ const AdminUsersCategoriesPage = () => {
       setCatNameVi('');
       setCatIcon('');
       setNotice('Đã thêm danh mục đồ vật mới.');
-      await loadAll();
+      await loadCategories();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể thêm danh mục.');
+      setNotice(extractApiErrorMessage(err, 'Không thể thêm danh mục.'));
+    } finally {
+      setActionBusyId(null);
     }
   };
 
   const handleDeleteCategory = async (cat) => {
     if (!window.confirm(`Xóa danh mục "${cat.name_vi || cat.name}"?`)) return;
+    setActionBusyId(cat.id);
     try {
       await deleteCategory(cat.id);
       setNotice('Đã xóa danh mục.');
-      await loadAll();
+      await loadCategories();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể xóa danh mục.');
+      setNotice(extractApiErrorMessage(err, 'Không thể xóa danh mục.'));
+    } finally {
+      setActionBusyId(null);
     }
   };
 
@@ -140,9 +189,29 @@ const AdminUsersCategoriesPage = () => {
         </button>
       </div>
 
+      {loadError && (
+        <div className="px-4 py-3 rounded-2xl bg-red-50 border border-red-200 text-xs font-bold text-[#dc2626] flex items-center justify-between gap-2">
+          <span>{loadError}</span>
+          <button
+            type="button"
+            onClick={loadUsers}
+            className="px-3 py-1 rounded-lg bg-[#dc2626] text-white cursor-pointer"
+          >
+            Thử lại
+          </button>
+        </div>
+      )}
+
       {notice && (
-        <div className="px-4 py-3 rounded-2xl bg-[#f0fdfa] border border-[#99f6e4] text-xs font-bold text-[#0f766e]">
-          {notice}
+        <div className="px-4 py-3 rounded-2xl bg-[#f0fdfa] border border-[#99f6e4] text-xs font-bold text-[#0f766e] flex items-center justify-between gap-2">
+          <span>{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice('')}
+            className="text-[#0f766e] hover:opacity-70 cursor-pointer"
+          >
+            Đóng
+          </button>
         </div>
       )}
 
@@ -222,64 +291,112 @@ const AdminUsersCategoriesPage = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {usersData.items.map((u) => (
-                  <tr key={u.id} className="hover:bg-slate-50">
-                    <td className="p-4">
-                      <div className="font-bold text-[#0d1c2e]">{u.full_name || 'Chưa đặt tên'}</div>
-                      <div className="text-[11px] text-[#64748b]">{u.email}</div>
-                    </td>
-                    <td className="p-4 text-[#3e4947]">{u.phone || '—'}</td>
-                    <td className="p-4">
-                      <span
-                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
-                          u.role === 'admin'
-                            ? 'bg-[#eff4ff] text-blue-700'
-                            : 'bg-slate-100 text-[#475569]'
-                        }`}
-                      >
-                        {u.role === 'admin' ? 'Quản trị viên' : 'Thành viên'}
-                      </span>
-                    </td>
-                    <td className="p-4 text-[#475569]">
-                      {u.posts_count} tin đăng • {u.resolved_count} đã trao trả
-                    </td>
-                    <td className="p-4">
-                      <span
-                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
-                          u.is_active
-                            ? 'bg-emerald-50 text-emerald-700'
-                            : 'bg-red-50 text-[#dc2626]'
-                        }`}
-                      >
-                        {u.is_active ? 'Đang hoạt động' : 'Đã khóa'}
-                      </span>
-                    </td>
-                    <td className="p-4 text-right space-x-2 whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => handleToggleRole(u)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 font-bold text-[#3e4947] hover:border-[#0f766e] cursor-pointer"
-                      >
-                        <ShieldCheck size={12} /> {u.role === 'admin' ? 'Hạ User' : 'Lên Admin'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleToggleLock(u)}
-                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
-                          u.is_active
-                            ? 'bg-red-50 text-[#dc2626]'
-                            : 'bg-[#f0fdfa] text-[#0f766e]'
-                        }`}
-                      >
-                        {u.is_active ? <Lock size={12} /> : <Unlock size={12} />}
-                        {u.is_active ? 'Khóa' : 'Mở khóa'}
-                      </button>
+                {usersData.items.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="p-10 text-center text-xs text-[#64748b]">
+                      Không tìm thấy người dùng phù hợp.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  usersData.items.map((u) => {
+                    const isSelf = currentUser && String(currentUser.id) === String(u.id);
+                    const isBusy = actionBusyId === u.id;
+                    return (
+                      <tr key={u.id} className="hover:bg-slate-50">
+                        <td className="p-4">
+                          <div className="font-bold text-[#0d1c2e]">
+                            {u.full_name || 'Chưa đặt tên'}
+                            {isSelf && (
+                              <span className="ml-1.5 text-[10px] font-bold text-[#0f766e]">
+                                (Bạn)
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-[#64748b]">{u.email}</div>
+                        </td>
+                        <td className="p-4 text-[#3e4947]">{u.phone || '—'}</td>
+                        <td className="p-4">
+                          <span
+                            className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                              u.role === 'admin'
+                                ? 'bg-[#eff4ff] text-blue-700'
+                                : 'bg-slate-100 text-[#475569]'
+                            }`}
+                          >
+                            {u.role === 'admin' ? 'Quản trị viên' : 'Thành viên'}
+                          </span>
+                        </td>
+                        <td className="p-4 text-[#475569]">
+                          {u.posts_count} tin đăng • {u.resolved_count} đã trao trả
+                        </td>
+                        <td className="p-4">
+                          <span
+                            className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${
+                              u.is_active
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : 'bg-red-50 text-[#dc2626]'
+                            }`}
+                          >
+                            {u.is_active ? 'Đang hoạt động' : 'Đã khóa'}
+                          </span>
+                        </td>
+                        <td className="p-4 text-right space-x-2 whitespace-nowrap">
+                          <button
+                            type="button"
+                            disabled={isSelf || isBusy}
+                            onClick={() => handleToggleRole(u)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 font-bold text-[#3e4947] hover:border-[#0f766e] disabled:opacity-40 cursor-pointer"
+                          >
+                            <ShieldCheck size={12} />{' '}
+                            {u.role === 'admin' ? 'Hạ User' : 'Lên Admin'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isSelf || isBusy}
+                            onClick={() => handleToggleLock(u)}
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-bold disabled:opacity-40 cursor-pointer ${
+                              u.is_active
+                                ? 'bg-red-50 text-[#dc2626]'
+                                : 'bg-[#f0fdfa] text-[#0f766e]'
+                            }`}
+                          >
+                            {u.is_active ? <Lock size={12} /> : <Unlock size={12} />}
+                            {u.is_active ? 'Khóa' : 'Mở khóa'}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
               </tbody>
             </table>
           </div>
+          {usersData.total > USERS_PAGE_SIZE && (
+            <div className="flex items-center justify-between bg-white rounded-2xl border border-slate-200 px-4 py-3 text-xs font-semibold text-[#475569]">
+              <span>
+                Trang {usersPage} / {Math.ceil(usersData.total / USERS_PAGE_SIZE)} ({usersData.total}{' '}
+                tài khoản)
+              </span>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={usersPage <= 1}
+                  onClick={() => setUsersPage((p) => Math.max(1, p - 1))}
+                  className="px-3 py-1.5 rounded-xl border border-slate-200 disabled:opacity-40 cursor-pointer"
+                >
+                  Trang trước
+                </button>
+                <button
+                  type="button"
+                  disabled={usersPage >= Math.ceil(usersData.total / USERS_PAGE_SIZE)}
+                  onClick={() => setUsersPage((p) => p + 1)}
+                  className="px-3 py-1.5 rounded-xl border border-slate-200 disabled:opacity-40 cursor-pointer"
+                >
+                  Trang sau
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       ) : (
         /* Categories Grid */

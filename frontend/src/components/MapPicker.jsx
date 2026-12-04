@@ -13,7 +13,7 @@ import {
   DEFAULT_MAP_CENTER,
   getCurrentDevicePosition,
   reverseGeocode,
-} from '../api';
+} from '../api/client';
 import { setupVietnamMapLayers } from '../utils/leafletVietnamMap';
 
 const createNumberedIcon = (order, postType, isSingleMode) => {
@@ -113,9 +113,16 @@ const MapPicker = ({
 
     setGeocoding(true);
     const result = await reverseGeocode(lat, lng, controller.signal);
-    setGeocoding(false);
+    if (abortControllerRef.current === controller) {
+      setGeocoding(false);
+    }
 
-    if (result && result.addressText && stateRef.current.onAddressResolved) {
+    if (
+      abortControllerRef.current === controller &&
+      result &&
+      result.addressText &&
+      stateRef.current.onAddressResolved
+    ) {
       stateRef.current.onAddressResolved(result.addressText);
     }
   };
@@ -274,8 +281,20 @@ const MapPicker = ({
         );
     }
 
-    const pinned = [{ order: 1, latitude: pos.latitude, longitude: pos.longitude }];
-    onChangeRoutePoints(pinned);
+    if (effectiveMode === 'route' && routePoints.length > 0) {
+      if (routePoints.length < 5) {
+        const nextPts = [
+          ...routePoints,
+          { order: routePoints.length + 1, latitude: pos.latitude, longitude: pos.longitude },
+        ];
+        onChangeRoutePoints(nextPts);
+      } else {
+        setStatusHint('Đã đủ tối đa 5 điểm mốc; bản đồ đã di chuyển tới vị trí hiện tại của bạn.');
+      }
+    } else {
+      const pinned = [{ order: 1, latitude: pos.latitude, longitude: pos.longitude }];
+      onChangeRoutePoints(pinned);
+    }
     triggerReverseGeocode(pos.latitude, pos.longitude);
 
     if (pos.isFallback) {

@@ -13,7 +13,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { createPost, extractCardOCR, getCategories } from '../api/client';
+import { createPost, extractApiErrorMessage, extractCardOCR, getCategories } from '../api/client';
 import MapPicker from '../components/MapPicker';
 import { useAuth } from '../context/AuthContext';
 import { CARD_TYPE_LABELS } from '../utils/formatters';
@@ -44,29 +44,45 @@ const CreatePostPage = () => {
   const [error, setError] = useState('');
 
   useEffect(() => {
+    let cancelled = false;
     getCategories()
       .then((data) => {
+        if (cancelled) return;
         const list = Array.isArray(data) ? data : [];
         setCategories(list);
-        if (list.length > 0 && !categoryId) {
-          setCategoryId(list[0].id);
+        if (list.length > 0) {
+          setCategoryId((prev) => prev || list[0].id);
         }
       })
-      .catch(() => setCategories([]));
-  }, [categoryId]);
+      .catch(() => {
+        if (!cancelled) setCategories([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    const urls = files.map((f) => URL.createObjectURL(f));
+    setPreviews(urls);
+    return () => {
+      urls.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [files]);
 
   const handleSelectFiles = (e) => {
     const selected = Array.from(e.target.files || []);
+    e.target.value = '';
     if (!selected.length) return;
-    const nextFiles = [...files, ...selected].slice(0, 5);
-    setFiles(nextFiles);
-    setPreviews(nextFiles.map((f) => URL.createObjectURL(f)));
+    setFiles((prev) => [...prev, ...selected].slice(0, 5));
+    setOcrResult(null);
   };
 
   const handleRemoveFile = (idx) => {
-    const next = files.filter((_, i) => i !== idx);
-    setFiles(next);
-    setPreviews(next.map((f) => URL.createObjectURL(f)));
+    setFiles((prev) => prev.filter((_, i) => i !== idx));
+    if (idx === 0) {
+      setOcrResult(null);
+    }
   };
 
   const handleScanCardOCR = async () => {
@@ -86,7 +102,9 @@ const CreatePostPage = () => {
         setTitle(`${prefix} ${typeLbl}${namePart}`);
       }
     } catch (err) {
-      setError(err?.response?.data?.detail || 'Không thể đọc OCR ảnh thẻ. Bạn vẫn có thể nhập thủ công.');
+      setError(
+        extractApiErrorMessage(err, 'Không thể đọc OCR ảnh thẻ. Bạn vẫn có thể nhập thủ công.')
+      );
     } finally {
       setOcrLoading(false);
     }
@@ -130,14 +148,23 @@ const CreatePostPage = () => {
       navigate(`/posts/${created.id}`);
     } catch (err) {
       setError(
-        err?.response?.data?.detail || 'Lỗi khi đăng tin. Vui lòng kiểm tra kết nối backend / Grounding DINO.'
+        extractApiErrorMessage(err, 'Lỗi khi đăng tin. Vui lòng kiểm tra lại kết nối và thử lại.')
       );
     } finally {
       setSubmitting(false);
     }
   };
 
-  if (!authLoading && !isAuthenticated) {
+  if (authLoading) {
+    return (
+      <div className="py-24 flex flex-col items-center justify-center gap-3 text-[#64748b]">
+        <Loader2 size={28} className="animate-spin text-[#0f766e]" />
+        <span className="text-sm font-medium">Đang kiểm tra phiên đăng nhập...</span>
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
     return (
       <div className="max-w-lg mx-auto px-4 py-16 text-center">
         <div className="bg-white rounded-3xl border border-slate-200 p-8 shadow-sm space-y-4">
@@ -159,6 +186,7 @@ const CreatePostPage = () => {
             </Link>
             <Link
               to="/register"
+              state={{ from: '/posts/new' }}
               className="px-5 py-2.5 rounded-xl border border-slate-200 text-sm font-bold text-[#3e4947]"
             >
               Tạo tài khoản

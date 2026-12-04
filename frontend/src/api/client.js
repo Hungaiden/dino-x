@@ -2,6 +2,38 @@ import axios from 'axios';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api';
 export const AUTH_TOKEN_KEY = 'timlai_access_token';
+export const AUTH_UNAUTHORIZED_EVENT = 'timlai:unauthorized';
+
+/**
+ * Chuẩn hóa mọi lỗi từ FastAPI (422 array detail, string detail, 413, mất mạng) thành chuỗi an toàn cho JSX.
+ */
+export const extractApiErrorMessage = (err, fallback = 'Đã xảy ra lỗi. Vui lòng thử lại.') => {
+  const status = err?.response?.status;
+  if (status === 413) {
+    return 'Tổng dung lượng ảnh tải lên quá lớn. Vui lòng giảm số lượng hoặc dung lượng ảnh.';
+  }
+  const detail = err?.response?.data?.detail;
+  if (typeof detail === 'string' && detail.trim()) {
+    return detail.trim();
+  }
+  if (Array.isArray(detail) && detail.length > 0) {
+    const messages = detail
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        const field = Array.isArray(item?.loc) ? item.loc[item.loc.length - 1] : '';
+        const msg = item?.msg || '';
+        return field && msg ? `${field}: ${msg}` : msg;
+      })
+      .filter(Boolean);
+    if (messages.length > 0) {
+      return messages.join(' • ');
+    }
+  }
+  if (err?.message && !err?.response) {
+    return 'Không thể kết nối máy chủ. Vui lòng kiểm tra lại kết nối mạng.';
+  }
+  return fallback;
+};
 
 const api = axios.create({
   baseURL: API_BASE_URL,
@@ -14,6 +46,22 @@ api.interceptors.request.use((config) => {
   }
   return config;
 });
+
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    const status = error?.response?.status;
+    const reqUrl = String(error?.config?.url || '');
+    const isAuthEndpoint = reqUrl.includes('/auth/login') || reqUrl.includes('/auth/register');
+    if (status === 401 && !isAuthEndpoint && localStorage.getItem(AUTH_TOKEN_KEY)) {
+      localStorage.removeItem(AUTH_TOKEN_KEY);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent(AUTH_UNAUTHORIZED_EVENT));
+      }
+    }
+    return Promise.reject(error);
+  }
+);
 
 // ============================================================================
 // Authentication & User Profile APIs

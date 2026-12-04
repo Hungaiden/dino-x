@@ -47,10 +47,12 @@ const MapRoutePage = () => {
   const [postType, setPostType] = useState('all');
   const [categoryId, setCategoryId] = useState('');
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [includeOutOfRadius, setIncludeOutOfRadius] = useState(false);
 
   const [mapPosts, setMapPosts] = useState([]);
   const [loadingPosts, setLoadingPosts] = useState(true);
+  const [mapError, setMapError] = useState('');
 
   const [selectedPost, setSelectedPost] = useState(null);
   const [routeMatches, setRouteMatches] = useState([]);
@@ -61,6 +63,12 @@ const MapRoutePage = () => {
   const mapInstanceRef = useRef(null);
   const markersLayerRef = useRef(null);
   const overlayLayerRef = useRef(null);
+  const initialAppliedRef = useRef(false);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), 300);
+    return () => window.clearTimeout(timer);
+  }, [search]);
 
   useEffect(() => {
     getCategories()
@@ -88,41 +96,56 @@ const MapRoutePage = () => {
 
   const fetchMapPosts = useCallback(async () => {
     setLoadingPosts(true);
+    setMapError('');
     try {
       const params = {};
       if (postType !== 'all') params.post_type = postType;
       if (categoryId) params.category_id = categoryId;
-      if (search.trim()) params.search = search.trim();
+      if (debouncedSearch) params.search = debouncedSearch;
       const res = await getMapPosts(params);
       const list = res.items || [];
       setMapPosts(list);
-      if (initialPostId) {
+      if (initialPostId && !initialAppliedRef.current) {
         const found = list.find((p) => p.id === initialPostId);
-        if (found) setSelectedPost(found);
+        if (found) {
+          setSelectedPost(found);
+          initialAppliedRef.current = true;
+        }
       }
     } catch {
       setMapPosts([]);
+      setMapError('Không thể tải dữ liệu bản đồ. Vui lòng thử lại.');
     } finally {
       setLoadingPosts(false);
     }
-  }, [postType, categoryId, search, initialPostId]);
+  }, [postType, categoryId, debouncedSearch, initialPostId]);
 
   useEffect(() => {
     fetchMapPosts();
   }, [fetchMapPosts]);
 
-  // Load route matches when selectedPost changes
+  // Load route matches when selectedPost changes (with stale response guard)
   useEffect(() => {
     if (!selectedPost) {
       setRouteMatches([]);
       setComparedMatchId(null);
-      return;
+      return undefined;
     }
+    let cancelled = false;
     setLoadingMatches(true);
     getPostRouteMatches(selectedPost.id, { include_out_of_radius: includeOutOfRadius })
-      .then((res) => setRouteMatches(res.matches || []))
-      .catch(() => setRouteMatches([]))
-      .finally(() => setLoadingMatches(false));
+      .then((res) => {
+        if (!cancelled) setRouteMatches(res.matches || []);
+      })
+      .catch(() => {
+        if (!cancelled) setRouteMatches([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingMatches(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedPost, includeOutOfRadius]);
 
   // Render markers
@@ -168,14 +191,18 @@ const MapRoutePage = () => {
     const latlngs = pts.map((pt) => [pt.latitude, pt.longitude]);
 
     if (latlngs.length === 1) {
-      L.circle(latlngs[0], {
-        radius: Number(selectedPost.radius_meters || 300),
-        color,
-        fillColor: color,
-        fillOpacity: 0.14,
-        weight: 2,
-      }).addTo(overlay);
-      map.flyTo(latlngs[0], 15, { duration: 0.5 });
+      if (selectedPost.post_type === 'lost') {
+        L.circle(latlngs[0], {
+          radius: Number(selectedPost.radius_meters || 300),
+          color,
+          fillColor: color,
+          fillOpacity: 0.14,
+          weight: 2,
+        }).addTo(overlay);
+      }
+      if (!comparedMatchId) {
+        map.flyTo(latlngs[0], 15, { duration: 0.5 });
+      }
     } else if (latlngs.length > 1) {
       L.polyline(latlngs, { color, weight: 4, dashArray: '8, 6' }).addTo(overlay);
       pts.forEach((pt, idx) => {
@@ -189,7 +216,9 @@ const MapRoutePage = () => {
           .bindTooltip(createSafeTooltipNode(`Mốc ${idx + 1}${pt.note ? `: ${pt.note}` : ''}`))
           .addTo(overlay);
       });
-      map.fitBounds(L.latLngBounds(latlngs), { padding: [50, 50] });
+      if (!comparedMatchId) {
+        map.fitBounds(L.latLngBounds(latlngs), { padding: [50, 50] });
+      }
     }
 
     if (comparedMatchId) {
@@ -197,14 +226,34 @@ const MapRoutePage = () => {
       const cp = m?.candidate_post;
       if (cp && cp.latitude != null && cp.longitude != null) {
         const cpColor = cp.post_type === 'found' ? '#0f766e' : '#dc2626';
-        L.circle([cp.latitude, cp.longitude], {
-          radius: 80,
-          color: cpColor,
-          fillColor: cpColor,
-          fillOpacity: 0.25,
-          weight: 3,
-        }).addTo(overlay);
-        const bounds = L.latLngBounds([...latlngs, [cp.latitude, cp.longitude]]);
+        const cpPts =
+          Array.isArray(cp.route_points) && cp.route_points.length > 0
+            ? cp.route_points
+            : [{ order: 1, latitude: cp.latitude, longitude: cp.longitude }];
+        const cpLatLngs = cpPts.map((pt) => [pt.latitude, pt.longitude]);
+        if (cpLatLngs.length > 1) {
+          L.polyline(cpLatLngs, { color: cpColor, weight: 4, dashArray: '6, 6' }).addTo(overlay);
+          cpPts.forEach((pt, idx) => {
+            L.circleMarker([pt.latitude, pt.longitude], {
+              radius: 6,
+              color: '#fff',
+              fillColor: cpColor,
+              fillOpacity: 1,
+              weight: 2,
+            })
+              .bindTooltip(createSafeTooltipNode(`Đối chiếu ${idx + 1}`))
+              .addTo(overlay);
+          });
+        } else {
+          L.circle(cpLatLngs[0], {
+            radius: cp.post_type === 'lost' ? Number(cp.radius_meters || 300) : 80,
+            color: cpColor,
+            fillColor: cpColor,
+            fillOpacity: 0.2,
+            weight: 3,
+          }).addTo(overlay);
+        }
+        const bounds = L.latLngBounds([...latlngs, ...cpLatLngs]);
         map.fitBounds(bounds, { padding: [60, 60] });
       }
     }
@@ -276,6 +325,19 @@ const MapRoutePage = () => {
           <Navigation size={14} /> Vị trí của tôi
         </button>
       </div>
+
+      {mapError && (
+        <div className="px-4 py-3 rounded-2xl bg-red-50 border border-red-200 text-xs font-bold text-[#dc2626] flex items-center justify-between gap-2">
+          <span>{mapError}</span>
+          <button
+            type="button"
+            onClick={fetchMapPosts}
+            className="px-3 py-1 rounded-lg bg-[#dc2626] text-white cursor-pointer"
+          >
+            Thử lại
+          </button>
+        </div>
+      )}
 
       {/* Main Map + Right Route Matching Drawer */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
