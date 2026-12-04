@@ -294,9 +294,12 @@ app = FastAPI(
 
 @app.get("/health")
 def health_check() -> dict[str, Any]:
+    rapid_loaded = getattr(app.state, "rapid_ocr", None) is not None
+    if not rapid_loaded:
+        raise HTTPException(status_code=503, detail="RapidOCR engine is not loaded.")
     return {
         "status": "ok",
-        "rapidocr_loaded": getattr(app.state, "rapid_ocr", None) is not None,
+        "rapidocr_loaded": True,
         "vietocr_loaded": getattr(app.state, "viet_ocr", None) is not None,
         "vietocr_weights": getattr(app.state, "vietocr_weights", "vgg_seq2seq"),
         "device": getattr(app.state, "device", "cpu"),

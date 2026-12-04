@@ -112,10 +112,16 @@ services:
     volumes:
       - backend_ai_cache:/app/.cache
     healthcheck:
-      test: ["CMD", "python", "-c", "import os; from redis import Redis; Redis.from_url(os.environ['REDIS_URL']).ping()"]
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, sys; from redis import Redis; from rq import Worker; conn = Redis.from_url(os.environ['REDIS_URL']); workers = Worker.all(connection=conn); sys.exit(0 if len(workers) > 0 else 1)",
+        ]
       interval: 30s
       timeout: 10s
-      start_period: 15s
+      start_period: 25s
       retries: 3
     depends_on:
       redis:

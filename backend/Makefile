@@ -1,17 +1,26 @@
-.PHONY: install dev up down up-full down-full migrate test lint clean setup-gdino run-gdino run-ocr run-worker backup backup-db backup-storage backup-list backup-verify restore restore-dry-run
+.PHONY: install dev up down up-full down-full migrate test lint format clean setup-gdino run-gdino run-ocr run-worker backup backup-db backup-storage backup-list backup-verify restore restore-dry-run
 
-# Các biến môi trường cơ bản
-PYTHON_BIN = .venv/bin/python
-UVICORN_BIN = .venv/bin/uvicorn
-ALEMBIC_BIN = .venv/bin/alembic
-RUFF_BIN = .venv/bin/ruff
-PYTEST_BIN = .venv/bin/pytest
-GDINO_UVICORN_BIN = .venv-gdino/bin/uvicorn
+# Tự động nhận diện đường dẫn .venv trên Windows (.venv/Scripts) và Linux/macOS (.venv/bin)
+ifeq ($(OS),Windows_NT)
+  VENV_BIN = .venv/Scripts
+  GDINO_VENV_BIN = .venv-gdino/Scripts
+  EXE_EXT = .exe
+else
+  VENV_BIN = .venv/bin
+  GDINO_VENV_BIN = .venv-gdino/bin
+  EXE_EXT =
+endif
+
+PYTHON_BIN = $(VENV_BIN)/python$(EXE_EXT)
+UVICORN_BIN = $(VENV_BIN)/uvicorn$(EXE_EXT)
+ALEMBIC_BIN = $(VENV_BIN)/alembic$(EXE_EXT)
+RUFF_BIN = $(VENV_BIN)/ruff$(EXE_EXT)
+PYTEST_BIN = $(VENV_BIN)/pytest$(EXE_EXT)
+GDINO_UVICORN_BIN = $(GDINO_VENV_BIN)/uvicorn$(EXE_EXT)
 
 install:
 	@echo "Installing dependencies using uv..."
-	uv venv
-	uv pip install -e .[dev]
+	uv sync
 
 setup-gdino:
 	@echo "Setting up Grounding DINO MMDetection environment (.venv-gdino)..."
@@ -38,7 +47,7 @@ down:
 	docker compose -f ../docker-compose.dev.yml down
 
 up-full:
-	@echo "Starting Full Production Docker Stack (Frontend + Backend + GDINO + OCR)..."
+	@echo "Starting Full Production Docker Stack (Frontend + Backend + Worker + Redis + GDINO + OCR)..."
 	docker compose -f ../docker-compose.yml up -d --build
 
 down-full:
@@ -58,9 +67,13 @@ test:
 	$(PYTEST_BIN) tests/
 
 lint:
-	@echo "Running linter..."
-	$(RUFF_BIN) check app/
-	$(RUFF_BIN) format app/
+	@echo "Running linter (read-only check)..."
+	$(RUFF_BIN) check app/ tests/ ocr_service/ gdino_service/
+	$(RUFF_BIN) format --check app/
+
+format:
+	@echo "Formatting code with ruff..."
+	$(RUFF_BIN) format app/ tests/ ocr_service/ gdino_service/
 
 clean:
 	@echo "Cleaning up __pycache__ and .ruff_cache..."
@@ -82,13 +95,17 @@ backup-storage:
 	$(PYTHON_BIN) scripts/supabase_backup.py backup --storage-only
 
 backup-list:
+	@echo "Listing Supabase backups..."
 	$(PYTHON_BIN) scripts/supabase_backup.py list
 
 backup-verify:
+	@echo "Verifying Supabase backup snapshot $(SNAPSHOT)..."
 	$(PYTHON_BIN) scripts/supabase_backup.py verify --snapshot $(SNAPSHOT)
 
 restore-dry-run:
+	@echo "Running restore dry-run for snapshot $(SNAPSHOT)..."
 	$(PYTHON_BIN) scripts/supabase_backup.py restore --snapshot $(SNAPSHOT) --dry-run
 
 restore:
+	@echo "Restoring Supabase snapshot $(SNAPSHOT)..."
 	$(PYTHON_BIN) scripts/supabase_backup.py restore --snapshot $(SNAPSHOT)

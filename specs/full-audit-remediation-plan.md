@@ -2,7 +2,7 @@
 
 - **Ngày tạo:** 2026-12-04
 - **Phạm vi (Scope):** `fullstack` (`backend`, `frontend`, `ai-services`, `docker`, `infra`)
-- **Trạng thái:** `implementing` (Đợt 0–5: `verified`, Đợt 6: `pending`)
+- **Trạng thái:** `verified` (Hoàn tất toàn bộ Đợt 0 → Đợt 6 trên nhánh `fix/full-audit-remediation`)
 
 ---
 
@@ -89,7 +89,7 @@ Tài liệu này là hồ sơ duy nhất theo dõi toàn bộ lỗi đã phát h
 
 ---
 
-### Đợt 5 — Đánh Bóng UI/UX, Accessibility & Dọn Sạch Warning `oxlint` (`verified`)
+### Đợt 5 — Đánh Bóng UI/UX, Accessibility & Dọn Sạch Warning `oxlint` (`verified` — Commit `648585b`)
 
 | # | Mức độ | Lỗi phát hiện | Cách đã sửa | Trạng thái |
 | :- | :--- | :--- | :--- | :--- |
@@ -100,12 +100,14 @@ Tài liệu này là hồ sơ duy nhất theo dõi toàn bộ lỗi đã phát h
 
 ---
 
-### Đợt 6 — Docker, Nginx, Env Templates & Scripts Vận Hành (`pending`)
+### Đợt 6 — Docker, Nginx, Env Templates & Scripts Vận Hành (`verified`)
 
-- [ ] **6.1 `[Cao]`** Sửa deadlock tải weights của `gdino_service` / `ocr_service` trên máy clone mới; sửa healthcheck `timlai_worker` kiểm tra RQ worker thật.
-- [ ] **6.2 `[Trung bình]`** Cho `ClipEmbedder` đọc `FASTEMBED_CACHE_PATH`; tối ưu multi-stage `backend/Dockerfile` + non-root user.
-- [ ] **6.3 `[Trung bình]`** Cập nhật `frontend/nginx.conf` (security headers, cache control `index.html` vs `/assets/`, nâng `client_max_body_size` & timeout).
-- [ ] **6.4 `[Trung bình]`** Khai báo tường minh `opencv-python-headless`, `pillow`, `numpy`, `requests` trong `pyproject.toml`; cập nhật `start_all.{ps1,sh,bat}` (bật kèm RQ worker), `check_all.sh` và `Makefile` (Windows-friendly + `ruff format --check`).
+| # | Mức độ | Lỗi phát hiện | Cách đã sửa | Trạng thái |
+| :- | :--- | :--- | :--- | :--- |
+| 6.1 | Cao | Deadlock tải weights Grounding DINO trên máy clone mới (thiếu checkpoint mặc định), `/health` của `gdino`/`ocr` vẫn trả 200 dù model chưa nạp, `start_period` quá ngắn cho lần tải đầu, và healthcheck `timlai_worker` chỉ ping Redis mà không kiểm tra RQ worker sống. | Tự động tải atomic checkpoint Swin-T OGC mặc định nếu thiếu (`GDINO_AUTO_DOWNLOAD=true`) trong `backend/gdino_service/server.py`; `/health` của `gdino_service` & `ocr_service` trả HTTP 503 khi model chưa nạp; tăng `HEALTHCHECK --start-period=180s` ở cả hai Dockerfile; sửa healthcheck `timlai_worker` trong `docker-compose.yml` kiểm tra `Worker.all(connection=conn)` có worker đăng ký thực sự. | ✅ Đã sửa |
+| 6.2 | Trung bình | `ClipEmbedder` bỏ qua biến môi trường `FASTEMBED_CACHE_PATH`; `backend/Dockerfile` không multi-stage, copy `app/` trước khi cài dependencies (hỏng layer cache), giữ lại `build-essential` và chạy quyền `root`. | Thêm `resolve_fastembed_cache_dir()` đọc `FASTEMBED_CACHE_PATH` trong `backend/app/ai/embedding/clip_embedder.py`; viết lại `backend/Dockerfile` 2 stage (`builder` cài deps bằng `uv sync --frozen --no-dev --no-install-project` trước khi copy code, `runtime` không có compiler và chạy bằng user non-root `appuser`). | ✅ Đã sửa |
+| 6.3 | Trung bình | `frontend/nginx.conf` giới hạn `client_max_body_size 20m` và `proxy_read_timeout 120s`, thiếu security headers và chưa tách chính sách cache cho `index.html` vs `/assets/`. | Nâng `client_max_body_size 50m`, `proxy_send_timeout`/`proxy_read_timeout 300s`, bổ sung `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, cấu hình `no-cache` cho `/index.html` và `public, max-age=31536000, immutable` cho `/assets/`. | ✅ Đã sửa |
+| 6.4 | Trung bình | Thiếu khai báo tường minh `opencv-python`, `pillow`, `numpy`, `requests` trong `pyproject.toml`; `start_all.{ps1,sh,bat}` chưa chạy RQ worker & lỗi đường dẫn/dọn tiến trình; `check_all.sh` bỏ qua khi thiếu `.venv`/`node_modules`; `Makefile` chỉ chạy POSIX và `make lint` tự ghi đè file. | Khai báo tường minh `opencv-python`, `pillow`, `numpy`, `requests` trong `backend/pyproject.toml` (tránh xung đột với `rapidocr-onnxruntime`) và đồng bộ `uv.lock`; nâng cấp `start_all.{ps1,sh,bat}` khởi chạy đủ Backend + RQ Worker + Frontend (sửa `cd /d "%~dp0backend"` ở `.bat`, dọn tiến trình con ở `.sh`); nâng cấp `check_all.sh` tự nhận diện Windows/Linux và fail rõ khi thiếu môi trường; chuẩn hóa `backend/Makefile` đa nền tảng với `ruff format --check app/` trong `make lint`. | ✅ Đã sửa |
 
 ---
 
@@ -147,8 +149,19 @@ frontend npm run lint -> 0 errors, 13 warnings (sẽ dọn sạch về 0 ở Đ�
 frontend npm run build -> built cleanly (452ms)
 ```
 
-### Đợt 5 (2026-12-04)
+### Đợt 5 (2026-12-04 — Commit `648585b`)
 ```text
 frontend npm run lint -> Found 0 warnings and 0 errors (27 files, 104 rules)
 frontend npm run build -> built cleanly (449ms)
+```
+
+### Đợt 6 (2026-12-04 — Kiểm định toàn hệ thống cuối cùng)
+```text
+uv lock -> Resolved 105 packages in 1.54s
+ruff format --check app/ -> 82 files already formatted
+ruff check app/ tests/ ocr_service/ gdino_service/ -> All checks passed!
+pytest -q tests/ -> 155 passed, 2 warnings in 8.64s (tăng +32 test mới so với baseline 123)
+docker compose config -q -> exit 0
+frontend npm run lint -> Found 0 warnings and 0 errors (27 files, 104 rules)
+frontend npm run build -> built cleanly (459ms)
 ```

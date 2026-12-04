@@ -17,9 +17,17 @@ logger = logging.getLogger(__name__)
 CLIP_MODEL_NAME = "Qdrant/clip-ViT-B-32-vision"
 EMBEDDING_DIM = 512
 
-# Lưu cache model trong thư mục backend/.cache/fastembed để không phải tải lại
-# (mặc định fastembed lưu ở thư mục Temp của hệ điều hành, có thể bị xoá).
-_DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[3] / ".cache" / "fastembed"
+
+# Lưu cache model theo biến môi trường FASTEMBED_CACHE_PATH (hoặc fallback về backend/.cache/fastembed)
+# để không phải tải lại khi khởi động container / worker.
+def resolve_fastembed_cache_dir() -> Path:
+    env_path = os.environ.get("FASTEMBED_CACHE_PATH", "").strip()
+    if env_path:
+        return Path(env_path)
+    return Path(__file__).resolve().parents[3] / ".cache" / "fastembed"
+
+
+_DEFAULT_CACHE_DIR = resolve_fastembed_cache_dir()
 
 
 def l2_normalize(vector, eps: float = 1e-12) -> list[float]:
@@ -42,9 +50,9 @@ class ClipEmbedder:
     - Thread-safe: dùng lock để tránh tải model nhiều lần khi có nhiều background task song song.
     """
 
-    def __init__(self, model_name: str = CLIP_MODEL_NAME, cache_dir: Path = _DEFAULT_CACHE_DIR):
+    def __init__(self, model_name: str = CLIP_MODEL_NAME, cache_dir: Path | None = None):
         self.model_name = model_name
-        self.cache_dir = cache_dir
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else resolve_fastembed_cache_dir()
         self._model = None
         self._load_lock = threading.Lock()
         self._infer_lock = threading.Lock()

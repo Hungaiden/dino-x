@@ -21,8 +21,51 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 SERVICE_DIR = Path(__file__).resolve().parent
 WEIGHTS_DIR = SERVICE_DIR / "weights"
 MMDET_DIR = Path(os.environ.get("MMDET_DIR", str(SERVICE_DIR / "mmdetection")))
+DEFAULT_SWINT_CKPT_NAME = "groundingdino_swint_ogc_mmdet-822d7e9d.pth"
+DEFAULT_SWINT_CKPT_URL = (
+    "https://download.openmmlab.com/mmdetection/v3.0/grounding_dino/"
+    "groundingdino_swint_ogc_mmdet-822d7e9d.pth"
+)
 MAX_IMAGE_BYTES = 15 * 1024 * 1024  # 15 MB safety cap
 _infer_lock = threading.Lock()
+
+
+def _ensure_default_checkpoint_if_missing(ckpt_path: str) -> None:
+    """Downloads the default pre-trained Swin-T OGC checkpoint on fresh clones when missing."""
+    target = Path(ckpt_path)
+    if target.exists() and target.stat().st_size > 0:
+        return
+    if target.name != DEFAULT_SWINT_CKPT_NAME:
+        return
+    if not _env_flag("GDINO_AUTO_DOWNLOAD", default=True):
+        return
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_target = target.with_suffix(target.suffix + ".tmp")
+    logger.info(
+        "Default Grounding DINO checkpoint missing at %s; downloading from %s ...",
+        target,
+        DEFAULT_SWINT_CKPT_URL,
+    )
+    try:
+        req = urllib.request.Request(
+            DEFAULT_SWINT_CKPT_URL, headers={"User-Agent": "GDINO-Service/1.0"}
+        )
+        with urllib.request.urlopen(req, timeout=300) as resp, open(tmp_target, "wb") as out:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+        os.replace(tmp_target, target)
+        logger.info("Downloaded Grounding DINO checkpoint to %s", target)
+    except Exception:
+        if tmp_target.exists():
+            try:
+                tmp_target.unlink()
+            except OSError:
+                pass
+        raise
 
 
 def resolve_model_paths() -> tuple[str, str]:
@@ -166,6 +209,7 @@ async def lifespan(app: FastAPI):
     from mmdet.apis import DetInferencer
 
     cfg_path, ckpt_path = resolve_model_paths()
+    _ensure_default_checkpoint_if_missing(ckpt_path)
     device = os.environ.get("GDINO_DEVICE") or ("cuda:0" if torch.cuda.is_available() else "cpu")
 
     logger.info("Loading Grounding DINO on device=%s ...", device)
@@ -189,9 +233,12 @@ app = FastAPI(
 
 @app.get("/health")
 def health_check() -> dict[str, Any]:
+    model_loaded = getattr(app.state, "inferencer", None) is not None
+    if not model_loaded:
+        raise HTTPException(status_code=503, detail="Grounding DINO model is not loaded.")
     return {
         "status": "ok",
-        "model_loaded": getattr(app.state, "inferencer", None) is not None,
+        "model_loaded": True,
         "device": getattr(app.state, "device", "unknown"),
         "config_path": getattr(app.state, "config_path", ""),
         "weights_path": getattr(app.state, "weights_path", ""),
