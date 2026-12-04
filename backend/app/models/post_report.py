@@ -23,7 +23,9 @@ class PostReport(Base):
     )
     reason = Column(String(64), nullable=False)
     details = Column(Text, nullable=True)
-    status = Column(String(32), nullable=False, server_default="pending", default="pending")
+    status = Column(
+        String(32), nullable=False, server_default="pending", default="pending", index=True
+    )
     reviewed_by = Column(
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),

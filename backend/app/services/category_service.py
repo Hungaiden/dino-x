@@ -2,12 +2,12 @@ import uuid
 from typing import Any
 
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.category import Category
 from app.models.enums import PostStatusEnum
 from app.models.post import Post
-from app.repositories.category_repo import category_repo
 
 
 class CategoryAlreadyExistsError(Exception):
@@ -17,11 +17,11 @@ class CategoryAlreadyExistsError(Exception):
 class CategoryService:
     @staticmethod
     def get_all_categories(db: Session) -> list[Category]:
-        return category_repo.get_multi(db)
+        return db.query(Category).order_by(Category.name.asc()).limit(500).all()
 
     @staticmethod
     def list_categories_with_counts(db: Session) -> list[dict[str, Any]]:
-        categories = category_repo.get_multi(db)
+        categories = db.query(Category).order_by(Category.name.asc()).limit(500).all()
         total_rows = (
             db.query(Post.category_id, func.count(Post.id))
             .filter(Post.category_id.isnot(None))
@@ -64,8 +64,12 @@ class CategoryService:
 
         cat = Category(name=norm_name, name_vi=name_vi.strip(), icon=icon.strip() if icon else None)
         db.add(cat)
-        db.commit()
-        db.refresh(cat)
+        try:
+            db.commit()
+            db.refresh(cat)
+        except IntegrityError as err:
+            db.rollback()
+            raise CategoryAlreadyExistsError(f"Danh mục '{norm_name}' đã tồn tại.") from err
         return cat
 
     @staticmethod
@@ -96,8 +100,12 @@ class CategoryService:
         if icon is not None:
             cat.icon = icon.strip() or None
 
-        db.commit()
-        db.refresh(cat)
+        try:
+            db.commit()
+            db.refresh(cat)
+        except IntegrityError as err:
+            db.rollback()
+            raise CategoryAlreadyExistsError("Tên danh mục đã tồn tại.") from err
         return cat
 
     @staticmethod

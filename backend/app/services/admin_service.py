@@ -17,6 +17,16 @@ from app.models.user import User
 from app.repositories.card_ocr_repo import card_ocr_repo
 from app.repositories.user_repo import user_repo
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_csv_cell(value: Any) -> str:
+    """Ngăn chặn Excel CSV Formula Injection bằng tiền tố dấu nháy đơn."""
+    text_val = "" if value is None else str(value)
+    if text_val and text_val[0] in _CSV_FORMULA_PREFIXES:
+        return f"'{text_val}"
+    return text_val
+
 
 class AdminService:
     def create_post_report(
@@ -31,6 +41,20 @@ class AdminService:
         post = db.query(Post).filter(Post.id == post_id).first()
         if post is None:
             raise LookupError(f"Post {post_id} not found.")
+        if post.user_id is not None and post.user_id == reporter.id:
+            raise ValueError("Bạn không thể tự báo cáo bài đăng của chính mình.")
+
+        existing_pending = (
+            db.query(PostReport)
+            .filter(
+                PostReport.post_id == post.id,
+                PostReport.reporter_id == reporter.id,
+                PostReport.status == "pending",
+            )
+            .first()
+        )
+        if existing_pending is not None:
+            raise ValueError("Bạn đã gửi báo cáo cho bài đăng này và đang chờ Quản trị viên xử lý.")
 
         report = PostReport(
             post_id=post.id,
@@ -294,16 +318,41 @@ class AdminService:
         if post is None:
             raise LookupError(f"Post {report.post_id} not found.")
 
+        now_utc = datetime.now(timezone.utc)
         if action == "hide_post":
             post.status = PostStatusEnum.closed
             report.status = "resolved_hidden"
+            # Từ chối mọi match đang chờ liên quan bài bị ẩn và đóng các report trùng bài
+            db.query(MatchResult).filter(
+                MatchResult.status == MatchStatusEnum.pending,
+                or_(MatchResult.lost_post_id == post.id, MatchResult.found_post_id == post.id),
+            ).update(
+                {
+                    MatchResult.status: MatchStatusEnum.rejected,
+                    MatchResult.lost_confirmed: False,
+                    MatchResult.found_confirmed: False,
+                },
+                synchronize_session=False,
+            )
+            db.query(PostReport).filter(
+                PostReport.post_id == post.id,
+                PostReport.id != report.id,
+                PostReport.status == "pending",
+            ).update(
+                {
+                    PostReport.status: "resolved_hidden",
+                    PostReport.reviewed_by: admin_user.id,
+                    PostReport.reviewed_at: now_utc,
+                },
+                synchronize_session=False,
+            )
         elif action == "dismiss":
             report.status = "dismissed"
         else:
             raise ValueError(f"Hành động không hợp lệ: {action}")
 
         report.reviewed_by = admin_user.id
-        report.reviewed_at = datetime.now(timezone.utc)
+        report.reviewed_at = now_utc
         db.commit()
 
         return {
@@ -325,6 +374,21 @@ class AdminService:
             .filter(Post.id.in_(post_ids))
             .update({Post.status: status}, synchronize_session=False)
         )
+        if status == PostStatusEnum.closed and post_ids:
+            db.query(MatchResult).filter(
+                MatchResult.status == MatchStatusEnum.pending,
+                or_(
+                    MatchResult.lost_post_id.in_(post_ids),
+                    MatchResult.found_post_id.in_(post_ids),
+                ),
+            ).update(
+                {
+                    MatchResult.status: MatchStatusEnum.rejected,
+                    MatchResult.lost_confirmed: False,
+                    MatchResult.found_confirmed: False,
+                },
+                synchronize_session=False,
+            )
         db.commit()
         return {"updated_count": int(updated), "status": status}
 
@@ -422,6 +486,9 @@ class AdminService:
             target.role = role
         if is_active is not None:
             target.is_active = is_active
+            if is_active is False:
+                curr_tv = getattr(target, "token_version", 1)
+                target.token_version = (curr_tv if isinstance(curr_tv, int) else 1) + 1
 
         db.commit()
         db.refresh(target)
@@ -464,11 +531,11 @@ class AdminService:
                     str(p.id),
                     getattr(p.post_type, "value", str(p.post_type)),
                     getattr(p.status, "value", str(p.status)),
-                    p.title,
-                    (cat.name_vi or cat.name) if cat else "",
-                    p.location_name or "",
-                    author.full_name if author else "",
-                    author.email if author else "",
+                    _sanitize_csv_cell(p.title),
+                    _sanitize_csv_cell((cat.name_vi or cat.name) if cat else ""),
+                    _sanitize_csv_cell(p.location_name or ""),
+                    _sanitize_csv_cell(author.full_name if author else ""),
+                    _sanitize_csv_cell(author.email if author else ""),
                     p.event_time.isoformat() if p.event_time else "",
                     p.created_at.isoformat() if p.created_at else "",
                 ]

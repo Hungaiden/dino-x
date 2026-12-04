@@ -81,6 +81,8 @@ class AdminReportPostSummary(BaseModel):
     author_name: str | None = None
     primary_image_url: str | None = None
     image_urls: list[str] = []
+    raw_image_urls: list[str] = []
+    blurred_image_urls: list[str] = []
     card_ocr_results: list[CardOCRRecordResponse] = []
     created_at: datetime | None = None
 

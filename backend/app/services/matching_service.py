@@ -220,6 +220,15 @@ class MatchingService:
             raise LookupError(f"Post {post_id} not found.")
 
         selected_algo = self._resolve_algorithm(algorithm)
+        if post.status != PostStatusEnum.active:
+            return {
+                "post_id": str(post.id),
+                "post_type": post.post_type,
+                "algorithm": selected_algo,
+                "matches_created": 0,
+                "matches_updated": 0,
+                "top_matches": [],
+            }
         target_post_type = (
             PostTypeEnum.found if post.post_type == PostTypeEnum.lost else PostTypeEnum.lost
         )
@@ -473,12 +482,16 @@ class MatchingService:
                 existing_by_pair.setdefault((r.lost_post_id, r.found_post_id), []).append(r)
 
         pair_eval_cache: dict[tuple[uuid.UUID, uuid.UUID], dict[str, Any]] = {}
-        for lp in lost_posts:
+        limited_lost = lost_posts[:limit_posts]
+        limited_found = found_posts[:limit_posts]
+        processed_post_ids = {p.id for p in limited_lost} | {p.id for p in limited_found}
+
+        for lp in limited_lost:
             l_all = objs_by_post.get(lp.id, [])
             l_prim = [(o, v) for o, v in l_all if o.is_primary]
             l_vecs = l_prim if l_prim else l_all
 
-            for fp in found_posts:
+            for fp in limited_found:
                 f_all = objs_by_post.get(fp.id, [])
                 f_prim = [(o, v) for o, v in f_all if o.is_primary]
                 f_vecs = f_prim if f_prim else f_all
@@ -496,10 +509,10 @@ class MatchingService:
                     pair_eval_cache[(lp.id, fp.id)] = eval_res
 
         selected_pairs: set[tuple[uuid.UUID, uuid.UUID]] = set()
-        for lp in lost_posts[:limit_posts]:
+        for lp in limited_lost:
             cands = [
                 (fp.id, float(pair_eval_cache[(lp.id, fp.id)]["scores"]["total_score"]))
-                for fp in found_posts
+                for fp in limited_found
                 if (lp.id, fp.id) in pair_eval_cache
                 and float(pair_eval_cache[(lp.id, fp.id)]["scores"]["total_score"]) >= min_score
             ]
@@ -507,10 +520,10 @@ class MatchingService:
             for fp_id, _ in cands[:top_k]:
                 selected_pairs.add((lp.id, fp_id))
 
-        for fp in found_posts[:limit_posts]:
+        for fp in limited_found:
             cands = [
                 (lp.id, float(pair_eval_cache[(lp.id, fp.id)]["scores"]["total_score"]))
-                for lp in lost_posts
+                for lp in limited_lost
                 if (lp.id, fp.id) in pair_eval_cache
                 and float(pair_eval_cache[(lp.id, fp.id)]["scores"]["total_score"]) >= min_score
             ]
@@ -556,7 +569,18 @@ class MatchingService:
                 total_created += 1
 
         for rec in existing_all:
-            if rec.status == MatchStatusEnum.pending and rec.id not in kept_ids:
+            has_claim = bool(getattr(rec, "lost_confirmed", False)) or bool(
+                getattr(rec, "found_confirmed", False)
+            )
+            in_processed_scope = (
+                rec.lost_post_id in processed_post_ids and rec.found_post_id in processed_post_ids
+            )
+            if (
+                rec.status == MatchStatusEnum.pending
+                and not has_claim
+                and in_processed_scope
+                and rec.id not in kept_ids
+            ):
                 db.delete(rec)
 
         db.commit()
@@ -618,10 +642,11 @@ class MatchingService:
         is_source_lost = post.post_type == PostTypeEnum.lost
 
         query = db.query(MatchResult).filter(
+            MatchResult.status != MatchStatusEnum.rejected,
             or_(
                 MatchResult.lost_post_id == post.id,
                 MatchResult.found_post_id == post.id,
-            )
+            ),
         )
         # Bài Nhặt được (found): KHÔNG trả gợi ý AI thô; CHỈ trả yêu cầu nhận đồ đã được người mất gửi xác minh
         if not is_source_lost:
@@ -633,6 +658,7 @@ class MatchingService:
             )
 
         records = query.order_by(MatchResult.total_score.desc()).all()
+        records = [r for r in records if r.status != MatchStatusEnum.rejected]
         if not is_source_lost:
             records = [
                 r
@@ -945,23 +971,33 @@ class MatchingService:
             )
 
         items.sort(key=lambda item: item["scores"]["total_score"], reverse=True)
+        total_items = len(items)
         items = items[:limit]
 
         return {
             "post_id": str(post.id),
             "post_type": post.post_type,
-            "total": len(items),
+            "total": total_items,
             "items": items,
         }
 
     def _load_match_and_posts(
-        self, db: Session, match_id: uuid.UUID
+        self, db: Session, match_id: uuid.UUID, *, for_update: bool = False
     ) -> tuple[MatchResult, Post, Post]:
-        record = match_result_repo.get(db, match_id)
+        use_row_lock = for_update and isinstance(db, Session)
+        if use_row_lock:
+            record = (
+                db.query(MatchResult).filter(MatchResult.id == match_id).with_for_update().first()
+            )
+        else:
+            record = match_result_repo.get(db, match_id)
         if record is None:
             raise LookupError(f"MatchResult {match_id} not found.")
         post_ids = [pid for pid in (record.lost_post_id, record.found_post_id) if pid is not None]
-        posts = {p.id: p for p in db.query(Post).filter(Post.id.in_(post_ids)).all()}
+        pq = db.query(Post).filter(Post.id.in_(post_ids))
+        if use_row_lock:
+            pq = pq.with_for_update()
+        posts = {p.id: p for p in pq.all()}
         lost_post = posts.get(record.lost_post_id)
         found_post = posts.get(record.found_post_id)
         if lost_post is None or found_post is None:
@@ -999,14 +1035,21 @@ class MatchingService:
         - Chỉ khi CẢ HAI phía cùng xác nhận (kể cả khi 1 trong 2 chủ bài có role='admin') thì mới
           chuyển sang `confirmed` và mở khóa thông tin liên hệ (SĐT/Email) của đối phương.
         """
-        record, lost_post, found_post = self._load_match_and_posts(db, match_id)
+        record, lost_post, found_post = self._load_match_and_posts(db, match_id, for_update=True)
         side = self._resolve_actor_side(lost_post, found_post, current_user)
 
         if record.status == MatchStatusEnum.rejected:
             raise ValueError("Gợi ý ghép cặp này đã bị từ chối trước đó.")
 
+        if lost_post.status != PostStatusEnum.active or found_post.status != PostStatusEnum.active:
+            raise ValueError(
+                "Chỉ có thể xác nhận khớp khi cả hai bài đăng đang ở trạng thái hoạt động."
+            )
+
         if verification_note is not None and verification_note.strip():
-            record.verification_note = verification_note.strip()
+            # Bảo vệ ghi chú xác minh của người báo mất khỏi bị ghi đè vô tình
+            if side in {"lost", "both"} or not getattr(record, "verification_note", None):
+                record.verification_note = verification_note.strip()
 
         if side == "lost":
             record.lost_confirmed = True
@@ -1068,10 +1111,9 @@ class MatchingService:
         record, lost_post, found_post = self._load_match_and_posts(db, match_id)
         self._resolve_actor_side(lost_post, found_post, current_user)
 
-        if (
-            record.status == MatchStatusEnum.confirmed
-            and lost_post.status == PostStatusEnum.resolved
-            and found_post.status == PostStatusEnum.resolved
+        if record.status == MatchStatusEnum.confirmed and (
+            lost_post.status == PostStatusEnum.resolved
+            or found_post.status == PostStatusEnum.resolved
         ):
             raise ValueError("Giao dịch này đã hoàn tất bàn giao đồ, không thể hủy.")
 
@@ -1103,20 +1145,22 @@ class MatchingService:
         1. Chuyển cả `lost_post` và `found_post` sang `resolved`.
         2. Đóng toàn bộ các `match_results` khác còn đang `pending` của 2 bài đăng này sang `rejected`.
         """
-        record, lost_post, found_post = self._load_match_and_posts(db, match_id)
+        record, lost_post, found_post = self._load_match_and_posts(db, match_id, for_update=True)
         self._resolve_actor_side(lost_post, found_post, current_user)
 
         if record.status != MatchStatusEnum.confirmed:
             raise ValueError("Cần cả hai bên xác nhận khớp (confirmed) trước khi hoàn tất trả đồ.")
+        if lost_post.status != PostStatusEnum.active or found_post.status != PostStatusEnum.active:
+            raise ValueError("Một trong hai bài đăng đã hoàn tất trao trả hoặc bị đóng trước đó.")
 
         lost_post.status = PostStatusEnum.resolved
         found_post.status = PostStatusEnum.resolved
 
-        other_pending = (
+        other_open = (
             db.query(MatchResult)
             .filter(
                 MatchResult.id != record.id,
-                MatchResult.status == MatchStatusEnum.pending,
+                MatchResult.status != MatchStatusEnum.rejected,
                 or_(
                     MatchResult.lost_post_id == lost_post.id,
                     MatchResult.found_post_id == found_post.id,
@@ -1124,10 +1168,11 @@ class MatchingService:
             )
             .all()
         )
-        for other in other_pending:
+        for other in other_open:
             other.status = MatchStatusEnum.rejected
             other.lost_confirmed = False
             other.found_confirmed = False
+            other.confirmed_at = None
 
         db.commit()
         return {
@@ -1135,7 +1180,7 @@ class MatchingService:
             "resolved": True,
             "lost_post_id": str(lost_post.id),
             "found_post_id": str(found_post.id),
-            "closed_pending_matches": len(other_pending),
+            "closed_pending_matches": len(other_open),
         }
 
     def update_match_status(
@@ -1158,15 +1203,18 @@ class MatchingService:
         if status == MatchStatusEnum.rejected:
             return self.reject_match(db, match_id, current_user=current_user)
 
-        # Đặt lại về pending chỉ cho admin
-        record, lost_post, found_post = self._load_match_and_posts(db, match_id)
-        side = self._resolve_actor_side(lost_post, found_post, current_user)
-        if side != "admin":
+        # Đặt lại về pending chỉ cho admin (kể cả khi admin cũng là chủ 1 trong 2 bài)
+        record, lost_post, found_post = self._load_match_and_posts(db, match_id, for_update=True)
+        if getattr(current_user, "role", "user") != "admin":
             raise PermissionError("Chỉ quản trị viên mới có thể đặt lại trạng thái về pending.")
         record.status = MatchStatusEnum.pending
         record.lost_confirmed = False
         record.found_confirmed = False
         record.confirmed_at = None
+        if lost_post.status == PostStatusEnum.resolved:
+            lost_post.status = PostStatusEnum.active
+        if found_post.status == PostStatusEnum.resolved:
+            found_post.status = PostStatusEnum.active
         db.commit()
         return {
             "match_id": str(record.id),

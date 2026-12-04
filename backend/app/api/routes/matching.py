@@ -137,7 +137,7 @@ def get_matches_for_post(
         DEFAULT_PRODUCTION_ALGORITHM,
         description="Thuật toán ghép đa ảnh Nhóm A để xếp hạng & hiển thị",
     ),
-    current_user: User | None = Depends(dependencies.get_optional_current_user),
+    current_user: User = Depends(dependencies.get_current_user),
     db: Session = Depends(dependencies.get_db),
 ):
     """Lấy danh sách gợi ý ghép cặp đầy đủ breakdown điểm; thông tin liên hệ chỉ mở khi cả 2 bên đã xác nhận."""

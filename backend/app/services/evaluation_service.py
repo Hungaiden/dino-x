@@ -376,7 +376,7 @@ class EvaluationService:
                             for cand_f, ev in l2f_candidates_eval
                             if ev["combos_by_algo"][ak][ck] > 0.0
                         ],
-                        key=lambda x: (x[1], x[2], 1 if x[0].id == found_p.id else 0),
+                        key=lambda x: (x[1], x[2], str(x[0].id)),
                         reverse=True,
                     )
                     rk_l2f = next(
@@ -404,7 +404,7 @@ class EvaluationService:
                             for cand_l, ev in f2l_candidates_eval
                             if ev["combos_by_algo"][ak][ck] > 0.0
                         ],
-                        key=lambda x: (x[1], x[2], 1 if x[0].id == lost_p.id else 0),
+                        key=lambda x: (x[1], x[2], str(x[0].id)),
                         reverse=True,
                     )
                     rk_f2l = next(

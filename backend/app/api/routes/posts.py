@@ -57,9 +57,17 @@ def list_posts(
     search: str | None = Query(None, description="Từ khóa tìm kiếm tiêu đề / mô tả / địa điểm"),
     skip: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=100),
+    current_user: User | None = Depends(dependencies.get_optional_current_user),
     db: Session = Depends(dependencies.get_db),
 ):
     """Lấy danh sách bài đăng có phân trang và bộ lọc."""
+    if post_status == PostStatusEnum.closed and (
+        current_user is None or getattr(current_user, "role", "user") != "admin"
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Chỉ Quản trị viên mới có quyền xem danh sách bài đăng đã bị ẩn/đóng.",
+        )
     return post_service.list_posts(
         db,
         post_type=post_type,
@@ -245,11 +253,12 @@ def get_posts_for_map(
 @router.get("/{post_id}", response_model=PostDetailResponse)
 def get_post_detail(
     post_id: uuid.UUID,
+    current_user: User | None = Depends(dependencies.get_optional_current_user),
     db: Session = Depends(dependencies.get_db),
 ):
     """Lấy chi tiết đầy đủ của 1 bài đăng kèm ảnh, vật thể AI và kết quả OCR thẻ (đã che PII)."""
     try:
-        return post_service.get_post_detail(db, post_id)
+        return post_service.get_post_detail(db, post_id, current_user=current_user)
     except LookupError as err:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
 
@@ -258,10 +267,14 @@ def get_post_detail(
 def update_post(
     post_id: uuid.UUID,
     payload: PostUpdateRequest,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(dependencies.get_current_user),
     db: Session = Depends(dependencies.get_db),
 ):
     """Chỉnh sửa nội dung bài đăng (chỉ chủ bài đăng hoặc admin)."""
+    resolved_loc = (
+        payload.location_name if payload.location_name is not None else payload.address_text
+    )
     try:
         updated = post_service.update_post(
             db,
@@ -270,9 +283,19 @@ def update_post(
             title=payload.title,
             description=payload.description,
             category_id=payload.category_id,
-            location_name=payload.location_name or payload.address_text,
+            location_name=resolved_loc,
             event_time=payload.event_time,
         )
+        if updated.status == PostStatusEnum.active:
+            try:
+                ai_job_queue.enqueue_post_pipeline(
+                    updated.id,
+                    background_tasks=background_tasks,
+                    force_reprocess=False,
+                    run_matching=True,
+                )
+            except Exception:
+                pass
         return {
             "id": updated.id,
             "user_id": updated.user_id,
@@ -294,6 +317,8 @@ def update_post(
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
     except PermissionError as err:
         raise HTTPException(status_code=403, detail=str(err)) from err
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
 
 
 @router.patch("/{post_id}/status")
@@ -319,21 +344,35 @@ def update_post_status(
 def update_post_location(
     post_id: uuid.UUID,
     payload: PostLocationUpdateRequest,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(dependencies.get_current_user),
     db: Session = Depends(dependencies.get_db),
 ):
     """Cập nhật tọa độ chính, địa chỉ chữ, bán kính và danh sách điểm lộ trình (route_points) của bài đăng."""
+    resolved_loc = (
+        payload.location_name if payload.location_name is not None else payload.address_text
+    )
     try:
         updated = post_service.update_post_location(
             db,
             post_id,
             current_user=current_user,
-            location_name=payload.location_name or payload.address_text,
+            location_name=resolved_loc,
             latitude=payload.latitude,
             longitude=payload.longitude,
             radius_meters=payload.radius_meters,
             route_points=payload.route_points,
         )
+        if updated.status == PostStatusEnum.active:
+            try:
+                ai_job_queue.enqueue_post_pipeline(
+                    updated.id,
+                    background_tasks=background_tasks,
+                    force_reprocess=False,
+                    run_matching=True,
+                )
+            except Exception:
+                pass
         return {
             "id": str(updated.id),
             "location_name": updated.location_name,
@@ -347,6 +386,8 @@ def update_post_location(
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
     except PermissionError as err:
         raise HTTPException(status_code=403, detail=str(err)) from err
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
 
 
 @router.delete("/{post_id}", response_model=PostDeleteResponse)

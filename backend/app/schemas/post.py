@@ -21,7 +21,7 @@ class PostLocationUpdateRequest(BaseModel):
     latitude: float | None = Field(None, ge=-90.0, le=90.0)
     longitude: float | None = Field(None, ge=-180.0, le=180.0)
     radius_meters: float = Field(300.0, ge=10.0, le=10000.0)
-    route_points: list[RoutePointSchema] | None = None
+    route_points: list[RoutePointSchema] | None = Field(None, max_length=5)
 
 
 class PostUpdateRequest(BaseModel):

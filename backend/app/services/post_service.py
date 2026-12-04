@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import uuid
 from datetime import datetime
 from typing import Any
@@ -113,19 +114,24 @@ def normalize_location_payload(
     - Tọa độ chính (latitude, longitude) luôn lấy bằng tọa độ của điểm đầu tiên route_points[0].
     - Nếu chỉ truyền (latitude, longitude) mà không truyền route_points, tự động tạo route_points có 1 phần tử.
     """
-    radius = (
-        float(radius_meters)
-        if radius_meters is not None and float(radius_meters) > 0
-        else DEFAULT_ROUTE_RADIUS_METERS
-    )
+    radius = DEFAULT_ROUTE_RADIUS_METERS
+    if radius_meters is not None:
+        r_val = float(radius_meters)
+        if not math.isfinite(r_val) or r_val < 10.0 or r_val > 10000.0:
+            raise ValueError("Bán kính tìm kiếm phải nằm trong khoảng 10m đến 10.000m.")
+        radius = r_val
 
     parsed_points: list[dict[str, Any]] = []
     raw_list: list[Any] = []
 
     if isinstance(route_points, str) and route_points.strip():
-        loaded = json.loads(route_points)
-        if isinstance(loaded, list):
-            raw_list = loaded
+        try:
+            loaded = json.loads(route_points)
+        except json.JSONDecodeError as err:
+            raise ValueError("Định dạng JSON của route_points không hợp lệ.") from err
+        if not isinstance(loaded, list):
+            raise ValueError("route_points phải là một mảng tọa độ.")
+        raw_list = loaded
     elif isinstance(route_points, list):
         raw_list = route_points
 
@@ -136,13 +142,22 @@ def normalize_location_payload(
             lat_val = item.get("latitude")
             lng_val = item.get("longitude")
             if lat_val is not None and lng_val is not None:
+                f_lat = float(lat_val)
+                f_lng = float(lng_val)
+                if not (
+                    math.isfinite(f_lat)
+                    and math.isfinite(f_lng)
+                    and -90.0 <= f_lat <= 90.0
+                    and -180.0 <= f_lng <= 180.0
+                ):
+                    raise ValueError("Tọa độ điểm lộ trình không hợp lệ.")
                 pt_dict: dict[str, Any] = {
                     "order": int(item.get("order", idx + 1)),
-                    "latitude": float(lat_val),
-                    "longitude": float(lng_val),
+                    "latitude": f_lat,
+                    "longitude": f_lng,
                 }
                 if item.get("note"):
-                    pt_dict["note"] = str(item["note"])
+                    pt_dict["note"] = str(item["note"])[:255]
                 parsed_points.append(pt_dict)
 
     parsed_points.sort(key=lambda p: p["order"])
@@ -163,6 +178,13 @@ def normalize_location_payload(
     if latitude is not None and longitude is not None:
         rep_lat = float(latitude)
         rep_lng = float(longitude)
+        if not (
+            math.isfinite(rep_lat)
+            and math.isfinite(rep_lng)
+            and -90.0 <= rep_lat <= 90.0
+            and -180.0 <= rep_lng <= 180.0
+        ):
+            raise ValueError("Tọa độ vị trí không hợp lệ.")
         single_route = [{"order": 1, "latitude": rep_lat, "longitude": rep_lng}]
         return rep_lat, rep_lng, radius, single_route
 
@@ -186,10 +208,18 @@ class PostService:
         route_points: str | list[Any] | None = None,
         user_id: uuid.UUID | None = None,
     ) -> Post:
+        clean_title = (title or "").strip()
+        if len(clean_title) < 2:
+            raise ValueError("Tiêu đề bài đăng phải có ít nhất 2 ký tự.")
         if not files:
             raise ValueError("Vui lòng tải lên ít nhất 1 ảnh.")
         if len(files) > MAX_POST_IMAGES:
             raise ValueError(f"Mỗi bài đăng chỉ được tải lên tối đa {MAX_POST_IMAGES} ảnh.")
+
+        if category_id is not None:
+            cat_exists = db.query(Category).filter(Category.id == category_id).first()
+            if cat_exists is None:
+                raise ValueError("Danh mục đồ vật không tồn tại.")
 
         validated_uploads: list[tuple[bytes, str, str]] = [
             read_and_validate_upload_sync(f) for f in files
@@ -413,11 +443,25 @@ class PostService:
         return {"total": total, "skip": skip, "limit": limit, "items": items}
 
     @staticmethod
-    def get_post_detail(db: Session, post_id: uuid.UUID) -> dict[str, Any]:
+    def get_post_detail(
+        db: Session,
+        post_id: uuid.UUID,
+        *,
+        current_user: User | None = None,
+    ) -> dict[str, Any]:
         """Lấy chi tiết đầy đủ của 1 bài đăng kèm ảnh, vật thể AI và kết quả OCR đã che PII."""
         post = db.query(Post).filter(Post.id == post_id).first()
         if post is None:
             raise LookupError(f"Post {post_id} not found.")
+        if post.status == PostStatusEnum.closed:
+            is_admin = current_user is not None and getattr(current_user, "role", "user") == "admin"
+            is_owner = (
+                current_user is not None
+                and post.user_id is not None
+                and post.user_id == current_user.id
+            )
+            if not (is_admin or is_owner):
+                raise LookupError(f"Post {post_id} not found.")
 
         cat = (
             db.query(Category).filter(Category.id == post.category_id).first()
@@ -531,13 +575,19 @@ class PostService:
         _assert_post_owner_or_admin(post, current_user)
 
         if title is not None:
-            post.title = title.strip()
+            clean_t = title.strip()
+            if len(clean_t) < 2:
+                raise ValueError("Tiêu đề bài đăng phải có ít nhất 2 ký tự.")
+            post.title = clean_t
         if description is not None:
             post.description = description
         if category_id is not None:
+            cat_exists = db.query(Category).filter(Category.id == category_id).first()
+            if cat_exists is None:
+                raise ValueError("Danh mục đồ vật không tồn tại.")
             post.category_id = category_id
         if location_name is not None:
-            post.location_name = location_name
+            post.location_name = location_name.strip() or None
         if event_time is not None:
             post.event_time = event_time
 
@@ -557,6 +607,16 @@ class PostService:
         if post is None:
             raise LookupError(f"Post {post_id} not found.")
         _assert_post_owner_or_admin(post, current_user)
+
+        is_admin = getattr(current_user, "role", "user") == "admin"
+        if (
+            post.status == PostStatusEnum.closed
+            and status != PostStatusEnum.closed
+            and not is_admin
+        ):
+            raise PermissionError(
+                "Bài đăng đã bị đóng/ẩn. Chỉ Quản trị viên mới có quyền mở lại bài đăng này."
+            )
 
         post.status = status
         db.commit()
@@ -648,6 +708,7 @@ class PostService:
         category_id: uuid.UUID | None = None,
         search: str | None = None,
         include_without_coords: bool = False,
+        limit: int = 300,
     ) -> list[dict[str, Any]]:
         query = db.query(Post).filter(Post.status == PostStatusEnum.active)
         if not include_without_coords:
@@ -666,7 +727,8 @@ class PostService:
                 )
             )
 
-        posts = query.order_by(Post.created_at.desc()).all()
+        safe_limit = max(1, min(int(limit), 500))
+        posts = query.order_by(Post.created_at.desc()).limit(safe_limit).all()
         if not posts:
             return []
 

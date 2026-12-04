@@ -20,8 +20,8 @@ from app.models import Base
 from app.core.config import settings
 target_metadata = Base.metadata
 
-# Override sqlalchemy.url with the one from our settings
-config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
+# Override sqlalchemy.url with the one from our settings (escape '%' for ConfigParser)
+config.set_main_option("sqlalchemy.url", settings.DATABASE_URL.replace("%", "%%"))
 
 
 def include_object(object, name, type_, reflected, compare_to):

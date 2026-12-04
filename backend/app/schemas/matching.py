@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.models.enums import MatchStatusEnum
 from app.schemas.auth import UserContactSummary, UserPublicSummary
@@ -83,11 +83,11 @@ class PostMatchesResponse(BaseModel):
 
 class MatchStatusUpdateRequest(BaseModel):
     status: MatchStatusEnum
-    verification_note: str | None = None
+    verification_note: str | None = Field(None, max_length=1000)
 
 
 class MatchConfirmRequest(BaseModel):
-    verification_note: str | None = None
+    verification_note: str | None = Field(None, max_length=1000)
 
 
 class MatchConfirmResponse(BaseModel):

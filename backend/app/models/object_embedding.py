@@ -10,7 +10,12 @@ class ObjectEmbedding(Base):
     __tablename__ = "object_embeddings"
 
     id = Column(UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()"))
-    object_id = Column(UUID(as_uuid=True), ForeignKey("detected_objects.id", ondelete="CASCADE"))
+    object_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("detected_objects.id", ondelete="CASCADE"),
+        unique=True,
+        index=True,
+    )
     image_embedding = Column(Vector(512))
     model_name = Column(String)
     created_at = Column(DateTime(timezone=True), server_default=func.now())

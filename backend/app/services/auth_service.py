@@ -1,3 +1,4 @@
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.security import create_access_token, hash_password, verify_password
@@ -28,17 +29,27 @@ class AuthService:
         if existing is not None:
             raise EmailAlreadyRegisteredError("Email đã được đăng ký.")
 
-        user = user_repo.create_user(
-            db,
-            email=normalized_email,
-            password_hash=hash_password(password),
-            full_name=full_name,
-            phone=phone,
-            role="user",
+        try:
+            user = user_repo.create_user(
+                db,
+                email=normalized_email,
+                password_hash=hash_password(password),
+                full_name=full_name,
+                phone=phone,
+                role="user",
+            )
+            db.commit()
+            db.refresh(user)
+        except IntegrityError as err:
+            db.rollback()
+            raise EmailAlreadyRegisteredError("Email đã được đăng ký.") from err
+
+        tv = getattr(user, "token_version", 1)
+        token = create_access_token(
+            subject=str(user.id),
+            role=user.role or "user",
+            token_version=tv if isinstance(tv, int) else 1,
         )
-        db.commit()
-        db.refresh(user)
-        token = create_access_token(subject=str(user.id), role=user.role or "user")
         return user, token
 
     def login(self, db: Session, *, email: str, password: str) -> tuple[User, str]:
@@ -48,7 +59,12 @@ class AuthService:
         if not getattr(user, "is_active", True):
             raise InvalidCredentialsError("Tài khoản đã bị vô hiệu hóa.")
 
-        token = create_access_token(subject=str(user.id), role=user.role or "user")
+        tv = getattr(user, "token_version", 1)
+        token = create_access_token(
+            subject=str(user.id),
+            role=user.role or "user",
+            token_version=tv if isinstance(tv, int) else 1,
+        )
         return user, token
 
     def update_profile(
@@ -78,6 +94,8 @@ class AuthService:
         if not verify_password(current_password, user.password_hash):
             raise ValueError("Mật khẩu hiện tại không chính xác.")
         user.password_hash = hash_password(new_password)
+        curr_tv = getattr(user, "token_version", 1)
+        user.token_version = (curr_tv if isinstance(curr_tv, int) else 1) + 1
         db.commit()
 
 

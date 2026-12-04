@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import UUID4, BaseModel, ConfigDict, EmailStr, Field
+from pydantic import UUID4, BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 
 class UserRegisterRequest(BaseModel):
@@ -8,6 +8,14 @@ class UserRegisterRequest(BaseModel):
     password: str = Field(..., min_length=6, max_length=128)
     full_name: str = Field(..., min_length=2, max_length=120)
     phone: str | None = Field(None, max_length=32)
+
+    @field_validator("full_name")
+    @classmethod
+    def _strip_full_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if len(cleaned) < 2:
+            raise ValueError("Họ tên phải có ít nhất 2 ký tự.")
+        return cleaned
 
 
 class UserLoginRequest(BaseModel):
@@ -18,6 +26,16 @@ class UserLoginRequest(BaseModel):
 class UserProfileUpdateRequest(BaseModel):
     full_name: str | None = Field(None, min_length=2, max_length=120)
     phone: str | None = Field(None, max_length=32)
+
+    @field_validator("full_name")
+    @classmethod
+    def _strip_optional_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if len(cleaned) < 2:
+            raise ValueError("Họ tên phải có ít nhất 2 ký tự.")
+        return cleaned
 
 
 class ChangePasswordRequest(BaseModel):

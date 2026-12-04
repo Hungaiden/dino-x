@@ -2,7 +2,7 @@
 
 - **Ngày tạo:** 2026-12-04
 - **Phạm vi (Scope):** `fullstack` (`backend`, `frontend`, `ai-services`, `docker`, `infra`)
-- **Trạng thái:** `implementing` (Đợt 0–2: `verified`, Đợt 3: `implementing`, Đợt 4–6: `pending`)
+- **Trạng thái:** `implementing` (Đợt 0–3: `verified`, Đợt 4: `implementing`, Đợt 5–6: `pending`)
 
 ---
 
@@ -63,14 +63,16 @@ Tài liệu này là hồ sơ duy nhất theo dõi toàn bộ lỗi đã phát h
 
 ---
 
-### Đợt 3 — Logic Nghiệp Vụ Backend, Hợp Đồng API & DB Migration (`pending`)
+### Đợt 3 — Logic Nghiệp Vụ Backend, Hợp Đồng API & DB Migration (`verified`)
 
-- [ ] **3.1 `[Cao]`** Chặn public xem bài `closed` (bị Admin ẩn); chặn chủ bài tự mở lại bài bị Admin ẩn; tự động reject pending matches và đóng report trùng bài khi ẩn.
-- [ ] **3.2 `[Cao]`** Siết vòng đời Match (`confirm_match`, `resolve_match`, `update_match_status`, `backfill_matches`): yêu cầu 2 bài `active`, dùng `FOR UPDATE`, đóng cả `pending` lẫn `confirmed` khác khi resolve, bảo vệ `lost_confirmed`/`found_confirmed` trong backfill, sửa quyền Admin owner reset match.
-- [ ] **3.3 `[Cao]`** Sửa `POST /api/posts` trả 400/422 đúng cho lỗi validation (không nuốt thành 500 kèm raw error); validate `category_id`, tọa độ, `title`, `route_points`; enqueue/cập nhật lại matching khi sửa bài/vị trí.
-- [ ] **3.4 `[Cao]`** Thêm `token_version` vô hiệu hóa JWT cũ sau khi đổi mật khẩu; bắt `IntegrityError` -> 409 khi đăng ký/tạo danh mục trùng.
-- [ ] **3.5 `[Trung bình]`** Bổ sung `raw_image_urls`/`blurred_image_urls` vào `AdminReportPostSummary`; chống CSV Formula Injection; sửa `GET /api/matching/post/{id}` (401, lọc `rejected`, sửa `total`); đồng bộ `evaluation_service.py` với production matching; sửa lọc sau phân trang ở `get_detection_feed`.
-- [ ] **3.6 `[Cao]`** 1 bản Alembic Migration gom sạch: `UNIQUE(lost_post_id, found_post_id)`, `UNIQUE(object_id)`, `users.token_version`, B-tree & pgvector HNSW indexes; sửa escape `%` trong `alembic/env.py`; tối ưu truy vấn N+1 / full-table scan (pgvector `<=>`, `get_overview`, `backfill_card_blur`, giới hạn `/map`).
+| # | Mức độ | Lỗi phát hiện | Cách đã sửa | Trạng thái |
+| :- | :--- | :--- | :--- | :--- |
+| 3.1 | Cao | Bài bị Admin ẩn (`closed`) vẫn xem công khai qua `GET /api/posts?status=closed`, `GET /api/posts/{id}`; chính chủ tự mở lại bài `closed` được; ẩn bài không reject match đang chờ hay đóng report trùng bài. | Chặn non-admin query `status=closed` (403) và xem chi tiết bài `closed` (404); chặn user tự mở lại bài `closed` (`PermissionError` -> 403); `admin_service.review_report(hide_post)` và `bulk_update_post_status(closed)` tự reject match `pending` và đóng các report trùng bài; ngăn user tự báo cáo bài mình hoặc spam trùng report pending. | ✅ Đã sửa |
+| 3.2 | Cao | Vòng đời Match thiếu kiểm tra 2 bài `active`, thiếu row-lock `FOR UPDATE`, `resolve_match` bỏ sót match `confirmed` khác (double-resolve), `backfill_matches` xóa match đã có `lost_confirmed`/`found_confirmed` và ngoài `limit_posts`, Admin là chủ bài không reset được match. | Áp dụng `SELECT ... FOR UPDATE` trong `_load_match_and_posts(for_update=True)` trên session DB thật; bắt buộc 2 bài `active` khi confirm/resolve; `resolve_match` đóng mọi match `!= rejected`; bảo vệ `verification_note` của người mất; `backfill_matches` giữ nguyên match đã claim và giới hạn phạm vi cắt theo `limit_posts`; `match_post` bỏ qua bài không `active`; `update_match_status(pending)` kiểm tra `role == "admin"` trực tiếp. | ✅ Đã sửa |
+| 3.3 | Cao | Validation lỏng cho tạo/sửa bài (`title` trắng, `category_id` không tồn tại, tọa độ/bán kính/JSON sai trả 500, không xóa trống được `location_name`); sửa bài/vị trí không tính lại match; `/map` không giới hạn số dòng. | Validate chặt `title`, `category_id`, tọa độ/bán kính/JSON `route_points` trả HTTP 400; sửa `resolved_loc` giữ được `""` khi xóa địa chỉ; enqueue re-matching nền khi sửa bài/vị trí; giới hạn `get_map_posts(limit=300, max=500)`; siết schema `auth.py` (strip non-blank `full_name`), `post.py` (`route_points` max 5), `matching.py` (`verification_note` max 1000). | ✅ Đã sửa |
+| 3.4 | Cao | Đổi mật khẩu / khóa tài khoản không vô hiệu hóa JWT cũ; đăng ký / tạo danh mục trùng đồng thời trả 500 thay vì 409. | Thêm cột `users.token_version`, gắn claim `tv` vào JWT (`security.py`) và kiểm tra trong `dependencies.py`; tăng `token_version` khi `change_password` hoặc Admin khóa user; bắt `IntegrityError` -> rollback -> raise 409 conflict ở `auth_service` & `category_service`; sắp xếp và nâng trần `get_all_categories` lên 500. | ✅ Đã sửa |
+| 3.5 | Trung bình | `AdminReportPostSummary` cắt mất `raw_image_urls`/`blurred_image_urls`; CSV Formula Injection; `GET /api/matching/post/{id}` trả 403 thay 401, trả cả `rejected`, sai `total`; `evaluation_service` tie-breaker thiên vị ground-truth. | Thêm `raw_image_urls`/`blurred_image_urls` vào `AdminReportPostSummary`; thêm `_sanitize_csv_cell` chặn tiền tố `=+-@\t\r`; chuyển `GET /api/matching/post/{id}` dùng `get_current_user` (401), lọc `!= rejected`, tính `total` trước khi cắt `[:limit]`; dùng tie-breaker trung lập trong `evaluation_service.py`. | ✅ Đã sửa |
+| 3.6 | Cao | Thiếu ràng buộc unique & chỉ mục DB; `alembic/env.py` lỗi nếu password có `%`. | Escape `%` -> `%%` trong `alembic/env.py`; thêm constraint & index vào models (`MatchResult`, `ObjectEmbedding`, `Post`, `PostImage`, `DetectedObject`, `PostReport`, `User`) và chạy thành công migration idempotent `f4dc9972233e` (`alembic upgrade head`). | ✅ Đã sửa |
 
 ---
 
@@ -122,8 +124,15 @@ frontend npm run lint -> 0 errors, 11 warnings
 frontend npm run build -> built cleanly (470ms)
 ```
 
-### Đợt 2 (2026-12-04)
+### Đợt 2 (2026-12-04 — Commit `ec086ed`)
 ```text
 ruff check app/ tests/ ocr_service/ gdino_service/ -> All checks passed!
 pytest -q tests/ -> 142 passed, 2 warnings in 8.71s (gồm 8 test mới trong tests/test_ai_pipeline_phase2.py)
+```
+
+### Đợt 3 (2026-12-04)
+```text
+alembic upgrade head -> Running upgrade d67750630f27 -> f4dc9972233e (exit 0)
+ruff check app/ tests/ ocr_service/ gdino_service/ -> All checks passed!
+pytest -q tests/ -> 151 passed, 2 warnings in 8.59s (gồm 9 test mới trong tests/test_business_logic_phase3.py)
 ```
