@@ -447,30 +447,74 @@ def hash_card_number(raw_number: str, card_type: str, salt: str | None = None) -
 
 
 def sanitize_raw_ocr_text(raw_text: str, card_type: str) -> str:
-    """Che toàn bộ số thẻ ngân hàng (16 số) và số CCCD/GPLX/CMND (12/9 số) khỏi raw_ocr_text."""
+    """
+    Che toàn bộ dữ liệu nhạy cảm khỏi `raw_ocr_text` và `extracted_metadata["lines"]`:
+    - Dòng mã máy đọc mặt sau MRZ (`<<<`, `IDVNM...`)
+    - Số thẻ ngân hàng PAN 13–19 chữ số (liền hoặc tách nhóm khoảng trắng/gạch nối)
+    - Mã bảo mật CVV/CVC/CSC và hạn thẻ MM/YY (trên thẻ ngân hàng)
+    - Số CCCD / CMND / GPLX (12 số liền hoặc có dấu cách/chấm, 9 số CMND)
+    Giữ nguyên MSSV trên `student_card` theo chính sách nghiệp vụ đã xác nhận.
+    """
     if not raw_text:
         return ""
-    sanitized = raw_text
 
-    # 1. Che mọi chuỗi 16 số thẻ ngân hàng (liền hoặc tách nhóm 4-4-4-4)
-    def _mask_pan_match(match: re.Match[str]) -> str:
-        return mask_card_number(match.group(0), "bank_card")
+    sanitized_lines: list[str] = []
+    for line in raw_text.splitlines():
+        norm_ln = normalize_vn_text(line)
+        if "<<<" in line or re.search(r"<{2,}", line) or norm_ln.startswith("idvnm"):
+            sanitized_lines.append("[MRZ REDACTED]")
+        else:
+            sanitized_lines.append(line)
+    sanitized = "\n".join(sanitized_lines)
+
+    # 1. Che mã bảo mật CVV / CVC / CSC (3–4 chữ số)
+    def _mask_cvv_match(match: re.Match[str]) -> str:
+        prefix = match.group(1)
+        digits = match.group(2)
+        return f"{prefix}{'*' * len(digits)}"
 
     sanitized = re.sub(
-        r"(?<!\d)(?:\d{4}[\s\-]?){3}\d{4}(?!\d)",
+        r"(\b(?:cvv2?|cvc2?|csc)\s*[:\-]?\s*)(\d{3,4})\b",
+        _mask_cvv_match,
+        sanitized,
+        flags=re.IGNORECASE,
+    )
+
+    # 2. Che mọi chuỗi 13–19 chữ số thẻ ngân hàng (liền hoặc tách nhóm khoảng trắng/gạch nối)
+    def _mask_pan_match(match: re.Match[str]) -> str:
+        raw_val = match.group(0)
+        digits = _clean_digits(raw_val)
+        if 13 <= len(digits) <= 19:
+            return mask_card_number(raw_val, "bank_card")
+        return raw_val
+
+    sanitized = re.sub(
+        r"(?<!\d)\d(?:[\s\-]?\d){12,18}(?!\d)",
         _mask_pan_match,
         sanitized,
     )
 
-    # 2. Che mọi chuỗi 12 số CCCD (bắt đầu bằng 0) và mọi chuỗi 12/9 số trên CCCD/GPLX
+    # 3. Che hạn thẻ ngân hàng MM/YY (không đụng ngày sinh đầy đủ DD/MM/YYYY)
+    if card_type == "bank_card":
+        sanitized = re.sub(
+            r"(?<![/\-\d])(?:0[1-9]|1[0-2])\s*[/\-]\s*\d{2}(?![/\-\d])",
+            "**/**",
+            sanitized,
+        )
+
+    # 4. Che mọi chuỗi 12 số CCCD/GPLX (liền hoặc tách dấu cách/chấm) và 9 số CMND
     def _mask_cccd_match(match: re.Match[str]) -> str:
-        return mask_card_number(match.group(0), "cccd")
+        raw_val = match.group(0)
+        digits = _clean_digits(raw_val)
+        if len(digits) in {9, 12}:
+            return mask_card_number(digits, "cccd")
+        return raw_val
 
     if card_type in {"cccd", "driver_license"}:
-        sanitized = re.sub(r"(?<!\d)\d{12}(?!\d)", _mask_cccd_match, sanitized)
+        sanitized = re.sub(r"(?<!\d)\d(?:[\s\-.]?\d){11}(?!\d)", _mask_cccd_match, sanitized)
         sanitized = re.sub(r"(?<!\d)\d{9}(?!\d)", _mask_cccd_match, sanitized)
     else:
-        sanitized = re.sub(r"(?<!\d)0\d{11}(?!\d)", _mask_cccd_match, sanitized)
+        sanitized = re.sub(r"(?<!\d)0(?:[\s\-.]?\d){11}(?!\d)", _mask_cccd_match, sanitized)
 
     return sanitized
 

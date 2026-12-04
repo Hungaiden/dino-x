@@ -15,7 +15,9 @@ from app.ai.matching.scorer import (
     compute_category_score,
     evaluate_route_match,
 )
+from app.ai.ocr.card_parser import is_card_candidate
 from app.ai.privacy.card_redactor import resolve_public_crop_url, resolve_public_image_url
+from app.core.upload_validation import MAX_POST_IMAGES, read_and_validate_upload_sync
 from app.infrastructure.queue import ai_job_queue
 from app.infrastructure.storage.s3 import storage_client
 from app.models.category import Category
@@ -180,6 +182,15 @@ class PostService:
         route_points: str | list[Any] | None = None,
         user_id: uuid.UUID | None = None,
     ) -> Post:
+        if not files:
+            raise ValueError("Vui lòng tải lên ít nhất 1 ảnh.")
+        if len(files) > MAX_POST_IMAGES:
+            raise ValueError(f"Mỗi bài đăng chỉ được tải lên tối đa {MAX_POST_IMAGES} ảnh.")
+
+        validated_uploads: list[tuple[bytes, str, str]] = [
+            read_and_validate_upload_sync(f) for f in files
+        ]
+
         rep_lat, rep_lng, norm_radius, norm_route = normalize_location_payload(
             post_type,
             latitude=latitude,
@@ -188,6 +199,7 @@ class PostService:
             route_points=route_points,
         )
 
+        uploaded_keys: list[str] = []
         try:
             with db.begin_nested():
                 post_in: dict[str, Any] = {
@@ -206,12 +218,13 @@ class PostService:
                     post_in["user_id"] = user_id
 
                 images_in = []
-                for index, file in enumerate(files):
-                    content = file.file
-                    content_type = file.content_type
-                    filename = file.filename
-
-                    saved_filename = storage_client.upload_file(content, filename, content_type)
+                for index, (img_bytes, safe_ext, safe_mime) in enumerate(validated_uploads):
+                    saved_filename = storage_client.upload_bytes(
+                        img_bytes,
+                        f"upload{safe_ext}",
+                        content_type=safe_mime,
+                    )
+                    uploaded_keys.append(saved_filename)
                     file_url = storage_client.get_file_url(saved_filename)
 
                     images_in.append(
@@ -232,6 +245,11 @@ class PostService:
 
         except Exception as e:
             db.rollback()
+            for key in uploaded_keys:
+                try:
+                    storage_client.delete_file(key)
+                except Exception:
+                    pass
             raise e
 
     @staticmethod
@@ -340,8 +358,17 @@ class PostService:
         for p in posts:
             cat = categories_map.get(p.category_id) if p.category_id else None
             author = users_map.get(p.user_id) if p.user_id else None
+            p_is_card = is_card_candidate(
+                title=p.title,
+                description=p.description,
+                category_name=cat.name if cat else None,
+            )
             p_imgs = images_by_post.get(p.id, [])
-            img_urls = [u for u in (resolve_public_image_url(img) for img in p_imgs) if u]
+            img_urls = [
+                u
+                for u in (resolve_public_image_url(img, is_card_post=p_is_card) for img in p_imgs)
+                if u
+            ]
             items.append(
                 {
                     "id": str(p.id),
@@ -416,6 +443,11 @@ class PostService:
         job_status = ai_job_queue.get_post_job_status(post.id)
         ai_processing_status = resolve_post_ai_processing_status(images, job_status=job_status)
         images_by_id = {img.id: img for img in images}
+        post_is_card = is_card_candidate(
+            title=post.title,
+            description=post.description,
+            category_name=cat.name if cat else None,
+        )
 
         return {
             "id": str(post.id),
@@ -448,7 +480,7 @@ class PostService:
             "images": [
                 {
                     "id": str(img.id),
-                    "original_url": resolve_public_image_url(img) or "",
+                    "original_url": resolve_public_image_url(img, is_card_post=post_is_card) or "",
                     "thumbnail_url": img.thumbnail_url,
                     "is_blurred": bool(img.blurred_url),
                     "display_order": int(img.display_order or 0),
@@ -464,7 +496,9 @@ class PostService:
                     "label": o.label,
                     "confidence": float(o.confidence) if o.confidence is not None else None,
                     "bbox": o.bbox,
-                    "crop_image_url": resolve_public_crop_url(o, images_by_id.get(o.image_id)),
+                    "crop_image_url": resolve_public_crop_url(
+                        o, images_by_id.get(o.image_id), is_card_post=post_is_card
+                    ),
                     "auto_description": o.auto_description,
                     "is_primary": bool(o.is_primary),
                     "has_embedding": o.id in embedded_ids,
@@ -649,8 +683,17 @@ class PostService:
         result: list[dict[str, Any]] = []
         for p in posts:
             cat = categories_map.get(p.category_id) if p.category_id else None
+            p_is_card = is_card_candidate(
+                title=p.title,
+                description=p.description,
+                category_name=cat.name if cat else None,
+            )
             p_imgs = images_by_post.get(p.id, [])
-            img_urls = [u for u in (resolve_public_image_url(img) for img in p_imgs) if u]
+            img_urls = [
+                u
+                for u in (resolve_public_image_url(img, is_card_post=p_is_card) for img in p_imgs)
+                if u
+            ]
             primary_url = img_urls[0] if img_urls else None
             route_pts = _serialize_route_points(p)
             result.append(
@@ -763,6 +806,11 @@ class PostService:
                 continue
 
             cand_cat = categories_map.get(cand.category_id) if cand.category_id else None
+            cand_is_card = is_card_candidate(
+                title=cand.title,
+                description=cand.description,
+                category_name=cand_cat.name if cand_cat else None,
+            )
             cand_imgs = images_by_post.get(cand.id, [])
             cand_route = _serialize_route_points(cand)
 
@@ -789,7 +837,9 @@ class PostService:
                         "radius_meters": float(cand.radius_meters or DEFAULT_ROUTE_RADIUS_METERS),
                         "route_points": cand_route,
                         "primary_image_url": (
-                            resolve_public_image_url(cand_imgs[0]) if cand_imgs else None
+                            resolve_public_image_url(cand_imgs[0], is_card_post=cand_is_card)
+                            if cand_imgs
+                            else None
                         ),
                         "event_time": cand.event_time,
                         "created_at": cand.created_at,

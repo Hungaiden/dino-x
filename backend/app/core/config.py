@@ -1,7 +1,15 @@
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_DEFAULT_OCR_HASH_SALT = "dino-x-card-ocr-salt-v1"
+_DEFAULT_JWT_SECRET_KEY = "dino-x-dev-secret-change-in-production"
 
 
 class Settings(BaseSettings):
+    APP_ENV: str = "development"  # "development" | "production" | "test"
+    CORS_ORIGINS: str = (
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000"
+    )
     DATABASE_URL: str
 
     # Supabase S3-Compatible Object Storage (falls back to legacy MINIO_* env vars if set)
@@ -37,7 +45,7 @@ class Settings(BaseSettings):
     OCR_PROVIDER: str = "hybrid"  # "remote" | "local" | "hybrid"
     OCR_SERVICE_URL: str = "http://127.0.0.1:8002"
     OCR_TIMEOUT_SECONDS: float = 30.0
-    OCR_HASH_SALT: str = "dino-x-card-ocr-salt-v1"
+    OCR_HASH_SALT: str = _DEFAULT_OCR_HASH_SALT
     OCR_VIETOCR_WEIGHTS: str = "vgg_seq2seq"
     OCR_DEVICE: str = "cpu"
 
@@ -49,11 +57,33 @@ class Settings(BaseSettings):
     AI_JOB_MAX_RETRIES: int = 3
 
     # Authentication & JWT Configuration
-    JWT_SECRET_KEY: str = "dino-x-dev-secret-change-in-production"
+    JWT_SECRET_KEY: str = _DEFAULT_JWT_SECRET_KEY
     JWT_ALGORITHM: str = "HS256"
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    @property
+    def resolved_cors_origins(self) -> list[str]:
+        origins = [o.strip() for o in (self.CORS_ORIGINS or "").split(",") if o.strip()]
+        return origins or ["http://localhost:5173", "http://127.0.0.1:5173"]
+
+    @model_validator(mode="after")
+    def _validate_production_security(self) -> "Settings":
+        if (self.APP_ENV or "").strip().lower() == "production":
+            if self.JWT_SECRET_KEY == _DEFAULT_JWT_SECRET_KEY or len(self.JWT_SECRET_KEY) < 32:
+                raise ValueError(
+                    "APP_ENV=production yêu cầu JWT_SECRET_KEY khác mặc định và dài ít nhất 32 ký tự."
+                )
+            if self.OCR_HASH_SALT == _DEFAULT_OCR_HASH_SALT or len(self.OCR_HASH_SALT) < 16:
+                raise ValueError(
+                    "APP_ENV=production yêu cầu OCR_HASH_SALT khác mặc định và dài ít nhất 16 ký tự."
+                )
+            if "*" in self.resolved_cors_origins:
+                raise ValueError(
+                    "APP_ENV=production không cho phép CORS_ORIGINS='*' khi bật allow_credentials."
+                )
+        return self
 
     @property
     def resolved_storage_endpoint(self) -> str:

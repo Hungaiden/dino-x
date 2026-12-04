@@ -1,0 +1,121 @@
+# Kế Hoạch Rà Soát & Khắc Phục Toàn Diện Codebase (Dino-X / TìmLại)
+
+- **Ngày tạo:** 2026-12-04
+- **Phạm vi (Scope):** `fullstack` (`backend`, `frontend`, `ai-services`, `docker`, `infra`)
+- **Trạng thái:** `implementing` (Đợt 0: `verified`, Đợt 1: `verified`, Đợt 2–6: `pending`)
+
+---
+
+## 1. Mục Tiêu & Nguyên Tắc Thực Hiện
+
+Tài liệu này là hồ sơ duy nhất theo dõi toàn bộ lỗi đã phát hiện từ đợt rà soát codebase tại commit `1748987` và ghi nhận chi tiết cách sửa, file thay đổi cùng bằng chứng kiểm thử qua từng đợt (Đợt 0 → Đợt 6).
+
+- Tuân thủ nghiêm kỷ luật **Spec First → TDD (RED → GREEN) → Verify (`ruff`, `pytest`, `oxlint`, `vite build`)**.
+- Mỗi đợt được kiểm định độc lập và commit theo đúng chuẩn Conventional Commits.
+
+---
+
+## 2. Tổng Hợp Lỗi & Tiến Độ Khắc Phục Theo Từng Đợt
+
+### Đợt 0 — Dọn Môi Trường, Bảo Vệ `.env` & Khôi Phục Baseline (`verified` — Commit `666bca3`)
+
+| # | Mức độ | Lỗi phát hiện | Cách đã sửa | Trạng thái |
+| :- | :--- | :--- | :--- | :--- |
+| 0.1 | Nghiêm trọng | File `.env` ở thư mục gốc chứa mật khẩu Supabase DB bị commit vào Git do thiếu `.gitignore` ở gốc. | Đổi mật khẩu DB trên Supabase + cập nhật `backend/.env`; tạo `.gitignore` ở gốc chặn `.env`, `.env.*` (giữ `!.env.example`); chạy `git rm -f .env` xóa hẳn file thừa. | ✅ Đã sửa |
+| 0.2 | Trung bình | `.env.example` ở gốc bị lỗi thời (dùng `MINIO_*`, thiếu `STORAGE_*`, `OCR_*`, `REDIS_URL`, `QUEUE_BACKEND`, `JWT_*`) và lệch với `backend/.env.example`. | Đồng bộ cả `.env.example` gốc và `backend/.env.example` khớp hoàn toàn với `backend/app/core/config.py` (thêm `OCR_HASH_SALT`, `OCR_VIETOCR_WEIGHTS`, `OCR_DEVICE`). | ✅ Đã sửa |
+| 0.3 | Cao | `backend/.venv` và `backend/uv.lock` chưa đồng bộ với `pyproject.toml` (thiếu `redis`, `rq`), gây lỗi import khi chạy `pytest`; lỗi `.pth` UTF-8 trên đường dẫn tiếng Việt Windows (`D:\Đồ án\...`). | Chạy `uv sync` cập nhật `backend/uv.lock` và `.venv`; chuẩn hóa `_editable_impl_lost_and_found_backend.pth` dùng đường dẫn ngắn ASCII (`D:\NE4D2~1\dino-x\backend`). | ✅ Đã sửa |
+
+**Bằng chứng kiểm định Đợt 0:**
+- DB Ping (`SELECT 1`): `1` (PASS)
+- `ruff check app/ tests/ ocr_service/ gdino_service/`: `All checks passed!`
+- `pytest -q tests/`: `123 passed` (`10.14s`)
+- `frontend`: `npm run lint` (0 errors, 11 warnings), `npm run build` (PASS)
+
+---
+
+### Đợt 1 — Vá Bảo Mật & Rò Rỉ PII (`verified`)
+
+| # | Mức độ | Lỗi phát hiện | Cách đã sửa | Trạng thái |
+| :- | :--- | :--- | :--- | :--- |
+| 1.1 | Nghiêm trọng | `GET /api/matching/my-matches` trả thẳng `img.original_url` thay vì `resolve_public_image_url(img)`, làm lộ ảnh thẻ gốc chưa che cho người gửi claim một chiều. | Dùng `resolve_public_image_url(img, is_card_post=...)` trong `matching_service.get_my_matches` và `get_post_matches`. | ✅ Đã sửa |
+| 1.2 | Nghiêm trọng | Ảnh thẻ gốc lộ công khai trong cửa sổ `run_async=true` (khi `blurred_url` còn `None`) và khi OCR microservice fail (`detection_service.py:230-234` bỏ qua bước blur). | Thêm `is_card_post` vào `resolve_public_image_url` & `resolve_public_crop_url` (`card_redactor.py`, `post_service.py`, `matching_service.py`): trả `None` khi ảnh thẻ đang `pending/processing` chưa có `blurred_url`; sửa `detection_service.py` luôn chạy `redact_image_safely` kể cả khi `ocr_summary["failed"] > 0`; mở rộng `ocr_service.backfill_card_blur` bao phủ cả ảnh thẻ chưa có `CardOCRResult`. | ✅ Đã sửa |
+| 1.3 | Nghiêm trọng | Ảnh blurred JPEG copy nguyên khối `exif` gốc (`card_redactor.py:794-875`), có nguy cơ lộ EXIF thumbnail chưa che và tọa độ GPS; lệch tọa độ EXIF giữa `gdino_service` (OpenCV auto-transpose) và `cropper.py` / `card_redactor.py` (PIL không transpose). | Luôn gọi `ImageOps.exif_transpose()` trong cả `crop_image_bbox()` (`cropper.py`) và `redact_card_on_full_image()` (`card_redactor.py`), và **xóa hoàn toàn EXIF** khi lưu ảnh blurred public. | ✅ Đã sửa |
+| 1.4 | Cao | Lọt PII dạng text & số thẻ tách dòng: `_BANK_PAN_RE` bỏ sót số thẻ 16 chữ số tách thành 2–4 box; `sanitize_raw_ocr_text` bỏ sót PAN 13–15/17–19 chữ số, CVV/CVC, MRZ mặt sau CCCD, số thẻ có dấu cách/chấm, expiry thẻ ngân hàng. | Thêm quy tắc 5 trong `classify_sensitive_ocr_boxes` gộp các box số thẳng hàng cùng hàng thành PAN 13–19 số + hỗ trợ CVV 4 số & MSSV có gạch nối; mở rộng `sanitize_raw_ocr_text` (`card_parser.py`) che MRZ (`[MRZ REDACTED]`), CVV/CVC, PAN 13–19 số, expiry `MM/YY` trên `bank_card`, CCCD có dấu cách/chấm *(giữ nguyên MSSV trên `student_card` theo chính sách nghiệp vụ)*. | ✅ Đã sửa |
+| 1.5 | Nghiêm trọng | Stored XSS trên `/map` (`MapRoutePage.jsx:132,180`) do truyền string `p.title`, `pt.note` trực tiếp vào Leaflet `bindTooltip()` (gán `innerHTML`). | Tạo helper DOM `createSafeTooltipNode(text)` dùng `document.createElement('span')` + `textContent` cho toàn bộ `bindTooltip` trong `frontend/src/pages/MapRoutePage.jsx`. | ✅ Đã sửa |
+| 1.6 | Nghiêm trọng | Các API AI, backfill, stats, evaluate (`detection.py`, `embeddings.py`, `ocr.py`, `matching.py`) không có Auth/RBAC; `GET /api/detection/feed` lộ bài `closed`. | Gắn `get_current_admin` cho `/detection/{process-image,backfill,stats,feed}`, `/embeddings/*`, `/ocr/{backfill,backfill-blur}`, `/matching/{evaluate,backfill}`; gắn `get_current_user` + kiểm tra chủ bài/Admin (`assert_can_access_post_detection`) cho `/detection/process-post/{id}` & `/detection/status/{id}`; gắn `get_current_user` cho `POST /ocr/extract-card`; mặc định lọc `Post.status == active` trong `detection/feed`. | ✅ Đã sửa |
+| 1.7 | Nghiêm trọng | CORS mở `allow_origins=["*"]` kèm `allow_credentials=True` (`main.py`); `JWT_SECRET_KEY` và `OCR_HASH_SALT` dùng default cứng không có guard môi trường production (`config.py`). | Thêm `APP_ENV`, `CORS_ORIGINS`, `resolved_cors_origins` và `@model_validator` trong `config.py` (chặn `APP_ENV=production` nếu dùng secret/salt mặc định hoặc wildcard `*`); cấu hình `CORSMiddleware` trong `main.py` theo allowlist tường minh; cập nhật `.env.example` và `backend/.env.example`. | ✅ Đã sửa |
+| 1.8 | Cao | Thiếu kiểm tra dung lượng, số lượng, MIME/nội dung ảnh khi upload (`POST /api/posts`, `POST /api/ocr/extract-card`); `s3.py` crash nếu `filename` là `None`. | Tạo `backend/app/core/upload_validation.py` kiểm tra giới hạn 10 ảnh/bài, tối đa 10MB/ảnh (đọc theo chunk chống OOM), allowlist JPG/PNG/WEBP + verify bằng Pillow, không tin `Content-Type` client; áp dụng tại `post_service.create_post`, `posts.py`, `ocr.py`; dọn file S3 khi rollback ở `create_post`; guard `filename=None` ở `s3.py`. | ✅ Đã sửa |
+| 1.9 | Cao | `gdino_service/server.py` cho phép đọc file local tùy ý và tải URL tùy ý (SSRF), leak temp file khi `urlopen` lỗi, và gọi `_prepare_image_file` ngoài `try/except`. | `detection_service.py` luôn gửi `original_bytes` dạng data-URI base64; `gdino_service/server.py` tắt mặc định đọc đường dẫn local & URL (chỉ bật qua env flag `GDINO_ALLOW_LOCAL_PATHS`/`GDINO_ALLOW_REMOTE_URLS`), giới hạn 15MB, dọn temp file an toàn trong `try/finally`, lazy-import `torch` trong `lifespan`, và trả HTTP 400 cho ảnh không hợp lệ. | ✅ Đã sửa |
+
+---
+
+### Đợt 2 — Ổn Định AI Pipeline & Redis RQ Worker (`pending`)
+
+- [ ] **2.1 `[Nghiêm trọng]`** Sửa rò rỉ Redis `ConnectionPool` trong `backend/app/infrastructure/queue/redis_queue.py` (dùng pool chung).
+- [ ] **2.2 `[Nghiêm trọng]`** Dời `image.processing_status = completed` xuống cuối `process_single_image()` (sau CLIP + OCR + Blur).
+- [ ] **2.3 `[Cao]`** Không nuốt exception transient để RQ `Retry(max=3)` chạy thật; thêm `on_failure` callback và cơ chế thu hồi ảnh kẹt `processing`; xử lý RQ `stopped`/`canceled`.
+- [ ] **2.4 `[Cao]`** Không enqueue đè job đang `queued`/`started`; khóa dòng chống 2 worker xử lý song song 1 ảnh.
+- [ ] **2.5 `[Cao]`** Thêm `threading.Lock` cho `gdino_service`, `ocr_service` và `CardOCREngine`.
+- [ ] **2.6 `[Cao]`** Dọn S3 object mồ côi khi `create_post` rollback, reprocess, `delete_post` (kèm hủy job RQ); xóa `old_blurred_url` sau `db.commit()`; lazy-init `S3Storage` không gọi mạng lúc import; xử lý lỗi khi Redis sập ở `POST /api/posts`.
+- [ ] **2.7 `[Trung bình]`** Bật lại `rotate_token()` & retry cho Grounding DINO trong `DinoClient`; sửa `compute_card_ocr_score` không match chéo `card_type` và không ghi đè `SEMANTIC_MISMATCH_PENALTY`; tối ưu RQ worker tránh cold-load CLIP mỗi job.
+
+---
+
+### Đợt 3 — Logic Nghiệp Vụ Backend, Hợp Đồng API & DB Migration (`pending`)
+
+- [ ] **3.1 `[Cao]`** Chặn public xem bài `closed` (bị Admin ẩn); chặn chủ bài tự mở lại bài bị Admin ẩn; tự động reject pending matches và đóng report trùng bài khi ẩn.
+- [ ] **3.2 `[Cao]`** Siết vòng đời Match (`confirm_match`, `resolve_match`, `update_match_status`, `backfill_matches`): yêu cầu 2 bài `active`, dùng `FOR UPDATE`, đóng cả `pending` lẫn `confirmed` khác khi resolve, bảo vệ `lost_confirmed`/`found_confirmed` trong backfill, sửa quyền Admin owner reset match.
+- [ ] **3.3 `[Cao]`** Sửa `POST /api/posts` trả 400/422 đúng cho lỗi validation (không nuốt thành 500 kèm raw error); validate `category_id`, tọa độ, `title`, `route_points`; enqueue/cập nhật lại matching khi sửa bài/vị trí.
+- [ ] **3.4 `[Cao]`** Thêm `token_version` vô hiệu hóa JWT cũ sau khi đổi mật khẩu; bắt `IntegrityError` -> 409 khi đăng ký/tạo danh mục trùng.
+- [ ] **3.5 `[Trung bình]`** Bổ sung `raw_image_urls`/`blurred_image_urls` vào `AdminReportPostSummary`; chống CSV Formula Injection; sửa `GET /api/matching/post/{id}` (401, lọc `rejected`, sửa `total`); đồng bộ `evaluation_service.py` với production matching; sửa lọc sau phân trang ở `get_detection_feed`.
+- [ ] **3.6 `[Cao]`** 1 bản Alembic Migration gom sạch: `UNIQUE(lost_post_id, found_post_id)`, `UNIQUE(object_id)`, `users.token_version`, B-tree & pgvector HNSW indexes; sửa escape `%` trong `alembic/env.py`; tối ưu truy vấn N+1 / full-table scan (pgvector `<=>`, `get_overview`, `backfill_card_blur`, giới hạn `/map`).
+
+---
+
+### Đợt 4 — Sửa Lỗi Crash & Tích Hợp API Frontend (`pending`)
+
+- [ ] **4.1 `[Nghiêm trọng]`** Helper `extractApiErrorMessage(err, fallback)` xử lý mảng 422 FastAPI trên mọi trang + thêm `ErrorBoundary` ở `App.jsx`.
+- [ ] **4.2 `[Cao]`** Thêm Axios 401 response interceptor + đồng bộ đăng xuất giữa các tab (`storage` event); xóa file trùng `src/api.js`.
+- [ ] **4.3 `[Cao]`** Sửa `MyPostsPage`: gửi `phone: profilePhone.trim()` để xóa được SĐT; chống double-click bằng per-item busy; đọc `?tab=matches`; sửa badge pending; ẩn nút mở lại với bài `closed`; thêm phân trang.
+- [ ] **4.4 `[Cao]`** Sửa `PostDetailPage`: `MiniRouteMap` không re-init mỗi 2.5s; reset `activeImage`/modal khi đổi `postId`; polling bằng `setTimeout` tuần tự + timeout UI; disable nút quét lại khi AI đang chạy; ẩn Confirm với Admin không phải chủ bài; **hiển thị khối thông tin Card OCR**.
+- [ ] **4.5 `[Cao]`** Sửa trang Admin (`AdminOverviewPage`, `AdminPostsReportsPage`, `AdminUsersCategoriesPage`): hết treo spinner khi lỗi API, sửa biểu đồ tràn 100%, thêm phân trang, empty-state, link xem bài trong drawer, ẩn nút duyệt ở report đã xử lý, chặn Admin tự khóa/hạ quyền mình + modal xác nhận.
+- [ ] **4.6 `[Cao]`** Sửa `CreatePostPage`, `MapPicker`, `MapRoutePage`: bỏ fetch thừa `/categories`, `revokeObjectURL`, reset input file, race condition geocode, GPS không xóa lộ trình, debounce search 300ms, sửa `initialPostId` snap-back & vẽ đủ tuyến đối lập.
+
+---
+
+### Đợt 5 — Đánh Bóng UI/UX, Accessibility & Dọn 11 Warning `oxlint` (`pending`)
+
+- [ ] **5.1 `[Trung bình]`** Hiển thị banner lỗi + nút `"Thử lại"` thay vì giả làm trạng thái rỗng ở các trang danh sách.
+- [ ] **5.2 `[Trung bình]`** Kéo-thả ảnh thật ở `CreatePostPage`, hiện nút xóa ảnh trên mobile, bỏ vòng bán kính 300m cho bài `found`, vẽ hành lang cho `route` mode trên `MapPicker`.
+- [ ] **5.3 `[Trung bình]`** Component `<Modal>` (Escape, click nền, `role="dialog"`) và `<SafeImage>` (`onError` fallback); feedback `"Đã sao chép"` cho nút copy SĐT; responsive mobile `MapRoutePage` & `AdminLayout`; sửa luồng báo cáo cho khách/chủ bài và redirect khi đã đăng nhập.
+- [ ] **5.4 `[Thấp]`** Sửa copy/typo tiếng Việt, xóa `tailwind.config.js` thừa, thay favicon TìmLại, đồng bộ `minLength`/`maxLength`, dọn sạch 11 warning `oxlint`.
+
+---
+
+### Đợt 6 — Docker, Nginx, Env Templates & Scripts Vận Hành (`pending`)
+
+- [ ] **6.1 `[Cao]`** Sửa deadlock tải weights của `gdino_service` / `ocr_service` trên máy clone mới; sửa healthcheck `timlai_worker` kiểm tra RQ worker thật.
+- [ ] **6.2 `[Trung bình]`** Cho `ClipEmbedder` đọc `FASTEMBED_CACHE_PATH`; tối ưu multi-stage `backend/Dockerfile` + non-root user.
+- [ ] **6.3 `[Trung bình]`** Cập nhật `frontend/nginx.conf` (security headers, cache control `index.html` vs `/assets/`, nâng `client_max_body_size` & timeout).
+- [ ] **6.4 `[Trung bình]`** Khai báo tường minh `opencv-python-headless`, `pillow`, `numpy`, `requests` trong `pyproject.toml`; cập nhật `start_all.{ps1,sh,bat}` (bật kèm RQ worker), `check_all.sh` và `Makefile` (Windows-friendly + `ruff format --check`).
+
+---
+
+## 3. Nhật Ký Bằng Chứng Kiểm Định (Verification Log)
+
+### Đợt 0 (2026-12-04 — Commit `666bca3`)
+```text
+DB_PING=1 (exit 0)
+ruff check app/ tests/ ocr_service/ gdino_service/ -> All checks passed!
+pytest -q tests/ -> 123 passed, 2 warnings in 10.14s
+frontend npm run lint -> 0 errors, 11 warnings
+frontend npm run build -> built cleanly
+```
+
+### Đợt 1 (2026-12-04)
+```text
+ruff check app/ tests/ ocr_service/ gdino_service/ -> All checks passed!
+pytest -q tests/ -> 134 passed, 2 warnings in 7.45s (gồm 11 test mới trong tests/test_security_and_privacy_phase1.py)
+frontend npm run lint -> 0 errors, 11 warnings
+frontend npm run build -> built cleanly (470ms)
+```

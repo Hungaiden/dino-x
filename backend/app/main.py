@@ -2,6 +2,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.router import api_router
+from app.core.config import settings
 from app.infrastructure.queue import ai_job_queue
 
 app = FastAPI(
@@ -10,11 +11,12 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# Configure CORS for frontend access
+# Configure CORS using explicit origin allowlist from settings
+_cors_origins = settings.resolved_cors_origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials="*" not in _cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )

@@ -5,6 +5,8 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.api import dependencies
+from app.core.upload_validation import read_and_validate_upload_async
+from app.models.user import User
 from app.schemas.ocr import (
     CardOCRExtractResponse,
     OCRBackfillResponse,
@@ -21,14 +23,16 @@ async def extract_card_ocr(
     file: UploadFile = File(..., description="Ảnh thẻ CCCD, Thẻ sinh viên hoặc Thẻ ngân hàng"),
     title: str | None = Form(None, description="Tiêu đề bài đăng (tùy chọn để hỗ trợ phân loại)"),
     description: str | None = Form(None, description="Mô tả bài đăng (tùy chọn)"),
+    _current_user: User = Depends(dependencies.get_current_user),
 ):
     """
     Đọc OCR trực tiếp trên ảnh thẻ tải lên (CCCD, Thẻ sinh viên, Thẻ ngân hàng, GPLX),
-    trả về dữ liệu có cấu trúc đã che PII để test hoặc auto-fill form đăng bài.
+    trả về dữ liệu có cấu trúc đã che PII để auto-fill form đăng bài (yêu cầu đăng nhập).
     """
-    image_bytes = await file.read()
-    if not image_bytes:
-        raise HTTPException(status_code=400, detail="File ảnh rỗng.")
+    try:
+        image_bytes, _, _ = await read_and_validate_upload_async(file)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
 
     try:
         parsed = await run_in_threadpool(
@@ -72,9 +76,10 @@ def get_post_card_ocr(
 def backfill_card_ocr(
     limit: int = Query(50, ge=1, le=200, description="Số ảnh thẻ tối đa xử lý trong 1 lần"),
     force_recompute: bool = Query(False, description="Chạy lại OCR cả với các thẻ đã có kết quả"),
+    _admin: User = Depends(dependencies.get_current_admin),
     db: Session = Depends(dependencies.get_db),
 ):
-    """Chạy OCR hàng loạt cho các bài đăng nhóm thẻ hiện có trong database."""
+    """Chạy OCR hàng loạt cho các bài đăng nhóm thẻ hiện có trong database (chỉ Admin)."""
     return ocr_service.backfill_card_ocr(db, limit=limit, force_recompute=force_recompute)
 
 
@@ -84,7 +89,8 @@ def backfill_card_blur(
     force_recompute: bool = Query(
         False, description="Tạo lại ảnh làm mờ kể cả khi đã có blurred_url"
     ),
+    _admin: User = Depends(dependencies.get_current_admin),
     db: Session = Depends(dependencies.get_db),
 ):
-    """Tạo và tải lên ảnh làm mờ (blurred_url) hàng loạt cho các bài đăng nhóm thẻ hiện có."""
+    """Tạo và tải lên ảnh làm mờ (blurred_url) hàng loạt cho các bài đăng nhóm thẻ hiện có (chỉ Admin)."""
     return ocr_service.backfill_card_blur(db, limit=limit, force_recompute=force_recompute)

@@ -1,7 +1,7 @@
 import io
 import logging
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 logger = logging.getLogger(__name__)
 
@@ -15,10 +15,12 @@ def crop_image_bbox(
 ) -> bytes:
     """
     Crops an image given bounding box coordinates [xmin, ymin, xmax, ymax].
-    Clamps within image boundaries and handles RGB conversion.
-    Returns the cropped image bytes.
+    Applies EXIF orientation normalization (matching OpenCV/MMDetection coordinate space),
+    clamps within image boundaries, and handles RGB conversion.
+    Returns the cropped image bytes without EXIF metadata.
     """
-    with Image.open(io.BytesIO(image_bytes)) as img:
+    with Image.open(io.BytesIO(image_bytes)) as raw_img:
+        img = ImageOps.exif_transpose(raw_img)
         # Convert image to RGB if needed (handles RGBA, P, CMYK, etc.)
         if img.mode != "RGB":
             img = img.convert("RGB")

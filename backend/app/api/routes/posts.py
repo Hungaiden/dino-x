@@ -17,6 +17,7 @@ from fastapi.params import Form as FormParam
 from sqlalchemy.orm import Session
 
 from app.api import dependencies
+from app.core.upload_validation import MAX_POST_IMAGES
 from app.infrastructure.queue import ai_job_queue
 from app.models.enums import PostStatusEnum, PostTypeEnum
 from app.models.user import User
@@ -136,6 +137,11 @@ def create_post(
     """
     if not files:
         raise HTTPException(status_code=400, detail="Vui lòng tải lên ít nhất 1 ảnh.")
+    if len(files) > MAX_POST_IMAGES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Mỗi bài đăng chỉ được tải lên tối đa {MAX_POST_IMAGES} ảnh.",
+        )
 
     clean_location = _unwrap_form(location_name) or _unwrap_form(address_text)
     clean_lat = _unwrap_form(latitude)
@@ -198,6 +204,10 @@ def create_post(
             "ai_job_id": ai_job_id,
             "ai_queue_backend": ai_queue_backend,
         }
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Lỗi khi lưu dữ liệu: {e!s}") from e
 

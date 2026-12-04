@@ -403,20 +403,40 @@ class OCRService:
         limit: int = 100,
         force_recompute: bool = False,
     ) -> dict[str, Any]:
-        """Tạo hàng loạt ảnh làm mờ (`blurred_url`) cho toàn bộ ảnh thẻ đã có kết quả OCR trong DB."""
+        """Tạo hàng loạt ảnh làm mờ (`blurred_url`) cho ảnh thẻ (cả ảnh đã có OCR lẫn ảnh thẻ chưa có OCR)."""
         safe_limit = max(1, min(int(limit), 300))
 
-        image_ids_subq = (
-            db.query(DetectedObject.image_id)
-            .join(CardOCRResult, CardOCRResult.object_id == DetectedObject.id)
-            .filter(DetectedObject.image_id.isnot(None))
-            .distinct()
-        )
-        query = db.query(PostImage).filter(PostImage.id.in_(image_ids_subq))
-        if not force_recompute:
-            query = query.filter(PostImage.blurred_url.is_(None))
+        ocr_image_ids = {
+            row[0]
+            for row in (
+                db.query(DetectedObject.image_id)
+                .join(CardOCRResult, CardOCRResult.object_id == DetectedObject.id)
+                .filter(DetectedObject.image_id.isnot(None))
+                .distinct()
+                .all()
+            )
+            if row[0] is not None
+        }
 
-        images = query.order_by(PostImage.created_at.desc()).limit(safe_limit).all()
+        candidate_rows = (
+            db.query(PostImage, Post, Category.name)
+            .join(Post, PostImage.post_id == Post.id)
+            .outerjoin(Category, Post.category_id == Category.id)
+            .order_by(PostImage.created_at.desc())
+            .all()
+        )
+        images: list[PostImage] = []
+        for img, post, cat_name in candidate_rows:
+            if not force_recompute and img.blurred_url:
+                continue
+            if img.id in ocr_image_ids or is_card_candidate(
+                title=post.title,
+                description=post.description,
+                category_name=cat_name,
+            ):
+                images.append(img)
+                if len(images) >= safe_limit:
+                    break
 
         summary: dict[str, Any] = {
             "total": len(images),

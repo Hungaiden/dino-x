@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from app.ai.ocr.card_parser import ParsedCardInfo
+from app.api import dependencies
 from app.main import app
 from app.services.ocr_service import OCRService
 
@@ -36,13 +37,20 @@ def test_api_extract_card_returns_masked_cccd_response():
         extracted_metadata={"lines_count": 3},
     )
 
-    client = TestClient(app)
-    with patch("app.services.ocr_service.card_ocr_engine.extract_card", return_value=mock_parsed):
-        resp = client.post(
-            "/api/ocr/extract-card",
-            files={"file": ("cccd.jpg", _make_jpeg_bytes(), "image/jpeg")},
-            data={"title": "Nhặt được CCCD"},
-        )
+    fake_user = SimpleNamespace(id=uuid.uuid4(), role="user", is_active=True)
+    app.dependency_overrides[dependencies.get_current_user] = lambda: fake_user
+    try:
+        client = TestClient(app)
+        with patch(
+            "app.services.ocr_service.card_ocr_engine.extract_card", return_value=mock_parsed
+        ):
+            resp = client.post(
+                "/api/ocr/extract-card",
+                files={"file": ("cccd.jpg", _make_jpeg_bytes(), "image/jpeg")},
+                data={"title": "Nhặt được CCCD"},
+            )
+    finally:
+        app.dependency_overrides.clear()
 
     assert resp.status_code == 200
     body = resp.json()
@@ -148,8 +156,12 @@ def test_ocr_service_saves_card_result_and_updates_auto_description():
 
     with (
         patch("app.services.ocr_service.card_ocr_repo.get_by_object_id", return_value=None),
-        patch("app.services.ocr_service.card_ocr_repo.upsert_ocr_result", return_value=MagicMock()) as mock_upsert,
-        patch("app.services.ocr_service.minio_storage.get_file_bytes", return_value=_make_jpeg_bytes()),
+        patch(
+            "app.services.ocr_service.card_ocr_repo.upsert_ocr_result", return_value=MagicMock()
+        ) as mock_upsert,
+        patch(
+            "app.services.ocr_service.minio_storage.get_file_bytes", return_value=_make_jpeg_bytes()
+        ),
         patch("app.services.ocr_service.card_ocr_engine.extract_card", return_value=mock_parsed),
     ):
         summary = service.process_objects_safely(db, [obj], post=post, category_name="documents")

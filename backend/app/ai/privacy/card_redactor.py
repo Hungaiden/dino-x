@@ -18,9 +18,9 @@ from app.ai.ocr.card_parser import (
 
 logger = logging.getLogger(__name__)
 
-# 1. Mẫu số thẻ ngân hàng PAN (16 số chuẩn 4-4-4-4, 13-19 số liền, hoặc bản đã che dấu '*' trong DB)
+# 1. Mẫu số thẻ ngân hàng PAN (16 số chuẩn 4-4-4-4, 13-19 số liền/tách nhóm, hoặc bản đã che dấu '*' trong DB)
 _BANK_PAN_RE = re.compile(
-    r"(?<!\d)(?:(?:\d{4}[\s\-]?){3}\d{4}|\d{13,19}|\d{4}\s+\*{4,10}(?:\s+\*{4})?\s+\d{4})(?!\d)"
+    r"(?<!\d)(?:(?:\d{4}[\s\-]?){3}\d{4}|\d(?:[\s\-]?\d){12,18}|\d{4}\s+\*{4,12}(?:\s+\*{4})?\s+\d{4})(?!\d)"
 )
 # 2. Mẫu số CCCD / CMND / GPLX (12 số, 9 số, hoặc bản đã che dấu '*' trong DB như 0311****9876 / 025***789)
 _ID_NUMBER_12_RE = re.compile(r"(?<!\d)(?:\d{12}|\d{2,4}\*{3,6}\d{3,4})(?!\d)")
@@ -47,11 +47,29 @@ _MSSV_EXPLICIT_LABELS = (
 )
 
 
-def resolve_public_image_url(img: Any, *, include_raw: bool = False) -> str | None:
+_PENDING_STATUSES = {"pending", "processing"}
+
+
+def _is_image_processing_pending(img: Any) -> bool:
+    status_val = getattr(img, "processing_status", None)
+    if status_val is None:
+        return False
+    raw_val = getattr(status_val, "value", status_val)
+    return str(raw_val).strip().lower() in _PENDING_STATUSES
+
+
+def resolve_public_image_url(
+    img: Any,
+    *,
+    include_raw: bool = False,
+    is_card_post: bool = False,
+) -> str | None:
     """
     Trả về URL ảnh an toàn cho các API công khai:
-    - Mặc định ưu tiên `blurred_url` (nếu ảnh chứa thẻ đã làm mờ), fallback về `original_url`.
     - Chỉ khi `include_raw=True` (dành riêng cho Admin kiểm duyệt vi phạm) mới trả về `original_url`.
+    - Mặc định ưu tiên `blurred_url` (nếu ảnh chứa thẻ đã làm mờ).
+    - Nếu là bài thuộc nhóm thẻ/giấy tờ (`is_card_post=True`) và ảnh đang `pending`/`processing`
+      chưa kịp tạo `blurred_url`, trả `None` để tránh lộ ảnh thẻ gốc trong cửa sổ xử lý bất đồng bộ.
     """
     if img is None:
         return None
@@ -61,14 +79,24 @@ def resolve_public_image_url(img: Any, *, include_raw: bool = False) -> str | No
         return orig_str
     blurred = getattr(img, "blurred_url", None)
     blurred_str = blurred if isinstance(blurred, str) and blurred else None
-    return blurred_str or orig_str
+    if blurred_str:
+        return blurred_str
+    if is_card_post and _is_image_processing_pending(img):
+        return None
+    return orig_str
 
 
-def resolve_public_crop_url(obj: Any, parent_image: Any | None = None) -> str | None:
+def resolve_public_crop_url(
+    obj: Any,
+    parent_image: Any | None = None,
+    *,
+    is_card_post: bool = False,
+) -> str | None:
     """
     Trả về URL ảnh cắt vật thể an toàn cho API công khai:
     Nếu ảnh cha (`PostImage`) đã được gắn `blurred_url` (tức ảnh thẻ nhạy cảm), thay thế URL ảnh cắt gốc
     bằng `blurred_url` để tuyệt đối không lộ số thẻ gốc qua JSON Network tab.
+    Nếu là bài nhóm thẻ đang `pending`/`processing` chưa có `blurred_url`, trả `None`.
     """
     if obj is None:
         return None
@@ -76,6 +104,8 @@ def resolve_public_crop_url(obj: Any, parent_image: Any | None = None) -> str | 
         blurred = getattr(parent_image, "blurred_url", None)
         if isinstance(blurred, str) and blurred:
             return blurred
+        if is_card_post and _is_image_processing_pending(parent_image):
+            return None
     crop_url = getattr(obj, "crop_image_url", None)
     return crop_url if isinstance(crop_url, str) and crop_url else None
 
@@ -206,7 +236,11 @@ def classify_sensitive_ocr_boxes(
             )
             continue
 
-        if card_type == "bank_card" and re.fullmatch(r"\d{3}", text):
+        if (
+            card_type == "bank_card"
+            and re.fullmatch(r"\d{3,4}", text)
+            and not re.fullmatch(r"(?:19|20)\d{2}", text)
+        ):
             boxes.append(_slice_box_for_token_span(ln.bbox, text, 0, keep_label_prefix=False))
             continue
 
@@ -271,7 +305,7 @@ def classify_sensitive_ocr_boxes(
 
             sub_text = text[search_start_offset:]
             matched_mssv_start: int | None = None
-            for tok_match in re.finditer(r"\b([A-Za-z0-9]{6,14})\b", sub_text):
+            for tok_match in re.finditer(r"\b([A-Za-z0-9][A-Za-z0-9\-]{5,13})\b", sub_text):
                 tok = tok_match.group(1)
                 repaired_tok = _repair_alnum_student_code(tok)
                 if (
@@ -284,7 +318,54 @@ def classify_sensitive_ocr_boxes(
                 boxes.append(_slice_box_for_token_span(ln.bbox, text, matched_mssv_start))
                 continue
 
-    return boxes
+    # Quy tắc 5: Phát hiện dãy số thẻ ngân hàng PAN (13–19 chữ số) bị OCR tách thành nhiều box cùng hàng
+    # (VD: '9704' + '3668' + '1234' + '5678' hoặc '9704 3668' + '1234 5678')
+    numeric_segments: list[tuple[float, float, float, float, str, OCRLine]] = []
+    for ln in ocr_lines:
+        raw_t = (ln.text or "").strip()
+        if not raw_t or not ln.bbox or len(ln.bbox) < 4:
+            continue
+        if re.fullmatch(r"[\d\*\s\-]{3,12}", raw_t):
+            cleaned_tok = re.sub(r"[\s\-]", "", raw_t)
+            if 3 <= len(cleaned_tok) <= 10 and any(ch.isdigit() or ch == "*" for ch in cleaned_tok):
+                xs_s = [float(pt[0]) for pt in ln.bbox]
+                ys_s = [float(pt[1]) for pt in ln.bbox]
+                numeric_segments.append(
+                    (min(xs_s), min(ys_s), max(xs_s), max(ys_s), cleaned_tok, ln)
+                )
+
+    if len(numeric_segments) >= 2:
+        numeric_segments.sort(key=lambda item: (item[1], item[0]))
+        rows: list[list[tuple[float, float, float, float, str, OCRLine]]] = []
+        for seg in numeric_segments:
+            sx1, sy1, sx2, sy2, _, _ = seg
+            s_mid_y = (sy1 + sy2) * 0.5
+            s_h = max(1.0, sy2 - sy1)
+            placed = False
+            for row in rows:
+                r_mid_y = sum((r[1] + r[3]) * 0.5 for r in row) / len(row)
+                r_h = max(max(1.0, r[3] - r[1]) for r in row)
+                if abs(s_mid_y - r_mid_y) <= max(s_h, r_h) * 0.75:
+                    row.append(seg)
+                    placed = True
+                    break
+            if not placed:
+                rows.append([seg])
+
+        for row in rows:
+            if len(row) < 2:
+                continue
+            row.sort(key=lambda item: item[0])
+            total_len = sum(len(item[4]) for item in row)
+            if 13 <= total_len <= 19:
+                for _, _, _, _, _, seg_ln in row:
+                    boxes.append(
+                        _slice_box_for_token_span(
+                            seg_ln.bbox, (seg_ln.text or "").strip(), 0, keep_label_prefix=False
+                        )
+                    )
+
+    return _deduplicate_boxes(boxes)
 
 
 def _boxes_overlap_ratio(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
@@ -789,17 +870,10 @@ def redact_card_on_full_image(
     if not original_bytes or not card_items:
         return None, 0
 
-    has_any_explicit_bbox = any(item.get("bbox") for item in card_items)
     with Image.open(io.BytesIO(original_bytes)) as raw_pil:
-        orig_exif = raw_pil.info.get("exif")
-        if has_any_explicit_bbox:
-            # Khi có bbox từ DINO-X, `crop_image_bbox` cắt trực tiếp trên ma trận pixel chưa transpose EXIF
-            base_pil = raw_pil.convert("RGB")
-            preserve_exif = orig_exif
-        else:
-            # Khi full-frame fallback (bbox=None), `preprocess_card_image` đã gọi exif_transpose
-            base_pil = ImageOps.exif_transpose(raw_pil).convert("RGB")
-            preserve_exif = None
+        # Luôn chuẩn hóa hướng EXIF để khớp không gian tọa độ thẳng của OpenCV/MMDetection & cropper,
+        # đồng thời tuyệt đối KHÔNG sao chép EXIF gốc (tránh lộ EXIF thumbnail chưa che & tọa độ GPS).
+        base_pil = ImageOps.exif_transpose(raw_pil).convert("RGB")
         full_bgr = cv2.cvtColor(np.array(base_pil), cv2.COLOR_RGB2BGR)
 
     img_h, img_w = full_bgr.shape[:2]
@@ -869,8 +943,5 @@ def redact_card_on_full_image(
 
     out_pil = Image.fromarray(cv2.cvtColor(full_bgr, cv2.COLOR_BGR2RGB))
     out_buf = io.BytesIO()
-    save_kwargs: dict[str, Any] = {"format": "JPEG", "quality": jpeg_quality}
-    if preserve_exif:
-        save_kwargs["exif"] = preserve_exif
-    out_pil.save(out_buf, **save_kwargs)
+    out_pil.save(out_buf, format="JPEG", quality=jpeg_quality)
     return out_buf.getvalue(), total_redacted

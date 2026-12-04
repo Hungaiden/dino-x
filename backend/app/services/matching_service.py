@@ -16,7 +16,7 @@ from app.ai.matching.scorer import (
     compute_multi_image_algorithms,
     evaluate_route_match,
 )
-from app.ai.ocr.card_parser import extract_card_info_from_post_text
+from app.ai.ocr.card_parser import extract_card_info_from_post_text, is_card_candidate
 from app.ai.privacy.card_redactor import resolve_public_crop_url, resolve_public_image_url
 from app.models.category import Category
 from app.models.detected_object import DetectedObject
@@ -792,12 +792,25 @@ class MatchingService:
                 continue
 
             cat_name = None
+            raw_cat_name = None
             if cand_post.category_id and cand_post.category_id in categories_map:
                 cat = categories_map[cand_post.category_id]
                 cat_name = cat.name_vi or cat.name
+                raw_cat_name = cat.name
 
+            cand_is_card = is_card_candidate(
+                title=cand_post.title,
+                description=cand_post.description,
+                category_name=raw_cat_name,
+            )
             cand_images = images_by_post.get(cand_post.id, [])
-            image_urls = [u for u in (resolve_public_image_url(img) for img in cand_images) if u]
+            image_urls = [
+                u
+                for u in (
+                    resolve_public_image_url(img, is_card_post=cand_is_card) for img in cand_images
+                )
+                if u
+            ]
             primary_img_url = image_urls[0] if image_urls else None
 
             cand_author = users_map.get(cand_post.user_id) if cand_post.user_id else None
@@ -1261,8 +1274,17 @@ class MatchingService:
 
             cp_cat = categories_map.get(cp_post.category_id) if cp_post.category_id else None
             cp_author = users_map.get(cp_post.user_id) if cp_post.user_id else None
+            cp_is_card = is_card_candidate(
+                title=cp_post.title,
+                description=cp_post.description,
+                category_name=cp_cat.name if cp_cat else None,
+            )
             cp_imgs = images_by_post.get(cp_post.id, [])
-            img_urls = [img.original_url for img in cp_imgs if img.original_url]
+            img_urls = [
+                u
+                for u in (resolve_public_image_url(img, is_card_post=cp_is_card) for img in cp_imgs)
+                if u
+            ]
             unlocked = r.status == MatchStatusEnum.confirmed
             is_handover_resolved = unlocked and (
                 my_post.status == PostStatusEnum.resolved

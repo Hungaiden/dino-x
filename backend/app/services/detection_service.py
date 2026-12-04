@@ -14,10 +14,11 @@ from app.core.database import SessionLocal
 from app.infrastructure.storage.s3 import storage_client
 from app.models.category import Category
 from app.models.detected_object import DetectedObject
-from app.models.enums import ProcessingStatusEnum
+from app.models.enums import PostStatusEnum, ProcessingStatusEnum
 from app.models.object_embedding import ObjectEmbedding
 from app.models.post import Post
 from app.models.post_image import PostImage
+from app.models.user import User
 from app.repositories.detected_object_repo import detected_object_repo
 from app.services.embedding_service import embedding_service
 from app.services.matching_service import matching_service
@@ -87,12 +88,11 @@ class DetectionService:
         db.commit()
 
         try:
-            # 3. Download original image bytes from storage
+            # 3. Download original image bytes from storage and send as data-URI base64
+            # to avoid SSRF / external URL fetching and double downloads in gdino_service.
             original_bytes = storage_client.get_file_bytes(image.original_url)
             image_input = image.original_url
-            if original_bytes and any(
-                host in (image.original_url or "") for host in ("localhost", "127.0.0.1")
-            ):
+            if original_bytes:
                 b64_str = base64.b64encode(original_bytes).decode("ascii")
                 image_input = f"data:image/jpeg;base64,{b64_str}"
 
@@ -231,6 +231,7 @@ class DetectionService:
                 ocr_summary.get("processed", 0)
                 + ocr_summary.get("skipped", 0)
                 + ocr_summary.get("empty_skipped", 0)
+                + ocr_summary.get("failed", 0)
             ) > 0:
                 blur_summary = ocr_service.redact_image_safely(
                     db,
@@ -409,6 +410,17 @@ class DetectionService:
             raise LookupError(f"Post {post_id} not found.")
         return post
 
+    def assert_can_access_post_detection(
+        self, db: Session, post_id: uuid.UUID, current_user: User
+    ) -> Post:
+        post = self.assert_post_exists(db, post_id)
+        is_admin = getattr(current_user, "role", "user") == "admin"
+        if not is_admin and post.user_id != current_user.id:
+            raise PermissionError(
+                "Bạn không có quyền chạy hoặc xem trạng thái AI cho bài đăng này."
+            )
+        return post
+
     def process_image_by_id(
         self,
         db: Session,
@@ -511,11 +523,14 @@ class DetectionService:
         status_filter: str = "all",
         category_id: uuid.UUID | None = None,
         search: str | None = None,
+        include_closed: bool = False,
         skip: int = 0,
         limit: int = 30,
     ) -> list[dict[str, Any]]:
         """Lấy feed bài đăng kèm ảnh & vật thể AI bằng batch queries (không N+1)."""
         query = db.query(Post)
+        if not include_closed:
+            query = query.filter(Post.status == PostStatusEnum.active)
         if category_id:
             query = query.filter(Post.category_id == category_id)
         if search and search.strip():

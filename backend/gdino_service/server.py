@@ -11,7 +11,6 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-import torch
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
@@ -21,6 +20,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 SERVICE_DIR = Path(__file__).resolve().parent
 WEIGHTS_DIR = SERVICE_DIR / "weights"
 MMDET_DIR = Path(os.environ.get("MMDET_DIR", str(SERVICE_DIR / "mmdetection")))
+MAX_IMAGE_BYTES = 15 * 1024 * 1024  # 15 MB safety cap
 
 
 def resolve_model_paths() -> tuple[str, str]:
@@ -68,40 +68,85 @@ class DetectResponse(BaseModel):
     objects: list[DetectedItem]
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    val = os.environ.get(name)
+    if val is None:
+        return default
+    return val.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _prepare_image_file(image_input: str) -> tuple[str, bool]:
     """
-    Returns (local_image_path, is_temp_file) from URL, base64 string, or local path.
+    Returns (local_image_path, is_temp_file) from base64 data URI (default safe mode).
+    Remote URL fetching and local filesystem paths are disabled by default to prevent
+    SSRF and arbitrary file reads unless explicitly enabled via env flags.
     """
-    raw = image_input.strip()
+    raw = (image_input or "").strip()
+    if not raw:
+        raise ValueError("Empty image input.")
+
     if raw.startswith("data:image/") and ";base64," in raw:
         b64_part = raw.split(";base64,", 1)[1]
-        img_bytes = base64.b64decode(b64_part)
+        try:
+            img_bytes = base64.b64decode(b64_part, validate=True)
+        except Exception as exc:
+            raise ValueError("Invalid base64 image data URI.") from exc
+        if not img_bytes or len(img_bytes) > MAX_IMAGE_BYTES:
+            raise ValueError("Image payload is empty or exceeds maximum allowed size.")
         tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
-        tmp.write(img_bytes)
-        tmp.close()
-        return tmp.name, True
+        try:
+            tmp.write(img_bytes)
+            tmp.close()
+            return tmp.name, True
+        except Exception:
+            tmp.close()
+            if os.path.exists(tmp.name):
+                os.remove(tmp.name)
+            raise
 
     if raw.startswith(("http://", "https://")):
-        tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
-        tmp.close()
+        if not _env_flag("GDINO_ALLOW_REMOTE_URLS", default=False):
+            raise ValueError(
+                "Remote image URL fetching is disabled for security; send base64 data URI instead."
+            )
         req = urllib.request.Request(raw, headers={"User-Agent": "GDINO-Service/1.0"})
-        with urllib.request.urlopen(req, timeout=20) as resp, open(tmp.name, "wb") as out_f:
-            out_f.write(resp.read())
-        return tmp.name, True
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            img_bytes = resp.read(MAX_IMAGE_BYTES + 1)
+        if not img_bytes or len(img_bytes) > MAX_IMAGE_BYTES:
+            raise ValueError("Remote image is empty or exceeds maximum allowed size.")
+        tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
+        try:
+            tmp.write(img_bytes)
+            tmp.close()
+            return tmp.name, True
+        except Exception:
+            tmp.close()
+            if os.path.exists(tmp.name):
+                os.remove(tmp.name)
+            raise
 
-    local_p = Path(raw)
-    if local_p.exists():
-        return str(local_p), False
+    if _env_flag("GDINO_ALLOW_LOCAL_PATHS", default=False):
+        local_p = Path(raw)
+        if local_p.exists() and local_p.is_file():
+            return str(local_p), False
 
     # Fallback: try decoding as raw base64
     try:
         img_bytes = base64.b64decode(raw, validate=True)
-        tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
+    except Exception as exc:
+        raise ValueError(f"Unsupported or disallowed image source: {raw[:80]}") from exc
+    if not img_bytes or len(img_bytes) > MAX_IMAGE_BYTES:
+        raise ValueError("Decoded image payload is empty or exceeds maximum allowed size.")
+    tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
+    try:
         tmp.write(img_bytes)
         tmp.close()
         return tmp.name, True
-    except Exception as exc:
-        raise ValueError(f"Unsupported or missing image source: {raw[:80]}") from exc
+    except Exception:
+        tmp.close()
+        if os.path.exists(tmp.name):
+            os.remove(tmp.name)
+        raise
 
 
 def format_gdino_prompt(prompt: str) -> tuple[str, list[str]]:
@@ -115,6 +160,7 @@ def format_gdino_prompt(prompt: str) -> tuple[str, list[str]]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    import torch
     from mmdet.apis import DetInferencer
 
     cfg_path, ckpt_path = resolve_model_paths()
@@ -157,9 +203,11 @@ def detect_objects(req: DetectRequest) -> DetectResponse:
         raise HTTPException(status_code=503, detail="Grounding DINO model is not loaded yet.")
 
     clean_prompt, entities = format_gdino_prompt(req.prompt)
-    local_path, is_temp = _prepare_image_file(req.image)
+    local_path: str | None = None
+    is_temp = False
 
     try:
+        local_path, is_temp = _prepare_image_file(req.image)
         res = inferencer(
             inputs=local_path,
             texts=clean_prompt,
@@ -188,11 +236,13 @@ def detect_objects(req: DetectRequest) -> DetectResponse:
             )
 
         return DetectResponse(status="success", objects=items)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Grounding DINO inference failed")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
-        if is_temp and os.path.exists(local_path):
+        if is_temp and local_path and os.path.exists(local_path):
             try:
                 os.remove(local_path)
             except OSError:

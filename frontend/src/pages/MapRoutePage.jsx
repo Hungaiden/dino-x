@@ -20,6 +20,12 @@ import {
 import { formatRelativeTime, formatShortCode } from '../utils/formatters';
 import { setupVietnamMapLayers } from '../utils/leafletVietnamMap';
 
+const createSafeTooltipNode = (text) => {
+  const el = document.createElement('span');
+  el.textContent = text;
+  return el;
+};
+
 const makePin = (postType, selected = false) => {
   const bg = postType === 'found' ? '#0f766e' : '#dc2626';
   const size = selected ? 34 : 26;
@@ -129,10 +135,13 @@ const MapRoutePage = () => {
       const m = L.marker([p.latitude, p.longitude], {
         icon: makePin(p.post_type, selectedPost?.id === p.id),
       });
-      m.bindTooltip(`${p.post_type === 'lost' ? '[Mất]' : '[Nhặt]'} ${p.title}`, {
-        direction: 'top',
-        offset: [0, -14],
-      });
+      m.bindTooltip(
+        createSafeTooltipNode(`${p.post_type === 'lost' ? '[Mất]' : '[Nhặt]'} ${p.title}`),
+        {
+          direction: 'top',
+          offset: [0, -14],
+        }
+      );
       m.on('click', () => {
         setSelectedPost(p);
         setComparedMatchId(null);
@@ -177,7 +186,7 @@ const MapRoutePage = () => {
           fillOpacity: 1,
           weight: 2,
         })
-          .bindTooltip(`Mốc ${idx + 1}${pt.note ? `: ${pt.note}` : ''}`)
+          .bindTooltip(createSafeTooltipNode(`Mốc ${idx + 1}${pt.note ? `: ${pt.note}` : ''}`))
           .addTo(overlay);
       });
       map.fitBounds(L.latLngBounds(latlngs), { padding: [50, 50] });

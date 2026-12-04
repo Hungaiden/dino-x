@@ -50,9 +50,10 @@ class S3Storage(StorageBackend):
         except BotoCoreError as e:
             logger.warning("Không thể kết nối S3 Storage lúc khởi tạo (Offline mode): %s", e)
 
-    def upload_file(self, file: BinaryIO, filename: str, content_type: str) -> str:
+    def upload_file(self, file: BinaryIO, filename: str | None, content_type: str | None) -> str:
         """Tải file lên Supabase S3 Storage và trả về tên file duy nhất (UUID)."""
-        ext = os.path.splitext(filename)[1]
+        ext = os.path.splitext(filename or "upload.jpg")[1] or ".jpg"
+        safe_content_type = content_type or "application/octet-stream"
         unique_filename = f"{uuid.uuid4()}{ext}"
 
         file.seek(0)
@@ -61,10 +62,10 @@ class S3Storage(StorageBackend):
                 file,
                 self.bucket_name,
                 unique_filename,
-                ExtraArgs={"ContentType": content_type},
+                ExtraArgs={"ContentType": safe_content_type},
             )
             return unique_filename
-        except ClientError as err:
+        except (ClientError, BotoCoreError) as err:
             raise RuntimeError(f"Failed to upload to S3 Storage: {err}") from err
 
     def get_file_url(self, filename: str) -> str:
