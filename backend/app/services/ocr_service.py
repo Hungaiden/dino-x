@@ -167,8 +167,11 @@ class OCRService:
             object_id = obj.id
             try:
                 crop_bytes = None
-                if original_bytes is not None and obj.bbox and len(obj.bbox) == 4:
-                    crop_bytes = crop_image_bbox(original_bytes, obj.bbox)
+                if original_bytes is not None:
+                    if obj.bbox and len(obj.bbox) == 4:
+                        crop_bytes = crop_image_bbox(original_bytes, obj.bbox)
+                    else:
+                        crop_bytes = original_bytes
 
                 _, status = self.process_detected_object(
                     db,
@@ -333,16 +336,9 @@ class OCRService:
         blurred_bytes, redacted_count = redact_card_on_full_image(raw_bytes, card_items)
         if not blurred_bytes or redacted_count <= 0:
             if force_recompute and image.blurred_url:
-                old_key = image.blurred_url.rstrip("/").split("/")[-1]
                 image.blurred_url = None
-                if old_key:
-                    try:
-                        minio_storage.delete_file(old_key)
-                    except Exception:
-                        pass
             return None, "no_sensitive_regions", 0
 
-        old_blurred_url = image.blurred_url
         saved_key = minio_storage.upload_bytes(
             blurred_bytes,
             f"blurred_{image.id}.jpg",
@@ -350,14 +346,6 @@ class OCRService:
         )
         new_blurred_url = minio_storage.get_file_url(saved_key)
         image.blurred_url = new_blurred_url
-
-        if force_recompute and old_blurred_url and old_blurred_url != new_blurred_url:
-            old_key = old_blurred_url.rstrip("/").split("/")[-1]
-            if old_key:
-                try:
-                    minio_storage.delete_file(old_key)
-                except Exception:
-                    pass
 
         return new_blurred_url, "blurred", redacted_count
 
@@ -369,7 +357,8 @@ class OCRService:
         original_bytes: bytes | None = None,
         force_recompute: bool = False,
     ) -> dict[str, Any]:
-        """Chạy làm mờ ảnh thẻ an toàn, không bao giờ ném ngoại lệ ra ngoài làm gãy luồng AI chính."""
+        """Chạy làm mờ ảnh thẻ an toàn, chỉ xóa ảnh blurred cũ khỏi S3 SAU khi `db.commit()` thành công."""
+        old_blurred_url = image.blurred_url
         try:
             blurred_url, status, redacted_count = self.redact_post_image_cards(
                 db,
@@ -379,6 +368,11 @@ class OCRService:
             )
             if status == "blurred" or force_recompute:
                 db.commit()
+                if force_recompute and old_blurred_url and old_blurred_url != image.blurred_url:
+                    try:
+                        minio_storage.delete_file(old_blurred_url)
+                    except Exception:
+                        pass
             return {
                 "image_id": str(image.id),
                 "status": status,

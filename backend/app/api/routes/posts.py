@@ -170,13 +170,19 @@ def create_post(
         ai_job_id = None
         ai_queue_backend = None
         if run_async:
-            enqueue_info = ai_job_queue.enqueue_post_pipeline(
-                new_post.id,
-                background_tasks=background_tasks,
-                run_matching=run_matching,
-            )
-            ai_job_id = enqueue_info.get("job_id")
-            ai_queue_backend = enqueue_info.get("backend")
+            try:
+                enqueue_info = ai_job_queue.enqueue_post_pipeline(
+                    new_post.id,
+                    background_tasks=background_tasks,
+                    run_matching=run_matching,
+                )
+                ai_job_id = enqueue_info.get("job_id")
+                ai_queue_backend = enqueue_info.get("backend")
+            except RuntimeError:
+                # Bài đăng đã lưu an toàn vào DB & S3; nếu Redis đang tắt ở strict mode,
+                # giữ ảnh ở trạng thái `pending` để sweeper/retry xử lý thay vì trả 500 gây đăng trùng.
+                ai_job_id = None
+                ai_queue_backend = "deferred_pending"
         else:
             pipeline_results = detection_service.process_post_images(
                 new_post.id,

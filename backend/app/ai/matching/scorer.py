@@ -826,6 +826,11 @@ def compute_card_ocr_score(
     if lost_card_ocr is None or found_card_ocr is None:
         return neutral
 
+    type_a = (_read_ocr_attr(lost_card_ocr, "card_type") or "").strip().lower()
+    type_b = (_read_ocr_attr(found_card_ocr, "card_type") or "").strip().lower()
+    if type_a and type_b and type_a != "other_card" and type_b != "other_card" and type_a != type_b:
+        return neutral
+
     hash_a = _read_ocr_attr(lost_card_ocr, "card_number_hash")
     hash_b = _read_ocr_attr(found_card_ocr, "card_number_hash")
     last4_a = (_read_ocr_attr(lost_card_ocr, "card_number_last4") or "").strip().upper()
@@ -1034,7 +1039,15 @@ def compute_match_scores(
     )
     gated_total = raw_total * SEMANTIC_MISMATCH_PENALTY if mismatch else raw_total
     ocr_eval = compute_card_ocr_score(lost_card_ocr, found_card_ocr)
-    total_score = apply_card_ocr_adjustment(gated_total, ocr_eval)
+    if mismatch:
+        # Không cho phép OCR boost vượt qua cổng ngữ nghĩa (Semantic Gate); chỉ giữ phạt xung đột nếu có.
+        total_score = (
+            float(gated_total * IDENTITY_CONFLICT_PENALTY)
+            if ocr_eval.get("identity_conflict")
+            else float(gated_total)
+        )
+    else:
+        total_score = apply_card_ocr_adjustment(gated_total, ocr_eval)
 
     return {
         "image_score": float(image_score),

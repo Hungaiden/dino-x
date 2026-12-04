@@ -2,7 +2,7 @@
 
 - **Ngày tạo:** 2026-12-04
 - **Phạm vi (Scope):** `fullstack` (`backend`, `frontend`, `ai-services`, `docker`, `infra`)
-- **Trạng thái:** `implementing` (Đợt 0: `verified`, Đợt 1: `verified`, Đợt 2–6: `pending`)
+- **Trạng thái:** `implementing` (Đợt 0–2: `verified`, Đợt 3: `implementing`, Đợt 4–6: `pending`)
 
 ---
 
@@ -49,15 +49,17 @@ Tài liệu này là hồ sơ duy nhất theo dõi toàn bộ lỗi đã phát h
 
 ---
 
-### Đợt 2 — Ổn Định AI Pipeline & Redis RQ Worker (`pending`)
+### Đợt 2 — Ổn Định AI Pipeline & Redis RQ Worker (`verified`)
 
-- [ ] **2.1 `[Nghiêm trọng]`** Sửa rò rỉ Redis `ConnectionPool` trong `backend/app/infrastructure/queue/redis_queue.py` (dùng pool chung).
-- [ ] **2.2 `[Nghiêm trọng]`** Dời `image.processing_status = completed` xuống cuối `process_single_image()` (sau CLIP + OCR + Blur).
-- [ ] **2.3 `[Cao]`** Không nuốt exception transient để RQ `Retry(max=3)` chạy thật; thêm `on_failure` callback và cơ chế thu hồi ảnh kẹt `processing`; xử lý RQ `stopped`/`canceled`.
-- [ ] **2.4 `[Cao]`** Không enqueue đè job đang `queued`/`started`; khóa dòng chống 2 worker xử lý song song 1 ảnh.
-- [ ] **2.5 `[Cao]`** Thêm `threading.Lock` cho `gdino_service`, `ocr_service` và `CardOCREngine`.
-- [ ] **2.6 `[Cao]`** Dọn S3 object mồ côi khi `create_post` rollback, reprocess, `delete_post` (kèm hủy job RQ); xóa `old_blurred_url` sau `db.commit()`; lazy-init `S3Storage` không gọi mạng lúc import; xử lý lỗi khi Redis sập ở `POST /api/posts`.
-- [ ] **2.7 `[Trung bình]`** Bật lại `rotate_token()` & retry cho Grounding DINO trong `DinoClient`; sửa `compute_card_ocr_score` không match chéo `card_type` và không ghi đè `SEMANTIC_MISMATCH_PENALTY`; tối ưu RQ worker tránh cold-load CLIP mỗi job.
+| # | Mức độ | Lỗi phát hiện | Cách đã sửa | Trạng thái |
+| :- | :--- | :--- | :--- | :--- |
+| 2.1 | Nghiêm trọng | Rò rỉ kết nối Redis `ConnectionPool` trên mỗi lần gọi `get_post_job_status()`, `check_health()`, `_enqueue_via_redis()`. | Dùng chung 1 `ConnectionPool` + 1 `Redis` client được bảo vệ bằng `_conn_lock` trong `backend/app/infrastructure/queue/redis_queue.py`. | ✅ Đã sửa |
+| 2.2 | Nghiêm trọng | `image.processing_status = completed` được commit trước khi chạy CLIP Embedding, Card OCR và Privacy Blur (gây dừng polling sớm và bỏ sót khi retry). | Giữ `processing_status = processing` trong suốt Detection → CLIP → OCR → Blur, chỉ commit `completed` tại bước 8D cuối `detection_service.process_single_image()`. | ✅ Đã sửa |
+| 2.3 | Cao | Nuốt exception khiến `Retry(max=3)` của RQ không bao giờ kích hoạt; ảnh bị kẹt `processing` mãi nếu worker crash; `stopped`/`canceled` của RQ không được ánh xạ. | `run_post_ai_pipeline_job()` (`tasks.py`) raise `RuntimeError` nếu toàn bộ ảnh fail để RQ retry; bổ sung callback `on_failure=mark_post_ai_pipeline_failed`; `backfill_unprocessed_images()` thu hồi cả ảnh `processing` quá hạn `AI_JOB_TIMEOUT_SECONDS`; `resolve_post_ai_processing_status()` map `stopped`/`canceled` sang `"failed"`. | ✅ Đã sửa |
+| 2.4 | Cao | Enqueue đè job đang `queued`/`started`; 2 worker xử lý song song 1 ảnh. | `_enqueue_via_redis()` bỏ qua enqueue trùng nếu job đang active (hoặc tạo `job_id` riêng khi `force_reprocess=True`); `process_single_image()` skip ảnh đang `processing` nếu không `force_reprocess`. | ✅ Đã sửa |
+| 2.5 | Cao | Thiếu thread-safety lock khi suy luận AI đồng thời (`gdino_service`, `ocr_service`, `CardOCREngine`); lỗi polygon rỗng ở `crop_text_polygon`. | Thêm `_infer_lock` trong `gdino_service/server.py`, `ocr_service/server.py` và `_load_lock` + `_infer_lock` trong `CardOCREngine`; thêm guard `crop.size == 0` ở `crop_text_polygon`. | ✅ Đã sửa |
+| 2.6 | Cao | S3 object mồ côi khi reprocess/crash/delete; xóa `old_blurred_url` trước `db.commit()`; `S3Storage` gọi `head_bucket` lúc import; Redis sập trả 500 sau khi đã lưu bài. | Thu gom & xóa `old_crop_urls` sau commit, xóa `uploaded_crop_keys` khi rollback; xóa `old_blurred_url` sau `db.commit()` ở `ocr_service.redact_image_safely`; hủy job RQ (`cancel_post_job`) trong `delete_post()`; lazy-init `S3Storage` với `connect_timeout=5`/`read_timeout=15` và chuẩn hóa URL/key bằng `urlparse`; xử lý graceful `deferred_pending` ở `POST /api/posts` và HTTP 503 ở `POST /api/detection/process-post/{id}`. | ✅ Đã sửa |
+| 2.7 | Trung bình | `DinoClient` bỏ qua `max_retries` cho Grounding DINO và không gọi `rotate_token()`; `compute_card_ocr_score` match chéo `card_type` và ghi đè `SEMANTIC_MISMATCH_PENALTY`; RQ worker fork cold-load CLIP mỗi job; tải lại ảnh S3 thừa ở full-frame OCR. | Bật retry + backoff cho `_detect_via_grounding_dino` và gọi `rotate_token()` + dựng lại `Client` trong vòng lặp `_detect_via_dinox`; kiểm tra tương thích `card_type` trong `compute_card_ocr_score` và cấm OCR boost vượt Semantic Gate trong `compute_match_scores`; preload tasks + mặc định `SimpleWorker` (`AI_WORKER_SIMPLE=true`) giữ CLIP ấm trong RAM; tái sử dụng `original_bytes` cho full-frame OCR. | ✅ Đã sửa |
 
 ---
 
@@ -112,10 +114,16 @@ frontend npm run lint -> 0 errors, 11 warnings
 frontend npm run build -> built cleanly
 ```
 
-### Đợt 1 (2026-12-04)
+### Đợt 1 (2026-12-04 — Commit `5fe9b13`)
 ```text
 ruff check app/ tests/ ocr_service/ gdino_service/ -> All checks passed!
 pytest -q tests/ -> 134 passed, 2 warnings in 7.45s (gồm 11 test mới trong tests/test_security_and_privacy_phase1.py)
 frontend npm run lint -> 0 errors, 11 warnings
 frontend npm run build -> built cleanly (470ms)
+```
+
+### Đợt 2 (2026-12-04)
+```text
+ruff check app/ tests/ ocr_service/ gdino_service/ -> All checks passed!
+pytest -q tests/ -> 142 passed, 2 warnings in 8.71s (gồm 8 test mới trong tests/test_ai_pipeline_phase2.py)
 ```

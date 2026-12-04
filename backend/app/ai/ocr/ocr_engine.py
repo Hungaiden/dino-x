@@ -3,6 +3,7 @@ import io
 import json
 import logging
 import re
+import threading
 import urllib.error
 import urllib.request
 from typing import Any
@@ -92,6 +93,8 @@ def crop_text_polygon(
         x2 = min(w, int(np.max(pts[:, 0])) + pad)
         y2 = min(h, int(np.max(pts[:, 1])) + pad)
         crop = image_bgr[y1:y2, x1:x2]
+        if crop.size == 0:
+            crop = image_bgr[0 : max(1, min(h, 8)), 0 : max(1, min(w, 8))]
     else:
         rect = _order_quad_points(pts)
         (tl, tr, br, bl) = rect
@@ -272,6 +275,8 @@ class CardOCREngine:
         self._vietocr_weights = vietocr_weights or settings.OCR_VIETOCR_WEIGHTS
         self._device = device or settings.OCR_DEVICE
         self._vietocr_failed = False
+        self._load_lock = threading.Lock()
+        self._infer_lock = threading.Lock()
 
         if provider is not None:
             resolved_provider = provider.strip().lower()
@@ -294,35 +299,41 @@ class CardOCREngine:
 
     def _get_rapid_ocr(self) -> Any:
         if self._rapid_ocr is None:
-            from rapidocr_onnxruntime import RapidOCR
+            with self._load_lock:
+                if self._rapid_ocr is None:
+                    from rapidocr_onnxruntime import RapidOCR
 
-            logger.info("Loading RapidOCR (PP-OCRv4 ONNX) engine...")
-            self._rapid_ocr = RapidOCR()
+                    logger.info("Loading RapidOCR (PP-OCRv4 ONNX) engine...")
+                    self._rapid_ocr = RapidOCR()
         return self._rapid_ocr
 
     def _get_viet_ocr(self) -> Any | None:
         if not self._use_vietocr or self._vietocr_failed:
             return None
         if self._viet_ocr is None:
-            try:
-                _ensure_pillow_antialias_compat()
-                from vietocr.tool.config import Cfg
-                from vietocr.tool.predictor import Predictor
+            with self._load_lock:
+                if self._viet_ocr is None and not self._vietocr_failed:
+                    try:
+                        _ensure_pillow_antialias_compat()
+                        from vietocr.tool.config import Cfg
+                        from vietocr.tool.predictor import Predictor
 
-                logger.info(
-                    "Loading VietOCR (%s on %s)...",
-                    self._vietocr_weights,
-                    self._device,
-                )
-                cfg = Cfg.load_config_from_name(self._vietocr_weights)
-                cfg["cnn"]["pretrained"] = False
-                cfg["device"] = self._device
-                cfg["predictor"]["beamsearch"] = False
-                self._viet_ocr = Predictor(cfg)
-            except Exception as err:
-                logger.warning("VietOCR unavailable, falling back to RapidOCR only: %s", err)
-                self._vietocr_failed = True
-                return None
+                        logger.info(
+                            "Loading VietOCR (%s on %s)...",
+                            self._vietocr_weights,
+                            self._device,
+                        )
+                        cfg = Cfg.load_config_from_name(self._vietocr_weights)
+                        cfg["cnn"]["pretrained"] = False
+                        cfg["device"] = self._device
+                        cfg["predictor"]["beamsearch"] = False
+                        self._viet_ocr = Predictor(cfg)
+                    except Exception as err:
+                        logger.warning(
+                            "VietOCR unavailable, falling back to RapidOCR only: %s", err
+                        )
+                        self._vietocr_failed = True
+                        return None
         return self._viet_ocr
 
     def _extract_lines_remote(
@@ -380,40 +391,41 @@ class CardOCREngine:
         """Chạy OCR cục bộ in-process (RapidOCR + optional VietOCR)."""
         img_bgr = preprocess_card_image(image_bytes, apply_clahe=apply_clahe)
         rapid = self._get_rapid_ocr()
-        raw_result, _ = rapid(img_bgr)
-        if not raw_result:
-            return []
-
         viet = self._get_viet_ocr()
-        ocr_lines: list[OCRLine] = []
+        with self._infer_lock:
+            raw_result, _ = rapid(img_bgr)
+            if not raw_result:
+                return []
 
-        for item in raw_result:
-            if not item or len(item) < 3:
-                continue
-            bbox_raw, rapid_text, rapid_conf = item[0], str(item[1]), float(item[2])
-            bbox = [[float(pt[0]), float(pt[1])] for pt in bbox_raw]
+            ocr_lines: list[OCRLine] = []
 
-            viet_text: str | None = None
-            viet_conf: float | None = None
-            if viet is not None:
-                try:
-                    line_pil = crop_text_polygon(img_bgr, bbox)
-                    pred = viet.predict(line_pil, return_prob=True)
-                    if isinstance(pred, tuple) and len(pred) == 2:
-                        viet_text, viet_conf = str(pred[0]), float(pred[1])
-                    else:
-                        viet_text, viet_conf = str(pred), rapid_conf
-                except Exception as line_err:
-                    logger.debug("VietOCR failed on line '%s': %s", rapid_text, line_err)
+            for item in raw_result:
+                if not item or len(item) < 3:
+                    continue
+                bbox_raw, rapid_text, rapid_conf = item[0], str(item[1]), float(item[2])
+                bbox = [[float(pt[0]), float(pt[1])] for pt in bbox_raw]
 
-            final_text, final_conf = merge_rapid_and_vietocr_text(
-                rapid_text=rapid_text,
-                rapid_conf=rapid_conf,
-                viet_text=viet_text,
-                viet_conf=viet_conf,
-            )
-            if final_text:
-                ocr_lines.append(OCRLine(text=final_text, confidence=final_conf, bbox=bbox))
+                viet_text: str | None = None
+                viet_conf: float | None = None
+                if viet is not None:
+                    try:
+                        line_pil = crop_text_polygon(img_bgr, bbox)
+                        pred = viet.predict(line_pil, return_prob=True)
+                        if isinstance(pred, tuple) and len(pred) == 2:
+                            viet_text, viet_conf = str(pred[0]), float(pred[1])
+                        else:
+                            viet_text, viet_conf = str(pred), rapid_conf
+                    except Exception as line_err:
+                        logger.debug("VietOCR failed on line '%s': %s", rapid_text, line_err)
+
+                final_text, final_conf = merge_rapid_and_vietocr_text(
+                    rapid_text=rapid_text,
+                    rapid_conf=rapid_conf,
+                    viet_text=viet_text,
+                    viet_conf=viet_conf,
+                )
+                if final_text:
+                    ocr_lines.append(OCRLine(text=final_text, confidence=final_conf, bbox=bbox))
 
         return sort_ocr_lines_reading_order(ocr_lines)
 

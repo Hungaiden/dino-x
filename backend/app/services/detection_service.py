@@ -1,15 +1,17 @@
 import base64
 import logging
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import or_
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app.ai.crop.cropper import crop_image_bbox
 from app.ai.detection.dino_client import dino_client
 from app.ai.detection.prompt_builder import build_detection_prompt
 from app.ai.privacy.card_redactor import resolve_public_crop_url, resolve_public_image_url
+from app.core.config import settings
 from app.core.database import SessionLocal
 from app.infrastructure.storage.s3 import storage_client
 from app.models.category import Category
@@ -46,13 +48,18 @@ class DetectionService:
         7. Saves records in detected_objects table.
         8. Generates 512D CLIP vector in object_embeddings table (stops here unless run_matching=True).
         """
-        # Avoid duplicate work if already completed
-        if image.processing_status == ProcessingStatusEnum.completed and not force_reprocess:
-            logger.info("Image %s already completed detection. Skipping.", image.id)
+        # Avoid duplicate work if already completed or actively processing
+        if (
+            image.processing_status
+            in {ProcessingStatusEnum.completed, ProcessingStatusEnum.processing}
+            and not force_reprocess
+        ):
+            status_val = getattr(image.processing_status, "value", str(image.processing_status))
+            logger.info("Image %s already %s. Skipping.", image.id, status_val)
             return {
                 "image_id": str(image.id),
                 "status": "skipped",
-                "message": "Already completed",
+                "message": f"Already {status_val}",
             }
 
         post = db.query(Post).filter(Post.id == image.post_id).first()
@@ -79,7 +86,12 @@ class DetectionService:
             is_specific_extracted,
         )
 
-        # 2. Mark processing
+        # 2. Mark processing and remember old crop URLs for post-commit cleanup
+        old_crop_urls: list[str] = [
+            o.crop_image_url
+            for o in db.query(DetectedObject).filter(DetectedObject.image_id == image.id).all()
+            if getattr(o, "crop_image_url", None) and o.crop_image_url != image.original_url
+        ]
         image.processing_status = ProcessingStatusEnum.processing
         db.commit()
 
@@ -87,6 +99,7 @@ class DetectionService:
         detected_object_repo.delete_by_image_id(db, image.id)
         db.commit()
 
+        uploaded_crop_keys: list[str] = []
         try:
             # 3. Download original image bytes from storage and send as data-URI base64
             # to avoid SSRF / external URL fetching and double downloads in gdino_service.
@@ -173,6 +186,7 @@ class DetectionService:
                             f"crop_{image.id}_{idx}.jpg",
                             content_type="image/jpeg",
                         )
+                        uploaded_crop_keys.append(crop_filename)
                         crop_url = storage_client.get_file_url(crop_filename)
                     except Exception as crop_err:
                         logger.warning(
@@ -195,13 +209,11 @@ class DetectionService:
                     )
                     created_objects.append(saved_obj)
 
-            # 7. Update status to completed
-            image.processing_status = ProcessingStatusEnum.completed
+            # 7. Commit newly detected objects while keeping image status as 'processing'
+            # so frontend polling & retry recovery wait until CLIP + OCR + Privacy Blur finish.
             db.commit()
 
             # 8. [Step 3 - Image Embedding] Generate CLIP vectors for the new objects.
-            # Runs after detection is committed; embed_objects_safely never raises,
-            # so embedding errors cannot affect detection results or image status.
             embedding_summary = embedding_service.embed_objects_safely(
                 db, created_objects, original_bytes=original_bytes
             )
@@ -211,7 +223,6 @@ class DetectionService:
             )
 
             # 8B. [Step 3B - Card OCR] Run OCR only on card/document candidates.
-            # Runs safely after detection & embedding; never raises.
             ocr_summary = ocr_service.process_objects_safely(
                 db,
                 created_objects,
@@ -221,7 +232,6 @@ class DetectionService:
             )
 
             # 8C. [Step 3C - Card Privacy Blur] Redact sensitive card numbers/CVV/expiry/MRZ/QR/Barcode
-            # on a separate public display copy (`image.blurred_url`), keeping `original_url` untouched for AI & Admin.
             blur_summary: dict[str, Any] = {
                 "status": "no_card",
                 "blurred_url": image.blurred_url,
@@ -239,6 +249,17 @@ class DetectionService:
                     original_bytes=original_bytes,
                     force_recompute=force_reprocess,
                 )
+
+            # 8D. Mark image as completed ONLY after Detection + CLIP + OCR + Privacy Blur succeed.
+            image.processing_status = ProcessingStatusEnum.completed
+            db.commit()
+
+            # Clean up superseded crop files from S3 only after commit succeeds
+            for old_url in old_crop_urls:
+                try:
+                    storage_client.delete_file(old_url)
+                except Exception:
+                    pass
 
             # 9. [Optional Step 4 - Object Matching] Only run if explicitly requested.
             matching_summary = {"matches_created": 0, "matches_updated": 0}
@@ -298,9 +319,18 @@ class DetectionService:
         except Exception as err:
             logger.exception("Detection error for image %s", image.id)
             db.rollback()
-            # Set status to failed without losing the post or images
-            image.processing_status = ProcessingStatusEnum.failed
-            db.commit()
+            for crop_key in uploaded_crop_keys:
+                try:
+                    storage_client.delete_file(crop_key)
+                except Exception:
+                    pass
+            # Set status to failed safely without losing the post or images
+            try:
+                image.processing_status = ProcessingStatusEnum.failed
+                db.commit()
+            except Exception:
+                db.rollback()
+                logger.exception("Failed to persist failed status for image %s", image.id)
             return {
                 "image_id": str(image.id),
                 "status": "failed",
@@ -367,9 +397,18 @@ class DetectionService:
 
         query = db.query(PostImage)
         if not force_reprocess:
+            stale_cutoff = datetime.now(timezone.utc) - timedelta(
+                seconds=max(60, int(settings.AI_JOB_TIMEOUT_SECONDS))
+            )
             query = query.filter(
-                (PostImage.processing_status == ProcessingStatusEnum.pending)
-                | (PostImage.processing_status == ProcessingStatusEnum.failed)
+                or_(
+                    PostImage.processing_status == ProcessingStatusEnum.pending,
+                    PostImage.processing_status == ProcessingStatusEnum.failed,
+                    and_(
+                        PostImage.processing_status == ProcessingStatusEnum.processing,
+                        PostImage.created_at <= stale_cutoff,
+                    ),
+                )
             )
 
         images_to_process = query.order_by(PostImage.created_at.desc()).limit(safe_limit).all()

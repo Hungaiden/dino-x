@@ -3,6 +3,7 @@ import logging
 import uuid
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import UploadFile
 from sqlalchemy import or_
@@ -53,7 +54,7 @@ def resolve_post_ai_processing_status(
         return "pending"
     if job_status == "started":
         return "processing"
-    if job_status == "failed":
+    if job_status in {"failed", "stopped", "canceled"}:
         return "failed"
 
     statuses = {
@@ -92,7 +93,10 @@ def _extract_storage_key(url_or_key: str | None) -> str | None:
     cleaned = url_or_key.strip()
     if not cleaned:
         return None
-    return cleaned.split("/")[-1]
+    if cleaned.startswith(("http://", "https://")):
+        path = urlparse(cleaned).path.rstrip("/")
+        return path.rsplit("/", 1)[-1] if path else None
+    return cleaned.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1] or None
 
 
 def normalize_location_payload(
@@ -570,6 +574,9 @@ class PostService:
         if post is None:
             raise LookupError(f"Post {post_id} not found.")
         _assert_post_owner_or_admin(post, current_user)
+
+        # Hủy job RQ đang chờ/chạy (nếu có) trước khi xóa DB & Storage để tránh worker ghi rác
+        ai_job_queue.cancel_post_job(post.id)
 
         images = db.query(PostImage).filter(PostImage.post_id == post.id).all()
         objects = db.query(DetectedObject).filter(DetectedObject.post_id == post.id).all()

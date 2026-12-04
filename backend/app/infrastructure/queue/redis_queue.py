@@ -1,15 +1,19 @@
 import logging
+import threading
 import uuid
 from typing import Any
 
 from fastapi import BackgroundTasks
-from redis import Redis
+from redis import ConnectionPool, Redis
 from rq import Queue, Retry
 from rq.exceptions import NoSuchJobError
 from rq.job import Job
 
 from app.core.config import settings
-from app.infrastructure.queue.tasks import run_post_ai_pipeline_job
+from app.infrastructure.queue.tasks import (
+    mark_post_ai_pipeline_failed,
+    run_post_ai_pipeline_job,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +51,9 @@ class AIJobQueue:
             0,
             int(max_retries if max_retries is not None else settings.AI_JOB_MAX_RETRIES),
         )
+        self._conn_lock = threading.Lock()
+        self._redis_pool: ConnectionPool | None = None
+        self._redis_client: Redis | None = None
 
     @staticmethod
     def build_post_job_id(post_id: uuid.UUID) -> str:
@@ -54,11 +61,17 @@ class AIJobQueue:
         return f"post-ai-{post_id}"
 
     def _get_connection(self) -> Redis:
-        return Redis.from_url(
-            self.redis_url,
-            socket_connect_timeout=2,
-            socket_timeout=5,
-        )
+        if self._redis_client is None:
+            with self._conn_lock:
+                if self._redis_client is None:
+                    self._redis_pool = ConnectionPool.from_url(
+                        self.redis_url,
+                        max_connections=20,
+                        socket_connect_timeout=2,
+                        socket_timeout=5,
+                    )
+                    self._redis_client = Redis(connection_pool=self._redis_pool)
+        return self._redis_client
 
     def _get_queue(self, conn: Redis) -> Queue:
         return Queue(name=self.queue_name, connection=conn)
@@ -81,7 +94,18 @@ class AIJobQueue:
             status_val = str(
                 existing_status.value if hasattr(existing_status, "value") else existing_status
             )
-            if status_val in {"finished", "failed", "stopped", "canceled"}:
+            if status_val in {"queued", "started", "scheduled", "deferred"}:
+                if not force_reprocess:
+                    logger.info(
+                        "Skipping duplicate enqueue for post %s (job %s already %s).",
+                        post_id,
+                        existing_job.id,
+                        status_val,
+                    )
+                    return {"job_id": str(existing_job.id), "backend": "redis"}
+                # Force reprocess while another job is active -> use distinct job_id instead of corrupting active job
+                job_id = f"{job_id}-{uuid.uuid4().hex[:8]}"
+            elif status_val in {"finished", "failed", "stopped", "canceled"}:
                 existing_job.delete()
         except NoSuchJobError:
             pass
@@ -99,10 +123,30 @@ class AIJobQueue:
             job_id=job_id,
             job_timeout=self.job_timeout,
             retry=retry_cfg,
+            on_failure=mark_post_ai_pipeline_failed,
             result_ttl=3600,
             failure_ttl=86400,
         )
         return {"job_id": str(job.id), "backend": "redis"}
+
+    def cancel_post_job(self, post_id: uuid.UUID) -> bool:
+        """Hủy và xóa job RQ (nếu còn tồn tại) khi bài đăng bị xóa."""
+        if self.backend == "background_tasks":
+            return False
+        try:
+            conn = self._get_connection()
+            job = Job.fetch(self.build_post_job_id(post_id), connection=conn)
+            try:
+                job.cancel()
+            except Exception:
+                pass
+            job.delete()
+            return True
+        except NoSuchJobError:
+            return False
+        except Exception as err:
+            logger.debug("Could not cancel RQ job for post %s: %s", post_id, err)
+            return False
 
     @staticmethod
     def _enqueue_via_background_tasks(

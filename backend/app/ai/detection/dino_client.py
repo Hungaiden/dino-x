@@ -99,6 +99,7 @@ class DinoClient:
             return self._detect_via_grounding_dino(
                 image_url_or_base64=image_url_or_base64,
                 prompt_text=prompt_text,
+                max_retries=max_retries,
             )
 
         if self.provider == "hybrid":
@@ -106,6 +107,7 @@ class DinoClient:
                 results = self._detect_via_grounding_dino(
                     image_url_or_base64=image_url_or_base64,
                     prompt_text=prompt_text,
+                    max_retries=max_retries,
                 )
                 if results or not self.token:
                     return results
@@ -135,8 +137,9 @@ class DinoClient:
         self,
         image_url_or_base64: str,
         prompt_text: str,
+        max_retries: int = 2,
     ) -> list[DinoDetectionResult]:
-        """Calls the local MMDetection Grounding DINO microservice (:8001/v1/detect)."""
+        """Calls the local MMDetection Grounding DINO microservice (:8001/v1/detect) with bounded retries."""
         endpoint = f"{self.gdino_service_url}/v1/detect"
         payload = json.dumps(
             {
@@ -146,21 +149,40 @@ class DinoClient:
             }
         ).encode("utf-8")
 
-        req = urllib.request.Request(
-            endpoint,
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self.gdino_timeout) as resp:
-                raw_body = resp.read().decode("utf-8")
-                data = json.loads(raw_body)
-        except urllib.error.URLError as err:
+        attempts = max(1, int(max_retries))
+        last_error: Exception | None = None
+        data: dict[str, Any] = {}
+
+        for attempt in range(1, attempts + 1):
+            req = urllib.request.Request(
+                endpoint,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.gdino_timeout) as resp:
+                    raw_body = resp.read().decode("utf-8")
+                    data = json.loads(raw_body)
+                last_error = None
+                break
+            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as err:
+                last_error = err
+                logger.warning(
+                    "Grounding DINO attempt %d/%d failed at %s: %s",
+                    attempt,
+                    attempts,
+                    endpoint,
+                    err,
+                )
+                if attempt < attempts:
+                    time.sleep(0.75 * attempt)
+
+        if last_error is not None:
             raise RuntimeError(
-                f"Cannot connect to Grounding DINO service at {endpoint} ({err}). "
+                f"Cannot connect to Grounding DINO service at {endpoint} ({last_error}). "
                 "Run 'cd backend && make run-gdino' to start the local service."
-            ) from err
+            ) from last_error
 
         raw_objects = data.get("objects", [])
         normalized_results: list[DinoDetectionResult] = []
@@ -206,12 +228,10 @@ class DinoClient:
         from dds_cloudapi_sdk.tasks.base import TaskStatus
         from dds_cloudapi_sdk.tasks.v2_task import V2Task
 
-        config = Config(self.token)
-        client = Client(config)
-
         last_error = None
         for attempt in range(1, max_retries + 1):
             try:
+                client = Client(Config(self.token))
                 task = V2Task(api_path=api_path, api_body=api_body)
                 client.run_task(task)
 
@@ -252,6 +272,7 @@ class DinoClient:
                     str(e),
                 )
                 if attempt < max_retries:
+                    self.rotate_token()
                     time.sleep(1.5 * attempt)
 
         raise RuntimeError(f"DINO-X detection failed after {max_retries} attempts: {last_error}")

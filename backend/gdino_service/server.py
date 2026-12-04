@@ -6,6 +6,7 @@ import base64
 import glob
 import logging
 import tempfile
+import threading
 import urllib.request
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -21,6 +22,7 @@ SERVICE_DIR = Path(__file__).resolve().parent
 WEIGHTS_DIR = SERVICE_DIR / "weights"
 MMDET_DIR = Path(os.environ.get("MMDET_DIR", str(SERVICE_DIR / "mmdetection")))
 MAX_IMAGE_BYTES = 15 * 1024 * 1024  # 15 MB safety cap
+_infer_lock = threading.Lock()
 
 
 def resolve_model_paths() -> tuple[str, str]:
@@ -208,12 +210,13 @@ def detect_objects(req: DetectRequest) -> DetectResponse:
 
     try:
         local_path, is_temp = _prepare_image_file(req.image)
-        res = inferencer(
-            inputs=local_path,
-            texts=clean_prompt,
-            pred_score_thr=req.bbox_threshold,
-            custom_entities=True,
-        )
+        with _infer_lock:
+            res = inferencer(
+                inputs=local_path,
+                texts=clean_prompt,
+                pred_score_thr=req.bbox_threshold,
+                custom_entities=True,
+            )
         pred = res["predictions"][0]
         bboxes = pred.get("bboxes", [])
         scores = pred.get("scores", [])

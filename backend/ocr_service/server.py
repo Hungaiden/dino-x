@@ -4,6 +4,7 @@ import io
 import logging
 import os
 import re
+import threading
 import time
 from contextlib import asynccontextmanager
 from typing import Any
@@ -21,6 +22,7 @@ _NUMERIC_OR_DATE_RE = re.compile(r"^[\d\s/\-.:]+$")
 _ALNUM_CODE_RE = re.compile(r"^[A-Za-z0-9\-/]{6,18}$")
 _EMBEDDED_ID_DIGITS_RE = re.compile(r"(?<!\d)((?:\d{4}[\s\-]?){3}\d{4}|\d{9,12})(?!\d)")
 _EMBEDDED_DATE_RE = re.compile(r"\b(\d{1,2}[/\-.]\d{1,2}[/\-.]\d{4})\b")
+_infer_lock = threading.Lock()
 
 
 class OCRLinesRequest(BaseModel):
@@ -116,6 +118,8 @@ def crop_text_polygon(
         x2 = min(w, int(np.max(pts[:, 0])) + pad)
         y2 = min(h, int(np.max(pts[:, 1])) + pad)
         crop = image_bgr[y1:y2, x1:x2]
+        if crop.size == 0:
+            crop = image_bgr[0 : max(1, min(h, 8)), 0 : max(1, min(w, 8))]
     else:
         rect = _order_quad_points(pts)
         (tl, tr, br, bl) = rect
@@ -313,44 +317,45 @@ def extract_ocr_lines(req: OCRLinesRequest) -> OCRLinesResponse:
 
     started = time.perf_counter()
     try:
-        raw_result, _ = rapid(img_bgr)
         viet = getattr(app.state, "viet_ocr", None)
         ocr_lines: list[OCRLineItem] = []
 
-        if raw_result:
-            for item in raw_result:
-                if not item or len(item) < 3:
-                    continue
-                bbox_raw, rapid_text, rapid_conf = item[0], str(item[1]), float(item[2])
-                bbox = [[float(pt[0]), float(pt[1])] for pt in bbox_raw]
+        with _infer_lock:
+            raw_result, _ = rapid(img_bgr)
+            if raw_result:
+                for item in raw_result:
+                    if not item or len(item) < 3:
+                        continue
+                    bbox_raw, rapid_text, rapid_conf = item[0], str(item[1]), float(item[2])
+                    bbox = [[float(pt[0]), float(pt[1])] for pt in bbox_raw]
 
-                viet_text: str | None = None
-                viet_conf: float | None = None
-                if viet is not None:
-                    try:
-                        line_pil = crop_text_polygon(img_bgr, bbox)
-                        pred = viet.predict(line_pil, return_prob=True)
-                        if isinstance(pred, tuple) and len(pred) == 2:
-                            viet_text, viet_conf = str(pred[0]), float(pred[1])
-                        else:
-                            viet_text, viet_conf = str(pred), rapid_conf
-                    except Exception as line_err:
-                        logger.debug("VietOCR failed on line '%s': %s", rapid_text, line_err)
+                    viet_text: str | None = None
+                    viet_conf: float | None = None
+                    if viet is not None:
+                        try:
+                            line_pil = crop_text_polygon(img_bgr, bbox)
+                            pred = viet.predict(line_pil, return_prob=True)
+                            if isinstance(pred, tuple) and len(pred) == 2:
+                                viet_text, viet_conf = str(pred[0]), float(pred[1])
+                            else:
+                                viet_text, viet_conf = str(pred), rapid_conf
+                        except Exception as line_err:
+                            logger.debug("VietOCR failed on line '%s': %s", rapid_text, line_err)
 
-                final_text, final_conf = merge_rapid_and_vietocr_text(
-                    rapid_text=rapid_text,
-                    rapid_conf=rapid_conf,
-                    viet_text=viet_text,
-                    viet_conf=viet_conf,
-                )
-                if final_text:
-                    ocr_lines.append(
-                        OCRLineItem(
-                            text=final_text,
-                            confidence=round(float(final_conf), 4),
-                            bbox=bbox,
-                        )
+                    final_text, final_conf = merge_rapid_and_vietocr_text(
+                        rapid_text=rapid_text,
+                        rapid_conf=rapid_conf,
+                        viet_text=viet_text,
+                        viet_conf=viet_conf,
                     )
+                    if final_text:
+                        ocr_lines.append(
+                            OCRLineItem(
+                                text=final_text,
+                                confidence=round(float(final_conf), 4),
+                                bbox=bbox,
+                            )
+                        )
 
         ordered = sort_ocr_lines_reading_order(ocr_lines)
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)

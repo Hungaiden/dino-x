@@ -29,12 +29,18 @@ def trigger_post_detection(
         raise HTTPException(status_code=403, detail=str(err)) from err
 
     if run_async:
-        enqueue_info = ai_job_queue.enqueue_post_pipeline(
-            post_id,
-            background_tasks=background_tasks,
-            force_reprocess=force_reprocess,
-            run_matching=True,
-        )
+        try:
+            enqueue_info = ai_job_queue.enqueue_post_pipeline(
+                post_id,
+                background_tasks=background_tasks,
+                force_reprocess=force_reprocess,
+                run_matching=True,
+            )
+        except RuntimeError as err:
+            raise HTTPException(
+                status_code=503,
+                detail="Hàng đợi xử lý AI (Redis) tạm thời không khả dụng. Vui lòng thử lại sau.",
+            ) from err
         return {
             "message": f"Đã bắt đầu xử lý detection bất đồng bộ cho bài đăng {post_id}.",
             "post_id": str(post_id),
