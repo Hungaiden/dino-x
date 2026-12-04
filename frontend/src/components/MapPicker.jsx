@@ -18,8 +18,8 @@ import { setupVietnamMapLayers } from '../utils/leafletVietnamMap';
 
 const createNumberedIcon = (order, postType, isSingleMode) => {
   const isFound = postType === 'found';
-  const bgColor = isFound ? '#16a34a' : '#dc2626';
-  const ringColor = isFound ? 'rgba(22, 163, 74, 0.25)' : 'rgba(220, 38, 38, 0.25)';
+  const bgColor = isFound ? '#0f766e' : '#dc2626';
+  const ringColor = isFound ? 'rgba(15, 118, 110, 0.25)' : 'rgba(220, 38, 38, 0.25)';
   const label = isSingleMode || isFound ? '●' : String(order);
 
   return L.divIcon({
@@ -201,6 +201,8 @@ const MapPicker = ({
       }
       map.remove();
       mapInstanceRef.current = null;
+      overlayLayerRef.current = null;
+      deviceMarkerRef.current = null;
     };
   }, []);
 
@@ -215,20 +217,7 @@ const MapPicker = ({
 
     const isFound = postType === 'found';
     const isSingle = isFound || effectiveMode === 'single' || routePoints.length === 1;
-    const strokeColor = isFound ? '#16a34a' : '#dc2626';
-
-    routePoints.forEach((pt, idx) => {
-      const marker = L.marker([pt.latitude, pt.longitude], {
-        icon: createNumberedIcon(pt.order || idx + 1, postType, effectiveMode === 'single'),
-      });
-      const tooltipText = isFound
-        ? 'Vị trí nhặt được đồ'
-        : effectiveMode === 'single'
-          ? `Vị trí nghi ngờ mất (Bán kính ${radiusMeters}m)`
-          : `Điểm mốc #${pt.order || idx + 1}`;
-      marker.bindTooltip(tooltipText, { direction: 'top' });
-      marker.addTo(group);
-    });
+    const strokeColor = isFound ? '#0f766e' : '#dc2626';
 
     if (!isFound && isSingle && routePoints.length === 1) {
       L.circle([routePoints[0].latitude, routePoints[0].longitude], {
@@ -241,14 +230,39 @@ const MapPicker = ({
     }
 
     if (!isFound && routePoints.length > 1) {
+      const corridorRadius = Number(radiusMeters) || 300;
       const latlngs = routePoints.map((p) => [p.latitude, p.longitude]);
+      // Visualize corridor radius along waypoints
+      routePoints.forEach((pt) => {
+        L.circle([pt.latitude, pt.longitude], {
+          radius: corridorRadius,
+          color: strokeColor,
+          fillColor: strokeColor,
+          fillOpacity: 0.08,
+          weight: 1,
+          dashArray: '4, 6',
+        }).addTo(group);
+      });
       L.polyline(latlngs, {
         color: strokeColor,
         weight: 4,
-        opacity: 0.85,
+        opacity: 0.9,
         dashArray: '8, 6',
       }).addTo(group);
     }
+
+    routePoints.forEach((pt, idx) => {
+      const marker = L.marker([pt.latitude, pt.longitude], {
+        icon: createNumberedIcon(pt.order || idx + 1, postType, effectiveMode === 'single'),
+      });
+      const tooltipText = isFound
+        ? 'Vị trí nhặt được đồ'
+        : effectiveMode === 'single'
+          ? `Vị trí nghi ngờ mất (Bán kính ${radiusMeters}m)`
+          : `Điểm mốc #${pt.order || idx + 1} (Hành lang ${radiusMeters}m)`;
+      marker.bindTooltip(tooltipText, { direction: 'top' });
+      marker.addTo(group);
+    });
   }, [routePoints, radiusMeters, postType, effectiveMode]);
 
   const handleSwitchMode = (nextMode) => {
@@ -315,19 +329,22 @@ const MapPicker = ({
   };
 
   return (
-    <div className="space-y-3 rounded-2xl border border-indigo-100 bg-slate-50/70 p-4">
+    <div className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/80 p-4">
       {/* Header & Nút chọn chế độ */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
         <div>
-          <p className="text-sm font-bold text-gray-800 flex items-center gap-1.5">
-            <MapPin size={16} className={postType === 'found' ? 'text-green-600' : 'text-red-500'} />
+          <p className="text-sm font-bold text-[#0d1c2e] flex items-center gap-1.5">
+            <MapPin
+              size={16}
+              className={postType === 'found' ? 'text-[#0f766e]' : 'text-[#dc2626]'}
+            />
             {postType === 'found'
               ? 'Chọn vị trí nhặt được đồ trên Bản đồ (1 điểm duy nhất)'
               : 'Chọn vị trí hoặc lộ trình làm rơi đồ trên Bản đồ'}
           </p>
-          <p className="text-xs text-gray-500 mt-0.5">
+          <p className="text-xs text-[#64748b] mt-0.5">
             {postType === 'found'
-              ? 'Click lên bản đồ để đặt ghim xanh lá tại nơi bạn nhặt được đồ.'
+              ? 'Click lên bản đồ để đặt ghim tại nơi bạn nhặt được đồ.'
               : effectiveMode === 'single'
                 ? 'Click lên bản đồ để ghim 1 điểm và điều chỉnh vòng tròn bán kính nghi ngờ rơi.'
                 : 'Click liên tiếp lên bản đồ từ 2 đến tối đa 5 điểm mốc theo thứ tự quãng đường bạn đã đi qua.'}
@@ -338,7 +355,7 @@ const MapPicker = ({
           type="button"
           onClick={handleUseMyCurrentLocation}
           disabled={gpsLoading}
-          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs transition-all flex-shrink-0 cursor-pointer disabled:opacity-60"
+          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#0f766e] hover:bg-[#005c55] text-white text-xs font-bold shadow-xs transition-all flex-shrink-0 cursor-pointer disabled:opacity-60"
         >
           {gpsLoading ? <Loader2 size={14} className="animate-spin" /> : <Navigation size={14} />}
           Vị trí của tôi
@@ -347,14 +364,14 @@ const MapPicker = ({
 
       {/* Chuyển đổi 2 chế độ riêng cho Tin Mất Đồ (LOST) */}
       {postType === 'lost' && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-1 bg-white rounded-xl border border-gray-200">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-1 bg-white rounded-xl border border-slate-200">
           <button
             type="button"
             onClick={() => handleSwitchMode('single')}
             className={`flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer ${
               effectiveMode === 'single'
-                ? 'bg-red-50 text-red-600 border border-red-200 shadow-2xs'
-                : 'text-gray-600 hover:bg-gray-100'
+                ? 'bg-red-50 text-[#dc2626] border border-red-200 shadow-2xs'
+                : 'text-[#475569] hover:bg-slate-100'
             }`}
           >
             <CircleDot size={15} />
@@ -366,8 +383,8 @@ const MapPicker = ({
             onClick={() => handleSwitchMode('route')}
             className={`flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer ${
               effectiveMode === 'route'
-                ? 'bg-red-50 text-red-600 border border-red-200 shadow-2xs'
-                : 'text-gray-600 hover:bg-gray-100'
+                ? 'bg-red-50 text-[#dc2626] border border-red-200 shadow-2xs'
+                : 'text-[#475569] hover:bg-slate-100'
             }`}
           >
             <Route size={15} />
@@ -377,11 +394,11 @@ const MapPicker = ({
       )}
 
       {/* Khung Bản đồ tương tác Leaflet */}
-      <div className="relative rounded-xl overflow-hidden border border-gray-200 shadow-xs">
-        <div ref={mapContainerRef} className="w-full h-80 bg-gray-100" />
+      <div className="relative rounded-xl overflow-hidden border border-slate-200 shadow-xs">
+        <div ref={mapContainerRef} className="w-full h-72 sm:h-80 bg-slate-100" />
 
         {geocoding && (
-          <div className="absolute top-2.5 right-2.5 z-[400] bg-white/95 backdrop-blur-xs px-3 py-1.5 rounded-lg shadow-sm border border-gray-200 flex items-center gap-1.5 text-xs font-semibold text-indigo-700">
+          <div className="absolute top-2.5 right-2.5 z-[400] bg-white/95 backdrop-blur-xs px-3 py-1.5 rounded-lg shadow-sm border border-slate-200 flex items-center gap-1.5 text-xs font-semibold text-[#0f766e]">
             <Loader2 size={13} className="animate-spin" />
             Đang phân giải địa chỉ từ tọa độ...
           </div>
@@ -471,8 +488,8 @@ const MapPicker = ({
               <span
                 className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold border ${
                   postType === 'found'
-                    ? 'bg-green-50 text-green-700 border-green-200'
-                    : 'bg-red-50 text-red-700 border-red-200'
+                    ? 'bg-[#f0fdfa] text-[#0f766e] border-[#99f6e4]'
+                    : 'bg-red-50 text-[#dc2626] border-red-200'
                 }`}
               >
                 #{pt.order || idx + 1}: ({pt.latitude.toFixed(4)}, {pt.longitude.toFixed(4)})

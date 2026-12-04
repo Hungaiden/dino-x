@@ -2,6 +2,7 @@ import React from 'react';
 import { Link } from 'react-router-dom';
 import { Camera, CheckCircle2, Clock, CreditCard, MapPin, Route } from 'lucide-react';
 import { formatRelativeTime } from '../utils/formatters';
+import SafeImage from './SafeImage';
 
 const PostCard = ({ post }) => {
   const isLost = post.post_type === 'lost';
@@ -16,18 +17,12 @@ const PostCard = ({ post }) => {
     >
       {/* Thumbnail */}
       <div className="relative aspect-[4/3] bg-slate-100 overflow-hidden">
-        {post.primary_image_url ? (
-          <img
-            src={post.primary_image_url}
-            alt={post.title}
-            loading="lazy"
-            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-          />
-        ) : (
-          <div className="w-full h-full flex items-center justify-center text-slate-400 text-xs font-medium">
-            Không có ảnh
-          </div>
-        )}
+        <SafeImage
+          src={post.primary_image_url}
+          alt={post.title}
+          fallbackText="Không có ảnh"
+          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+        />
 
         {/* Top-left Type Pill */}
         <div className="absolute top-3 left-3 flex items-center gap-1.5">
@@ -68,9 +63,11 @@ const PostCard = ({ post }) => {
           <span className="text-[11px] font-bold text-[#0f766e] bg-[#f0fdfa] border border-[#ccfbf1] px-2 py-0.5 rounded-md truncate">
             {post.category?.name_vi || post.category?.name || 'Đồ vật khác'}
           </span>
-          <span className="text-[11px] text-[#64748b] inline-flex items-center gap-1 shrink-0">
-            <Clock size={11} /> {formatRelativeTime(post.created_at)}
-          </span>
+          {formatRelativeTime(post.created_at) && (
+            <span className="text-[11px] text-[#64748b] inline-flex items-center gap-1 shrink-0">
+              <Clock size={11} /> {formatRelativeTime(post.created_at)}
+            </span>
+          )}
         </div>
 
         <h3 className="text-[15px] font-bold text-[#0d1c2e] line-clamp-2 group-hover:text-[#0f766e] transition-colors leading-snug mb-2">

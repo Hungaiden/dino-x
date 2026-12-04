@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
+  AlertTriangle,
   CheckCircle2,
   Compass,
   HandHeart,
@@ -9,66 +10,121 @@ import {
   SearchAlert,
   ShieldCheck,
 } from 'lucide-react';
-import { getCategories, listPosts } from '../api/client';
+import { extractApiErrorMessage, getCategories, listPosts } from '../api/client';
 import PostCard from '../components/PostCard';
 
 const PAGE_SIZE = 16;
 
 const FeedPage = () => {
+  const [searchParams, setSearchParams] = useSearchParams();
   const [categories, setCategories] = useState([]);
   const [posts, setPosts] = useState([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [reloadTick, setReloadTick] = useState(0);
 
-  const [postType, setPostType] = useState('all'); // 'all' | 'lost' | 'found'
-  const [categoryId, setCategoryId] = useState('');
-  const [statusFilter, setStatusFilter] = useState('active'); // 'active' | 'resolved'
-  const [searchInput, setSearchInput] = useState('');
-  const [debouncedSearch, setDebouncedSearch] = useState('');
-  const [page, setPage] = useState(0);
+  const initialType = ['all', 'lost', 'found'].includes(searchParams.get('type'))
+    ? searchParams.get('type')
+    : 'all';
+  const initialStatus = ['active', 'resolved'].includes(searchParams.get('status'))
+    ? searchParams.get('status')
+    : 'active';
+  const initialCategory = searchParams.get('category') || '';
+  const initialQuery = searchParams.get('q') || '';
+  const initialPage = Math.max(0, Number.parseInt(searchParams.get('page') || '1', 10) - 1 || 0);
+
+  const [postType, setPostType] = useState(initialType);
+  const [categoryId, setCategoryId] = useState(initialCategory);
+  const [statusFilter, setStatusFilter] = useState(initialStatus);
+  const [searchInput, setSearchInput] = useState(initialQuery);
+  const [debouncedSearch, setDebouncedSearch] = useState(initialQuery.trim());
+  const [page, setPage] = useState(initialPage);
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      setDebouncedSearch(searchInput.trim());
-      setPage(0);
+    const timer = window.setTimeout(() => {
+      const next = searchInput.trim();
+      setDebouncedSearch((prev) => {
+        if (prev !== next) {
+          setPage(0);
+        }
+        return next;
+      });
     }, 300);
-    return () => clearTimeout(timer);
+    return () => window.clearTimeout(timer);
   }, [searchInput]);
 
   useEffect(() => {
-    getCategories()
-      .then((data) => setCategories(Array.isArray(data) ? data : []))
-      .catch(() => setCategories([]));
-  }, []);
-
-  const fetchFeed = useCallback(async () => {
-    setLoading(true);
-    try {
-      const params = {
-        status: statusFilter,
-        skip: page * PAGE_SIZE,
-        limit: PAGE_SIZE,
-      };
-      if (postType !== 'all') params.post_type = postType;
-      if (categoryId) params.category_id = categoryId;
-      if (debouncedSearch) params.search = debouncedSearch;
-
-      const data = await listPosts(params);
-      setPosts(data.items || []);
-      setTotal(data.total || 0);
-    } catch {
-      setPosts([]);
-      setTotal(0);
-    } finally {
-      setLoading(false);
-    }
-  }, [postType, categoryId, statusFilter, debouncedSearch, page]);
+    const nextParams = {};
+    if (postType !== 'all') nextParams.type = postType;
+    if (categoryId) nextParams.category = categoryId;
+    if (statusFilter !== 'active') nextParams.status = statusFilter;
+    if (debouncedSearch) nextParams.q = debouncedSearch;
+    if (page > 0) nextParams.page = String(page + 1);
+    setSearchParams(nextParams, { replace: true });
+  }, [postType, categoryId, statusFilter, debouncedSearch, page, setSearchParams]);
 
   useEffect(() => {
-    fetchFeed();
-  }, [fetchFeed]);
+    let cancelled = false;
+    getCategories()
+      .then((data) => {
+        if (!cancelled) setCategories(Array.isArray(data) ? data : []);
+      })
+      .catch(() => {
+        if (!cancelled) setCategories([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const params = {
+      status: statusFilter,
+      skip: page * PAGE_SIZE,
+      limit: PAGE_SIZE,
+    };
+    if (postType !== 'all') params.post_type = postType;
+    if (categoryId) params.category_id = categoryId;
+    if (debouncedSearch) params.search = debouncedSearch;
+
+    Promise.resolve()
+      .then(() => {
+        if (!cancelled) {
+          setLoading(true);
+          setLoadError('');
+        }
+        return listPosts(params);
+      })
+      .then((data) => {
+        if (cancelled) return;
+        setPosts(data.items || []);
+        setTotal(data.total || 0);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setPosts([]);
+        setTotal(0);
+        setLoadError(
+          extractApiErrorMessage(err, 'Không thể tải bảng tin lúc này. Vui lòng thử lại.')
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [postType, categoryId, statusFilter, debouncedSearch, page, reloadTick]);
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
+  const goToPage = (nextPage) => {
+    setPage(nextPage);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
@@ -152,6 +208,7 @@ const FeedPage = () => {
             />
             <input
               type="text"
+              aria-label="Tìm kiếm bài đăng"
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
               placeholder="Tìm ví da, tai nghe, thẻ sinh viên hoặc địa điểm..."
@@ -162,6 +219,7 @@ const FeedPage = () => {
           {/* Status toggle & Map link */}
           <div className="flex items-center gap-2 shrink-0">
             <select
+              aria-label="Lọc theo trạng thái bài đăng"
               value={statusFilter}
               onChange={(e) => {
                 setStatusFilter(e.target.value);
@@ -235,6 +293,21 @@ const FeedPage = () => {
           <Loader2 size={28} className="animate-spin text-[#0f766e]" />
           <p className="text-sm font-medium">Đang tải bảng tin...</p>
         </div>
+      ) : loadError ? (
+        <div className="bg-white rounded-3xl border border-red-200 p-10 text-center space-y-3">
+          <div className="w-11 h-11 rounded-2xl bg-red-50 text-[#dc2626] flex items-center justify-center mx-auto">
+            <AlertTriangle size={22} />
+          </div>
+          <p className="text-base font-bold text-[#0d1c2e]">Không thể tải danh sách bài đăng</p>
+          <p className="text-sm text-[#dc2626]">{loadError}</p>
+          <button
+            type="button"
+            onClick={() => setReloadTick((t) => t + 1)}
+            className="inline-flex items-center gap-1.5 mt-2 px-5 py-2.5 rounded-xl bg-[#0f766e] hover:bg-[#005c55] text-white text-sm font-bold cursor-pointer"
+          >
+            Thử lại
+          </button>
+        </div>
       ) : posts.length === 0 ? (
         <div className="bg-white rounded-3xl border border-slate-200 p-12 text-center space-y-3">
           <p className="text-base font-bold text-[#0d1c2e]">Không tìm thấy bài đăng phù hợp</p>
@@ -262,7 +335,7 @@ const FeedPage = () => {
               <button
                 type="button"
                 disabled={page === 0}
-                onClick={() => setPage((p) => Math.max(0, p - 1))}
+                onClick={() => goToPage(Math.max(0, page - 1))}
                 className="px-4 py-2 rounded-xl border border-slate-200 bg-white text-sm font-semibold text-[#3e4947] disabled:opacity-40 hover:border-[#0f766e] cursor-pointer"
               >
                 Trước
@@ -273,7 +346,7 @@ const FeedPage = () => {
               <button
                 type="button"
                 disabled={page + 1 >= totalPages}
-                onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                onClick={() => goToPage(Math.min(totalPages - 1, page + 1))}
                 className="px-4 py-2 rounded-xl border border-slate-200 bg-white text-sm font-semibold text-[#3e4947] disabled:opacity-40 hover:border-[#0f766e] cursor-pointer"
               >
                 Sau

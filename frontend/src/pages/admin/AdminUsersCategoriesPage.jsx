@@ -9,7 +9,6 @@ import {
   Trash2,
   Unlock,
   Users,
-  X,
 } from 'lucide-react';
 import {
   createCategory,
@@ -19,7 +18,8 @@ import {
   getAdminUsers,
   updateAdminUser,
 } from '../../api/client';
-import { useAuth } from '../../context/AuthContext';
+import Modal from '../../components/Modal';
+import { useAuth } from '../../context/useAuth';
 
 const USERS_PAGE_SIZE = 25;
 
@@ -84,11 +84,23 @@ const AdminUsersCategoriesPage = () => {
   }, [roleFilter, activeFilter, debouncedSearch, usersPage]);
 
   useEffect(() => {
-    loadCategories();
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) loadCategories();
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadCategories]);
 
   useEffect(() => {
-    loadUsers();
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) loadUsers();
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadUsers]);
 
   const handleToggleLock = async (userItem) => {
@@ -435,68 +447,73 @@ const AdminUsersCategoriesPage = () => {
       )}
 
       {/* Create Category Modal */}
-      {catModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <form
-            onSubmit={handleCreateCategory}
-            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-extrabold text-[#0d1c2e]">Thêm danh mục đồ vật mới</h3>
-              <button type="button" onClick={() => setCatModalOpen(false)} className="cursor-pointer">
-                <X size={18} />
-              </button>
-            </div>
-            <div>
-              <label className="block text-xs font-bold mb-1">Tên tiếng Việt</label>
-              <input
-                type="text"
-                required
-                value={catNameVi}
-                onChange={(e) => setCatNameVi(e.target.value)}
-                placeholder="VD: Thú cưng"
-                className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-bold mb-1">Mã định danh (English slug)</label>
-              <input
-                type="text"
-                required
-                value={catName}
-                onChange={(e) => setCatName(e.target.value)}
-                placeholder="VD: pet"
-                className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-bold mb-1">Icon (tùy chọn)</label>
-              <input
-                type="text"
-                value={catIcon}
-                onChange={(e) => setCatIcon(e.target.value)}
-                placeholder="VD: paw-print"
-                className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setCatModalOpen(false)}
-                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                className="px-5 py-2 rounded-xl bg-[#0f766e] text-white text-xs font-bold cursor-pointer"
-              >
-                Tạo danh mục
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+      <Modal
+        open={catModalOpen}
+        onClose={() => setCatModalOpen(false)}
+        title="Thêm danh mục đồ vật mới"
+      >
+        <form onSubmit={handleCreateCategory} className="space-y-4">
+          <div>
+            <label htmlFor="cat-name-vi" className="block text-xs font-bold mb-1">
+              Tên tiếng Việt
+            </label>
+            <input
+              id="cat-name-vi"
+              type="text"
+              required
+              maxLength={100}
+              value={catNameVi}
+              onChange={(e) => setCatNameVi(e.target.value)}
+              placeholder="VD: Thú cưng"
+              className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm"
+            />
+          </div>
+          <div>
+            <label htmlFor="cat-slug" className="block text-xs font-bold mb-1">
+              Mã định danh (English slug)
+            </label>
+            <input
+              id="cat-slug"
+              type="text"
+              required
+              maxLength={100}
+              value={catName}
+              onChange={(e) => setCatName(e.target.value)}
+              placeholder="VD: pet"
+              className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm"
+            />
+          </div>
+          <div>
+            <label htmlFor="cat-icon" className="block text-xs font-bold mb-1">
+              Icon (tùy chọn)
+            </label>
+            <input
+              id="cat-icon"
+              type="text"
+              maxLength={50}
+              value={catIcon}
+              onChange={(e) => setCatIcon(e.target.value)}
+              placeholder="VD: paw-print"
+              className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setCatModalOpen(false)}
+              className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold cursor-pointer"
+            >
+              Hủy
+            </button>
+            <button
+              type="submit"
+              className="px-5 py-2 rounded-xl bg-[#0f766e] text-white text-xs font-bold cursor-pointer"
+            >
+              Tạo danh mục
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 };

@@ -13,7 +13,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { extractApiErrorMessage } from '../api/client';
-import { useAuth } from '../context/AuthContext';
+import { useAuth } from '../context/useAuth';
 
 const LoginPage = () => {
   const { login, isAuthenticated, isAdmin, loading: authLoading } = useAuth();
@@ -150,15 +150,19 @@ const LoginPage = () => {
 
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
-              <label className="block text-xs font-bold text-[#3e4947] mb-1.5">Email</label>
+              <label htmlFor="login-email" className="block text-xs font-bold text-[#3e4947] mb-1.5">
+                Email
+              </label>
               <div className="relative">
                 <Mail
                   size={16}
                   className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#64748b]"
                 />
                 <input
+                  id="login-email"
                   type="email"
                   required
+                  autoComplete="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="hoang.nm@email.com"
@@ -168,15 +172,20 @@ const LoginPage = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-[#3e4947] mb-1.5">Mật khẩu</label>
+              <label htmlFor="login-password" className="block text-xs font-bold text-[#3e4947] mb-1.5">
+                Mật khẩu
+              </label>
               <div className="relative">
                 <Lock
                   size={16}
                   className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#64748b]"
                 />
                 <input
+                  id="login-password"
                   type={showPassword ? 'text' : 'password'}
                   required
+                  maxLength={128}
+                  autoComplete="current-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••••••"
@@ -185,6 +194,7 @@ const LoginPage = () => {
                 <button
                   type="button"
                   onClick={() => setShowPassword((p) => !p)}
+                  aria-label={showPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
                   className="absolute right-3 top-1/2 -translate-y-1/2 text-[#64748b] hover:text-[#0d1c2e] cursor-pointer"
                 >
                   {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
@@ -204,7 +214,11 @@ const LoginPage = () => {
 
           <div className="mt-6 pt-5 border-t border-slate-100 text-center text-sm text-[#475569]">
             Chưa có tài khoản?{' '}
-            <Link to="/register" className="font-bold text-[#0f766e] hover:underline">
+            <Link
+              to="/register"
+              state={{ from: redirectTo }}
+              className="font-bold text-[#0f766e] hover:underline"
+            >
               Đăng ký tài khoản mới
             </Link>
           </div>

@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AUTH_TOKEN_KEY,
   AUTH_UNAUTHORIZED_EVENT,
@@ -7,12 +7,11 @@ import {
   registerUser,
   updateProfile as updateProfileApi,
 } from '../api/client';
-
-const AuthContext = createContext(null);
+import { AuthContext } from './useAuth';
 
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => Boolean(localStorage.getItem(AUTH_TOKEN_KEY)));
 
   const refreshMe = useCallback(async () => {
     const token = localStorage.getItem(AUTH_TOKEN_KEY);
@@ -35,8 +34,26 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   useEffect(() => {
-    refreshMe();
-  }, [refreshMe]);
+    let cancelled = false;
+    const token = localStorage.getItem(AUTH_TOKEN_KEY);
+    if (!token) {
+      return undefined;
+    }
+    getCurrentUser()
+      .then((me) => {
+        if (!cancelled) setUser(me);
+      })
+      .catch(() => {
+        localStorage.removeItem(AUTH_TOKEN_KEY);
+        if (!cancelled) setUser(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     const handleUnauthorized = () => {
@@ -102,12 +119,4 @@ export const AuthProvider = ({ children }) => {
       {children}
     </AuthContext.Provider>
   );
-};
-
-export const useAuth = () => {
-  const ctx = useContext(AuthContext);
-  if (!ctx) {
-    throw new Error('useAuth must be used inside AuthProvider');
-  }
-  return ctx;
 };

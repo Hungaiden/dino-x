@@ -110,7 +110,13 @@ const AdminPostsReportsPage = () => {
   }, [tab, postType, categoryId, debouncedSearch, page]);
 
   useEffect(() => {
-    loadData();
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) loadData();
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadData]);
 
   const handleExportCsv = async () => {

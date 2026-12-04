@@ -31,7 +31,9 @@ import {
   updatePost,
   updatePostStatus,
 } from '../api/client';
-import { useAuth } from '../context/AuthContext';
+import Modal from '../components/Modal';
+import { useAuth } from '../context/useAuth';
+import { copyTextToClipboard } from '../utils/clipboard';
 import {
   POST_STATUS_LABELS,
   formatPercent,
@@ -66,23 +68,19 @@ const MyPostsPage = () => {
   const [editDesc, setEditDesc] = useState('');
   const [editLocation, setEditLocation] = useState('');
 
-  // Profile & password forms
-  const [profileName, setProfileName] = useState('');
-  const [profilePhone, setProfilePhone] = useState('');
+  // Profile & password forms (derived from user until edited)
+  const [profileNameDraft, setProfileNameDraft] = useState(null);
+  const [profilePhoneDraft, setProfilePhoneDraft] = useState(null);
+  const profileName = profileNameDraft ?? (user?.full_name || '');
+  const profilePhone = profilePhoneDraft ?? (user?.phone || '');
   const [currPw, setCurrPw] = useState('');
   const [newPw, setNewPw] = useState('');
   const [busy, setBusy] = useState(false);
+  const [copiedMatchId, setCopiedMatchId] = useState(null);
 
   // Confirm match modal with verification_note
   const [confirmingMatch, setConfirmingMatch] = useState(null);
   const [verifyNote, setVerifyNote] = useState('');
-
-  useEffect(() => {
-    if (user) {
-      setProfileName(user.full_name || '');
-      setProfilePhone(user.phone || '');
-    }
-  }, [user]);
 
   const loadWorkspace = useCallback(async () => {
     if (!isAuthenticated) return;
@@ -109,7 +107,14 @@ const MyPostsPage = () => {
   }, [isAuthenticated, postsPage]);
 
   useEffect(() => {
-    if (isAuthenticated) loadWorkspace();
+    if (!isAuthenticated) return undefined;
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) loadWorkspace();
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [isAuthenticated, loadWorkspace]);
 
   const switchSection = (sec) => {
@@ -267,6 +272,8 @@ const MyPostsPage = () => {
     setBusy(true);
     try {
       await updateProfile({ full_name: profileName.trim(), phone: profilePhone.trim() });
+      setProfileNameDraft(null);
+      setProfilePhoneDraft(null);
       setNotice('Đã cập nhật hồ sơ cá nhân.');
     } catch (err) {
       setNotice(extractApiErrorMessage(err, 'Không thể cập nhật hồ sơ.'));
@@ -693,13 +700,23 @@ const MyPostsPage = () => {
                               {m.counterpart_contact.phone && (
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    navigator.clipboard?.writeText(m.counterpart_contact.phone)
-                                  }
-                                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-white border border-emerald-300 text-xs font-extrabold text-emerald-900 cursor-pointer"
+                                  onClick={async () => {
+                                    const ok = await copyTextToClipboard(
+                                      m.counterpart_contact.phone
+                                    );
+                                    if (ok) {
+                                      setCopiedMatchId(m.match_id);
+                                      window.setTimeout(() => setCopiedMatchId(null), 2000);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-white border border-emerald-300 text-xs font-extrabold text-emerald-900 cursor-pointer hover:bg-emerald-50"
                                 >
                                   <Phone size={13} /> {m.counterpart_contact.phone}
-                                  <Copy size={12} />
+                                  {copiedMatchId === m.match_id ? (
+                                    <span className="text-emerald-700">✓ Đã sao chép</span>
+                                  ) : (
+                                    <Copy size={12} />
+                                  )}
                                 </button>
                               )}
                               {m.counterpart_contact.email && (
@@ -947,23 +964,36 @@ const MyPostsPage = () => {
               >
                 <h2 className="text-base font-extrabold text-[#0d1c2e]">Thông tin hồ sơ</h2>
                 <div>
-                  <label className="block text-xs font-bold text-[#3e4947] mb-1">Họ và tên</label>
+                  <label
+                    htmlFor="profile-fullname"
+                    className="block text-xs font-bold text-[#3e4947] mb-1"
+                  >
+                    Họ và tên
+                  </label>
                   <input
+                    id="profile-fullname"
                     type="text"
                     required
+                    minLength={2}
+                    maxLength={120}
                     value={profileName}
-                    onChange={(e) => setProfileName(e.target.value)}
+                    onChange={(e) => setProfileNameDraft(e.target.value)}
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-[#3e4947] mb-1">
+                  <label
+                    htmlFor="profile-phone"
+                    className="block text-xs font-bold text-[#3e4947] mb-1"
+                  >
                     Số điện thoại / Zalo (ẩn mặc định)
                   </label>
                   <input
+                    id="profile-phone"
                     type="tel"
+                    maxLength={30}
                     value={profilePhone}
-                    onChange={(e) => setProfilePhone(e.target.value)}
+                    onChange={(e) => setProfilePhoneDraft(e.target.value)}
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
                   />
                 </div>
@@ -1021,115 +1051,110 @@ const MyPostsPage = () => {
       </div>
 
       {/* Edit Post Modal */}
-      {editingPost && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <form
-            onSubmit={handleSaveEditPost}
-            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-extrabold text-[#0d1c2e]">Chỉnh sửa bài đăng</h3>
-              <button type="button" onClick={() => setEditingPost(null)} className="cursor-pointer">
-                <X size={18} />
-              </button>
-            </div>
-            <div>
-              <label className="block text-xs font-bold mb-1">Tiêu đề</label>
-              <input
-                type="text"
-                required
-                value={editTitle}
-                onChange={(e) => setEditTitle(e.target.value)}
-                className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-bold mb-1">Địa điểm</label>
-              <input
-                type="text"
-                value={editLocation}
-                onChange={(e) => setEditLocation(e.target.value)}
-                className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-bold mb-1">Mô tả</label>
-              <textarea
-                rows={3}
-                value={editDesc}
-                onChange={(e) => setEditDesc(e.target.value)}
-                className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setEditingPost(null)}
-                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={busy}
-                className="px-5 py-2 rounded-xl bg-[#0f766e] text-white text-xs font-bold cursor-pointer"
-              >
-                Lưu bài đăng
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+      <Modal
+        open={Boolean(editingPost)}
+        onClose={() => setEditingPost(null)}
+        title="Chỉnh sửa bài đăng"
+      >
+        <form onSubmit={handleSaveEditPost} className="space-y-4">
+          <div>
+            <label htmlFor="edit-post-title" className="block text-xs font-bold mb-1">
+              Tiêu đề
+            </label>
+            <input
+              id="edit-post-title"
+              type="text"
+              required
+              minLength={3}
+              maxLength={255}
+              value={editTitle}
+              onChange={(e) => setEditTitle(e.target.value)}
+              className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm"
+            />
+          </div>
+          <div>
+            <label htmlFor="edit-post-location" className="block text-xs font-bold mb-1">
+              Địa điểm
+            </label>
+            <input
+              id="edit-post-location"
+              type="text"
+              maxLength={255}
+              value={editLocation}
+              onChange={(e) => setEditLocation(e.target.value)}
+              className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm"
+            />
+          </div>
+          <div>
+            <label htmlFor="edit-post-desc" className="block text-xs font-bold mb-1">
+              Mô tả
+            </label>
+            <textarea
+              id="edit-post-desc"
+              rows={3}
+              maxLength={1000}
+              value={editDesc}
+              onChange={(e) => setEditDesc(e.target.value)}
+              className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setEditingPost(null)}
+              className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold cursor-pointer"
+            >
+              Hủy
+            </button>
+            <button
+              type="submit"
+              disabled={busy}
+              className="px-5 py-2 rounded-xl bg-[#0f766e] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+            >
+              Lưu bài đăng
+            </button>
+          </div>
+        </form>
+      </Modal>
 
       {/* Confirm Match Note Modal */}
-      {confirmingMatch && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <form
-            onSubmit={handleConfirmMatchSubmit}
-            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-extrabold text-[#0d1c2e]">
-                Xác nhận khớp 2 chiều
-              </h3>
-              <button
-                type="button"
-                onClick={() => setConfirmingMatch(null)}
-                className="cursor-pointer"
-              >
-                <X size={18} />
-              </button>
-            </div>
-            <p className="text-xs text-[#64748b]">
-              Nhập ghi chú hoặc đặc điểm bí mật để đối phương đối soát (có thể để trống nếu bạn đang
-              duyệt yêu cầu đã có mô tả).
-            </p>
-            <textarea
-              rows={3}
-              value={verifyNote}
-              onChange={(e) => setVerifyNote(e.target.value)}
-              placeholder="Đặc điểm bí mật đối soát..."
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
-            />
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setConfirmingMatch(null)}
-                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={busy}
-                className="px-5 py-2 rounded-xl bg-[#0f766e] text-white text-xs font-bold cursor-pointer"
-              >
-                Xác nhận khớp
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+      <Modal
+        open={Boolean(confirmingMatch)}
+        onClose={() => setConfirmingMatch(null)}
+        title="Xác nhận khớp 2 chiều"
+      >
+        <form onSubmit={handleConfirmMatchSubmit} className="space-y-4">
+          <p className="text-xs text-[#64748b]">
+            Nhập ghi chú hoặc đặc điểm bí mật để đối phương đối soát (có thể để trống nếu bạn đang
+            duyệt yêu cầu đã có mô tả).
+          </p>
+          <textarea
+            rows={3}
+            maxLength={1000}
+            aria-label="Đặc điểm bí mật đối soát"
+            value={verifyNote}
+            onChange={(e) => setVerifyNote(e.target.value)}
+            placeholder="Đặc điểm bí mật đối soát..."
+            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
+          />
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmingMatch(null)}
+              className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold cursor-pointer"
+            >
+              Hủy
+            </button>
+            <button
+              type="submit"
+              disabled={busy}
+              className="px-5 py-2 rounded-xl bg-[#0f766e] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+            >
+              Xác nhận khớp
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 };

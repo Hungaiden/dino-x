@@ -15,7 +15,7 @@ import {
   User as UserIcon,
 } from 'lucide-react';
 import { extractApiErrorMessage } from '../api/client';
-import { useAuth } from '../context/AuthContext';
+import { useAuth } from '../context/useAuth';
 
 const RegisterPage = () => {
   const { register, isAuthenticated, loading: authLoading } = useAuth();
@@ -173,16 +173,21 @@ const RegisterPage = () => {
 
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
-              <label className="block text-xs font-bold text-[#3e4947] mb-1.5">Họ và tên</label>
+              <label htmlFor="reg-fullname" className="block text-xs font-bold text-[#3e4947] mb-1.5">
+                Họ và tên
+              </label>
               <div className="relative">
                 <UserIcon
                   size={16}
                   className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#64748b]"
                 />
                 <input
+                  id="reg-fullname"
                   type="text"
                   required
                   minLength={2}
+                  maxLength={120}
+                  autoComplete="name"
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
                   placeholder="Nguyễn Minh Hoàng"
@@ -192,15 +197,19 @@ const RegisterPage = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-[#3e4947] mb-1.5">Email</label>
+              <label htmlFor="reg-email" className="block text-xs font-bold text-[#3e4947] mb-1.5">
+                Email
+              </label>
               <div className="relative">
                 <Mail
                   size={16}
                   className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#64748b]"
                 />
                 <input
+                  id="reg-email"
                   type="email"
                   required
+                  autoComplete="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="hoang.nm@email.com"
@@ -211,7 +220,9 @@ const RegisterPage = () => {
 
             <div>
               <div className="flex items-center justify-between mb-1.5">
-                <label className="text-xs font-bold text-[#3e4947]">Số điện thoại / Zalo</label>
+                <label htmlFor="reg-phone" className="text-xs font-bold text-[#3e4947]">
+                  Số điện thoại / Zalo
+                </label>
                 <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#f0fdfa] text-[#0f766e]">
                   Ẩn danh 2 chiều
                 </span>
@@ -222,7 +233,10 @@ const RegisterPage = () => {
                   className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#64748b]"
                 />
                 <input
+                  id="reg-phone"
                   type="tel"
+                  maxLength={30}
+                  autoComplete="tel"
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
                   placeholder="0912 345 678"
@@ -235,16 +249,21 @@ const RegisterPage = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-[#3e4947] mb-1.5">Mật khẩu</label>
+              <label htmlFor="reg-password" className="block text-xs font-bold text-[#3e4947] mb-1.5">
+                Mật khẩu
+              </label>
               <div className="relative">
                 <Lock
                   size={16}
                   className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#64748b]"
                 />
                 <input
+                  id="reg-password"
                   type={showPassword ? 'text' : 'password'}
                   required
                   minLength={6}
+                  maxLength={128}
+                  autoComplete="new-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Tối thiểu 6 ký tự"
@@ -253,6 +272,7 @@ const RegisterPage = () => {
                 <button
                   type="button"
                   onClick={() => setShowPassword((p) => !p)}
+                  aria-label={showPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
                   className="absolute right-3 top-1/2 -translate-y-1/2 text-[#64748b] hover:text-[#0d1c2e] cursor-pointer"
                 >
                   {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
@@ -285,7 +305,11 @@ const RegisterPage = () => {
 
           <div className="mt-6 pt-5 border-t border-slate-100 text-center text-sm text-[#475569]">
             Đã có tài khoản?{' '}
-            <Link to="/login" className="font-bold text-[#0f766e] hover:underline">
+            <Link
+              to="/login"
+              state={{ from: redirectTo }}
+              className="font-bold text-[#0f766e] hover:underline"
+            >
               Đăng nhập ngay
             </Link>
           </div>

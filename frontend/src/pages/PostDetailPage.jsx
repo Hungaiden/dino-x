@@ -33,7 +33,10 @@ import {
   triggerPostDetection,
   triggerPostMatching,
 } from '../api/client';
-import { useAuth } from '../context/AuthContext';
+import Modal from '../components/Modal';
+import SafeImage from '../components/SafeImage';
+import { useAuth } from '../context/useAuth';
+import { copyTextToClipboard } from '../utils/clipboard';
 import {
   CARD_TYPE_LABELS,
   OCR_STATUS_LABELS,
@@ -155,6 +158,7 @@ const PostDetailPage = () => {
   const [verificationNote, setVerificationNote] = useState('');
   const [actionBusyId, setActionBusyId] = useState(null);
   const [feedback, setFeedback] = useState('');
+  const [copiedPhoneId, setCopiedPhoneId] = useState(null);
 
   // Report modal state
   const [reportOpen, setReportOpen] = useState(false);
@@ -227,7 +231,13 @@ const PostDetailPage = () => {
   }, [postId, fetchMatchesForPost]);
 
   useEffect(() => {
-    loadAll();
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) loadAll();
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadAll]);
 
   const aiProcessingStatus = post?.ai_processing_status || 'completed';
@@ -446,13 +456,21 @@ const PostDetailPage = () => {
         </Link>
         <div className="flex items-center gap-2">
           <span className="text-xs font-bold text-[#64748b]">{formatShortCode(post.id)}</span>
-          <button
-            type="button"
-            onClick={() => setReportOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:border-red-300 hover:text-[#dc2626] text-xs font-bold text-[#475569] transition-colors cursor-pointer"
-          >
-            <Flag size={13} /> Báo cáo vi phạm
-          </button>
+          {!isOwner && (
+            <button
+              type="button"
+              onClick={() => {
+                if (!isAuthenticated) {
+                  navigate('/login', { state: { from: `/posts/${postId}` } });
+                  return;
+                }
+                setReportOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:border-red-300 hover:text-[#dc2626] text-xs font-bold text-[#475569] transition-colors cursor-pointer"
+            >
+              <Flag size={13} /> Báo cáo vi phạm
+            </button>
+          )}
         </div>
       </div>
 
@@ -523,17 +541,13 @@ const PostDetailPage = () => {
           {/* Image Showcase */}
           <div className="bg-white rounded-3xl border border-slate-200 p-4 space-y-3">
             <div className="relative aspect-[16/10] bg-slate-100 rounded-2xl overflow-hidden">
-              {currentImgUrl ? (
-                <img
-                  src={currentImgUrl}
-                  alt={post.title}
-                  className="w-full h-full object-contain bg-slate-900/5"
-                />
-              ) : (
-                <div className="w-full h-full flex items-center justify-center text-slate-400 text-sm">
-                  Không có ảnh
-                </div>
-              )}
+              <SafeImage
+                src={currentImgUrl}
+                alt={post.title}
+                loading="eager"
+                fallbackText="Không có ảnh"
+                className="w-full h-full object-contain bg-slate-900/5"
+              />
               <span
                 className={`absolute top-3 left-3 px-3 py-1 rounded-full text-xs font-extrabold uppercase text-white shadow ${
                   isLost ? 'bg-[#dc2626]' : 'bg-[#0f766e]'
@@ -560,7 +574,12 @@ const PostDetailPage = () => {
                       activeImage === idx ? 'border-[#0f766e]' : 'border-transparent opacity-70'
                     }`}
                   >
-                    <img src={img.original_url} alt="" className="w-full h-full object-cover" />
+                    <SafeImage
+                      src={img.original_url}
+                      alt={`Ảnh thu nhỏ ${idx + 1}`}
+                      fallbackText=""
+                      className="w-full h-full object-cover"
+                    />
                   </button>
                 ))}
               </div>
@@ -990,10 +1009,21 @@ const PostDetailPage = () => {
                         {item.counterpart_contact.phone && (
                           <button
                             type="button"
-                            onClick={() => navigator.clipboard?.writeText(item.counterpart_contact.phone)}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-emerald-300 font-bold cursor-pointer"
+                            onClick={async () => {
+                              const ok = await copyTextToClipboard(item.counterpart_contact.phone);
+                              if (ok) {
+                                setCopiedPhoneId(item.match_id);
+                                window.setTimeout(() => setCopiedPhoneId(null), 2000);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white border border-emerald-300 font-bold cursor-pointer hover:bg-emerald-50"
                           >
-                            <Phone size={12} /> {item.counterpart_contact.phone} <Copy size={11} />
+                            <Phone size={12} /> {item.counterpart_contact.phone}{' '}
+                            {copiedPhoneId === item.match_id ? (
+                              <span className="text-emerald-700">✓ Đã sao chép</span>
+                            ) : (
+                              <Copy size={11} />
+                            )}
                           </button>
                         )}
                         {item.counterpart_contact.email && (
@@ -1097,119 +1127,108 @@ const PostDetailPage = () => {
       )}
 
       {/* Confirm Match with Verification Note Modal */}
-      {confirmTarget && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <h3 className="text-lg font-extrabold text-[#0d1c2e]">
-                Xác minh quyền sở hữu để mở khóa liên hệ
-              </h3>
+      <Modal
+        open={Boolean(confirmTarget)}
+        onClose={() => setConfirmTarget(null)}
+        title="Xác minh quyền sở hữu để mở khóa liên hệ"
+      >
+        <div className="space-y-4">
+          <p className="text-xs text-[#64748b] leading-relaxed">
+            Cung cấp 1–2 đặc điểm bí mật chỉ chủ nhân mới biết (VD: vật bên trong ví, hình nền
+            điện thoại, 4 số cuối thẻ) để đối phương kiểm chứng và đồng ý mở khóa SĐT 2 chiều.
+          </p>
+          <form onSubmit={handleConfirmMatch} className="space-y-4">
+            <textarea
+              rows={3}
+              maxLength={1000}
+              aria-label="Đặc điểm bí mật đối soát"
+              value={verificationNote}
+              onChange={(e) => setVerificationNote(e.target.value)}
+              placeholder="VD: Bên trong có thẻ sinh viên Bách Khoa, móc khóa hình mèo..."
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#0f766e]"
+            />
+            <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setConfirmTarget(null)}
-                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-[#475569] cursor-pointer"
               >
-                <X size={20} />
+                Hủy
+              </button>
+              <button
+                type="submit"
+                disabled={Boolean(confirmTarget && actionBusyId === confirmTarget.match_id)}
+                className="px-5 py-2 rounded-xl bg-[#0f766e] hover:bg-[#005c55] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+              >
+                Gửi xác nhận khớp
               </button>
             </div>
-            <p className="text-xs text-[#64748b] leading-relaxed">
-              Cung cấp 1–2 đặc điểm bí mật chỉ chủ nhân mới biết (VD: vật bên trong ví, hình nền
-              điện thoại, 4 số cuối thẻ) để đối phương kiểm chứng và đồng ý mở khóa SĐT 2 chiều.
-            </p>
-            <form onSubmit={handleConfirmMatch} className="space-y-4">
-              <textarea
-                rows={3}
-                value={verificationNote}
-                onChange={(e) => setVerificationNote(e.target.value)}
-                placeholder="VD: Bên trong có thẻ sinh viên Bách Khoa, móc khóa hình mèo..."
-                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#0f766e]"
-              />
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setConfirmTarget(null)}
-                  className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-[#475569] cursor-pointer"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="submit"
-                  disabled={actionBusyId === confirmTarget.match_id}
-                  className="px-5 py-2 rounded-xl bg-[#0f766e] hover:bg-[#005c55] text-white text-xs font-bold cursor-pointer"
-                >
-                  Gửi xác nhận khớp
-                </button>
-              </div>
-            </form>
-          </div>
+          </form>
         </div>
-      )}
+      </Modal>
 
       {/* Report Violation Modal */}
-      {reportOpen && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <h3 className="text-lg font-extrabold text-[#0d1c2e] flex items-center gap-2">
-                <AlertTriangle size={18} className="text-[#dc2626]" /> Báo cáo vi phạm bài đăng
-              </h3>
-              <button
-                type="button"
-                onClick={() => setReportOpen(false)}
-                className="text-slate-400 hover:text-slate-700 cursor-pointer"
-              >
-                <X size={20} />
-              </button>
-            </div>
-            <form onSubmit={handleSubmitReport} className="space-y-4">
-              <div>
-                <label className="block text-xs font-bold text-[#3e4947] mb-1.5">
-                  Lý do báo cáo
-                </label>
-                <select
-                  value={reportReason}
-                  onChange={(e) => setReportReason(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white"
-                >
-                  {Object.entries(REPORT_REASON_LABELS).map(([key, label]) => (
-                    <option key={key} value={key}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-[#3e4947] mb-1.5">
-                  Mô tả chi tiết
-                </label>
-                <textarea
-                  rows={3}
-                  value={reportDetails}
-                  onChange={(e) => setReportDetails(e.target.value)}
-                  placeholder="VD: Ảnh chụp làm lộ rõ số CCCD và ngày sinh..."
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
-                />
-              </div>
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setReportOpen(false)}
-                  className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-[#475569] cursor-pointer"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="submit"
-                  disabled={reportBusy}
-                  className="px-5 py-2 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-bold cursor-pointer"
-                >
-                  {reportBusy ? 'Đang gửi...' : 'Gửi báo cáo'}
-                </button>
-              </div>
-            </form>
+      <Modal
+        open={reportOpen}
+        onClose={() => setReportOpen(false)}
+        title="Báo cáo vi phạm bài đăng"
+      >
+        <form onSubmit={handleSubmitReport} className="space-y-4">
+          <div>
+            <label
+              htmlFor="report-reason"
+              className="block text-xs font-bold text-[#3e4947] mb-1.5"
+            >
+              Lý do báo cáo
+            </label>
+            <select
+              id="report-reason"
+              value={reportReason}
+              onChange={(e) => setReportReason(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white"
+            >
+              {Object.entries(REPORT_REASON_LABELS).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
+            </select>
           </div>
-        </div>
-      )}
+          <div>
+            <label
+              htmlFor="report-details"
+              className="block text-xs font-bold text-[#3e4947] mb-1.5"
+            >
+              Mô tả chi tiết
+            </label>
+            <textarea
+              id="report-details"
+              rows={3}
+              maxLength={1000}
+              value={reportDetails}
+              onChange={(e) => setReportDetails(e.target.value)}
+              placeholder="VD: Ảnh chụp làm lộ rõ số CCCD và ngày sinh..."
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setReportOpen(false)}
+              className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-[#475569] cursor-pointer"
+            >
+              Hủy
+            </button>
+            <button
+              type="submit"
+              disabled={reportBusy}
+              className="px-5 py-2 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+            >
+              {reportBusy ? 'Đang gửi...' : 'Gửi báo cáo'}
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 };

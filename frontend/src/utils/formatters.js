@@ -4,7 +4,7 @@ export const formatShortCode = (id) => {
 };
 
 export const formatRelativeTime = (isoDate) => {
-  if (!isoDate) return 'Vừa xong';
+  if (!isoDate) return '';
   const date = new Date(isoDate);
   if (Number.isNaN(date.getTime())) return '';
   const diffMs = Date.now() - date.getTime();
@@ -29,6 +29,17 @@ export const formatDateTime = (isoDate) => {
     hour: '2-digit',
     minute: '2-digit',
   });
+};
+
+export const formatShortDate = (dateStr) => {
+  if (!dateStr) return '';
+  const parts = String(dateStr).split('-');
+  if (parts.length === 3) {
+    return `${parts[2]}/${parts[1]}`;
+  }
+  const date = new Date(dateStr);
+  if (Number.isNaN(date.getTime())) return String(dateStr);
+  return date.toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' });
 };
 
 export const formatPercent = (score) => {

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -15,8 +15,14 @@ import {
 } from 'lucide-react';
 import { createPost, extractApiErrorMessage, extractCardOCR, getCategories } from '../api/client';
 import MapPicker from '../components/MapPicker';
-import { useAuth } from '../context/AuthContext';
+import { useAuth } from '../context/useAuth';
 import { CARD_TYPE_LABELS } from '../utils/formatters';
+
+const getCurrentDateTimeLocalMax = () => {
+  const now = new Date();
+  const offsetMs = now.getTimezoneOffset() * 60000;
+  return new Date(now.getTime() - offsetMs).toISOString().slice(0, 16);
+};
 
 const CreatePostPage = () => {
   const { isAuthenticated, loading: authLoading } = useAuth();
@@ -35,7 +41,11 @@ const CreatePostPage = () => {
   const [radiusMeters, setRadiusMeters] = useState(300);
 
   const [files, setFiles] = useState([]);
-  const [previews, setPreviews] = useState([]);
+  const [isDragging, setIsDragging] = useState(false);
+  const locationManualRef = useRef(false);
+  const maxEventTime = useMemo(() => getCurrentDateTimeLocalMax(), []);
+
+  const previews = useMemo(() => files.map((f) => URL.createObjectURL(f)), [files]);
 
   const [ocrLoading, setOcrLoading] = useState(false);
   const [ocrResult, setOcrResult] = useState(null);
@@ -63,19 +73,30 @@ const CreatePostPage = () => {
   }, []);
 
   useEffect(() => {
-    const urls = files.map((f) => URL.createObjectURL(f));
-    setPreviews(urls);
     return () => {
-      urls.forEach((u) => URL.revokeObjectURL(u));
+      previews.forEach((u) => URL.revokeObjectURL(u));
     };
-  }, [files]);
+  }, [previews]);
 
-  const handleSelectFiles = (e) => {
-    const selected = Array.from(e.target.files || []);
-    e.target.value = '';
+  const appendImageFiles = (incomingList) => {
+    const selected = Array.from(incomingList || []).filter((f) =>
+      String(f.type || '').startsWith('image/')
+    );
     if (!selected.length) return;
     setFiles((prev) => [...prev, ...selected].slice(0, 5));
     setOcrResult(null);
+  };
+
+  const handleSelectFiles = (e) => {
+    appendImageFiles(e.target.files);
+    e.target.value = '';
+  };
+
+  const handleDropFiles = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+    appendImageFiles(e.dataTransfer?.files);
   };
 
   const handleRemoveFile = (idx) => {
@@ -291,12 +312,15 @@ const CreatePostPage = () => {
             </h2>
 
             <div>
-              <label className="block text-xs font-bold text-[#3e4947] mb-1.5">
+              <label htmlFor="post-title" className="block text-xs font-bold text-[#3e4947] mb-1.5">
                 Tiêu đề bài đăng <span className="text-[#dc2626]">*</span>
               </label>
               <input
+                id="post-title"
                 type="text"
                 required
+                minLength={3}
+                maxLength={255}
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder="VD: Rơi ví da bò màu nâu bên trong có thẻ sinh viên"
@@ -306,10 +330,14 @@ const CreatePostPage = () => {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-bold text-[#3e4947] mb-1.5">
+                <label
+                  htmlFor="post-category"
+                  className="block text-xs font-bold text-[#3e4947] mb-1.5"
+                >
                   Danh mục đồ vật <span className="text-[#dc2626]">*</span>
                 </label>
                 <select
+                  id="post-category"
                   required
                   value={categoryId}
                   onChange={(e) => setCategoryId(e.target.value)}
@@ -324,7 +352,10 @@ const CreatePostPage = () => {
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-[#3e4947] mb-1.5">
+                <label
+                  htmlFor="post-event-time"
+                  className="block text-xs font-bold text-[#3e4947] mb-1.5"
+                >
                   Thời gian {postType === 'lost' ? 'ước tính bị mất' : 'nhặt được'}
                 </label>
                 <div className="relative">
@@ -333,7 +364,9 @@ const CreatePostPage = () => {
                     className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#64748b]"
                   />
                   <input
+                    id="post-event-time"
                     type="datetime-local"
+                    max={maxEventTime}
                     value={eventTime}
                     onChange={(e) => setEventTime(e.target.value)}
                     className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#0f766e]"
@@ -344,10 +377,13 @@ const CreatePostPage = () => {
 
             <div>
               <div className="flex items-center justify-between mb-1.5">
-                <label className="text-xs font-bold text-[#3e4947]">Mô tả đặc điểm</label>
+                <label htmlFor="post-description" className="text-xs font-bold text-[#3e4947]">
+                  Mô tả đặc điểm
+                </label>
                 <span className="text-[11px] text-[#64748b]">{description.length} / 1.000 ký tự</span>
               </div>
               <textarea
+                id="post-description"
                 rows={4}
                 maxLength={1000}
                 value={description}
@@ -389,15 +425,34 @@ const CreatePostPage = () => {
               )}
             </div>
 
-            <label className="flex flex-col items-center justify-center border-2 border-dashed border-slate-300 hover:border-[#0f766e] hover:bg-[#f0fdfa]/40 rounded-2xl p-6 cursor-pointer transition-colors">
+            <label
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setIsDragging(true);
+              }}
+              onDragLeave={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setIsDragging(false);
+              }}
+              onDrop={handleDropFiles}
+              className={`flex flex-col items-center justify-center border-2 border-dashed rounded-2xl p-6 cursor-pointer transition-colors ${
+                isDragging
+                  ? 'border-[#0f766e] bg-[#f0fdfa]'
+                  : 'border-slate-300 hover:border-[#0f766e] hover:bg-[#f0fdfa]/40'
+              }`}
+            >
               <ImagePlus size={28} className="text-[#0f766e] mb-2" />
-              <span className="text-sm font-bold text-[#0d1c2e]">Chọn hoặc kéo thả ảnh vào đây</span>
-              <span className="text-xs text-[#64748b] mt-0.5">
-                AI sẽ tự động nhận diện vật thể bằng Grounding DINO + trích xuất CLIP 512D
+              <span className="text-sm font-bold text-[#0d1c2e]">
+                {isDragging ? 'Thả ảnh vào đây để tải lên' : 'Chọn hoặc kéo thả ảnh vào đây'}
+              </span>
+              <span className="text-xs text-[#64748b] mt-0.5 text-center">
+                AI sẽ tự động nhận diện đồ vật, che thông tin thẻ nhạy cảm và gợi ý bài trùng khớp
               </span>
               <input
                 type="file"
-                accept="image/*"
+                accept="image/jpeg,image/png,image/webp"
                 multiple
                 onChange={handleSelectFiles}
                 className="hidden"
@@ -411,7 +466,7 @@ const CreatePostPage = () => {
                     key={src}
                     className="relative aspect-square rounded-xl overflow-hidden border border-slate-200 group"
                   >
-                    <img src={src} alt={`preview-${idx}`} className="w-full h-full object-cover" />
+                    <img src={src} alt={`Ảnh xem trước ${idx + 1}`} className="w-full h-full object-cover" />
                     {idx === 0 && (
                       <span className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-[#0f766e] text-white text-[9px] font-bold">
                         ẢNH CHÍNH
@@ -420,7 +475,8 @@ const CreatePostPage = () => {
                     <button
                       type="button"
                       onClick={() => handleRemoveFile(idx)}
-                      className="absolute top-1 right-1 p-1 rounded-lg bg-black/60 text-white opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+                      aria-label={`Xóa ảnh ${idx + 1}`}
+                      className="absolute top-1 right-1 p-1 rounded-lg bg-black/65 text-white opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
                     >
                       <Trash2 size={12} />
                     </button>
@@ -467,13 +523,19 @@ const CreatePostPage = () => {
             </h2>
 
             <div>
-              <label className="block text-xs font-bold text-[#3e4947] mb-1.5">
+              <label htmlFor="post-location" className="block text-xs font-bold text-[#3e4947] mb-1.5">
                 Địa chỉ / Khu vực cụ thể
               </label>
               <input
+                id="post-location"
                 type="text"
+                maxLength={255}
                 value={locationName}
-                onChange={(e) => setLocationName(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setLocationName(val);
+                  locationManualRef.current = val.trim().length > 0;
+                }}
                 placeholder="VD: Cổng Parabol, ĐH Bách Khoa, Hai Bà Trưng, Hà Nội"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#0f766e]"
               />
@@ -485,7 +547,11 @@ const CreatePostPage = () => {
               radiusMeters={radiusMeters}
               onChangeRoutePoints={setRoutePoints}
               onChangeRadiusMeters={setRadiusMeters}
-              onAddressResolved={(addr) => setLocationName(addr)}
+              onAddressResolved={(addr) => {
+                if (!locationManualRef.current) {
+                  setLocationName(addr);
+                }
+              }}
             />
           </div>
 

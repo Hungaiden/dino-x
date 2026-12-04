@@ -20,6 +20,7 @@ import {
   REPORT_REASON_LABELS,
   formatRelativeTime,
   formatShortCode,
+  formatShortDate,
 } from '../../utils/formatters';
 
 const AdminOverviewPage = () => {
@@ -46,7 +47,13 @@ const AdminOverviewPage = () => {
   }, [days]);
 
   useEffect(() => {
-    loadOverview();
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) loadOverview();
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [loadOverview]);
 
   const handleExportCsv = async () => {
@@ -220,7 +227,7 @@ const AdminOverviewPage = () => {
               return (
                 <div
                   key={pt.date}
-                  title={`${pt.date}: ${pt.lost} mất, ${pt.found} nhặt, ${pt.resolved} đã trả`}
+                  title={`${formatShortDate(pt.date)}: ${pt.lost} mất, ${pt.found} nhặt, ${pt.resolved} đã trả`}
                   className="flex-1 flex flex-col justify-end items-center h-full group"
                 >
                   {totalDay > 0 ? (
@@ -249,8 +256,12 @@ const AdminOverviewPage = () => {
             })}
           </div>
           <div className="flex justify-between text-[11px] font-semibold text-[#64748b]">
-            <span>{data.daily_activity?.[0]?.date}</span>
-            <span>{data.daily_activity?.[Math.floor((data.daily_activity?.length || 1) / 2)]?.date}</span>
+            <span>{formatShortDate(data.daily_activity?.[0]?.date)}</span>
+            <span>
+              {formatShortDate(
+                data.daily_activity?.[Math.floor((data.daily_activity?.length || 1) / 2)]?.date
+              )}
+            </span>
             <span>Hôm nay</span>
           </div>
         </div>

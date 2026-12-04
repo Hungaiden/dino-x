@@ -2,7 +2,7 @@
 
 - **Ngày tạo:** 2026-12-04
 - **Phạm vi (Scope):** `fullstack` (`backend`, `frontend`, `ai-services`, `docker`, `infra`)
-- **Trạng thái:** `implementing` (Đợt 0–4: `verified`, Đợt 5–6: `pending`)
+- **Trạng thái:** `implementing` (Đợt 0–5: `verified`, Đợt 6: `pending`)
 
 ---
 
@@ -76,7 +76,7 @@ Tài liệu này là hồ sơ duy nhất theo dõi toàn bộ lỗi đã phát h
 
 ---
 
-### Đợt 4 — Sửa Lỗi Crash & Tích Hợp API Frontend (`verified`)
+### Đợt 4 — Sửa Lỗi Crash & Tích Hợp API Frontend (`verified` — Commit `9a85fd4`)
 
 | # | Mức độ | Lỗi phát hiện | Cách đã sửa | Trạng thái |
 | :- | :--- | :--- | :--- | :--- |
@@ -89,12 +89,14 @@ Tài liệu này là hồ sơ duy nhất theo dõi toàn bộ lỗi đã phát h
 
 ---
 
-### Đợt 5 — Đánh Bóng UI/UX, Accessibility & Dọn 11 Warning `oxlint` (`pending`)
+### Đợt 5 — Đánh Bóng UI/UX, Accessibility & Dọn Sạch Warning `oxlint` (`verified`)
 
-- [ ] **5.1 `[Trung bình]`** Hiển thị banner lỗi + nút `"Thử lại"` thay vì giả làm trạng thái rỗng ở các trang danh sách.
-- [ ] **5.2 `[Trung bình]`** Kéo-thả ảnh thật ở `CreatePostPage`, hiện nút xóa ảnh trên mobile, bỏ vòng bán kính 300m cho bài `found`, vẽ hành lang cho `route` mode trên `MapPicker`.
-- [ ] **5.3 `[Trung bình]`** Component `<Modal>` (Escape, click nền, `role="dialog"`) và `<SafeImage>` (`onError` fallback); feedback `"Đã sao chép"` cho nút copy SĐT; responsive mobile `MapRoutePage` & `AdminLayout`; sửa luồng báo cáo cho khách/chủ bài và redirect khi đã đăng nhập.
-- [ ] **5.4 `[Thấp]`** Sửa copy/typo tiếng Việt, xóa `tailwind.config.js` thừa, thay favicon TìmLại, đồng bộ `minLength`/`maxLength`, dọn sạch 11 warning `oxlint`.
+| # | Mức độ | Lỗi phát hiện | Cách đã sửa | Trạng thái |
+| :- | :--- | :--- | :--- | :--- |
+| 5.1 | Trung bình | `FeedPage` giả lập trạng thái rỗng khi lỗi API, không lưu filter/trang lên URL, không cuộn lên đầu khi đổi trang. | Thêm banner `loadError` + nút `"Thử lại"`, đồng bộ bộ lọc (`type`, `category`, `status`, `q`, `page`) với `useSearchParams`, cuộn đầu trang khi đổi trang, và bảo vệ stale response bằng `cancelled`. | ✅ Đã sửa |
+| 5.2 | Trung bình | `CreatePostPage` không hỗ trợ kéo-thả thật, nút xóa ảnh bị ẩn trên mobile, thiếu `max` cho `eventTime`, reverse geocode ghi đè địa chỉ gõ tay, lộ thuật ngữ nội bộ; `MapPicker` chưa vẽ hành lang ở chế độ `route` & lệch màu design system; `MapRoutePage` cao cố định 640px trên mobile, thiếu nút đóng drawer/thông báo GPS, hiện hành lang cho bài `found`, gõ nhầm tiếng Việt. | Bổ sung drag-and-drop (`onDragOver`/`onDrop`), hiện nút xóa ảnh trên mobile, thêm `max` cho `eventTime`, giữ địa chỉ người dùng tự gõ (`locationManualRef`), thay copy thân thiện; vẽ vòng hành lang theo `radiusMeters` + chuẩn hóa màu `#0f766e`/slate + null ref khi unmount ở `MapPicker`; chiều cao responsive `h-[380px] sm:h-[500px] lg:h-[640px]`, nút `X` đóng drawer, notice GPS fallback, sửa copy/typo ở `MapRoutePage`. | ✅ Đã sửa |
+| 5.3 | Trung bình | Các modal viết tay thiếu Escape/backdrop/ARIA; ảnh lỗi không có fallback; copy SĐT không có phản hồi & lỗi trên HTTP LAN; chủ bài thấy nút tự báo cáo, khách mở modal trước khi redirect; `AdminLayout` đăng xuất không chuyển trang và chiếm màn hình mobile. | Tạo component dùng chung `Modal.jsx` (`role="dialog"`, `aria-modal`, Escape, click nền), `SafeImage.jsx` (`onError` fallback) và `utils/clipboard.js`; tích hợp vào `PostCard`, `PostDetailPage`, `MyPostsPage`, `AdminUsersCategoriesPage`; thêm `"✓ Đã sao chép"`, ẩn nút báo cáo với `isOwner` & redirect khách tới `/login` trước khi mở modal; sửa `AdminLayout` chuyển `/` khi logout + menu thu gọn trên mobile; format ngày `DD/MM` trên biểu đồ `AdminOverviewPage`. | ✅ Đã sửa |
+| 5.4 | Thấp | `tailwind.config.js` & `autoprefixer` thừa với Tailwind v4; favicon mặc định của Vite; `formatRelativeTime(null)` trả `'Vừa xong'`; thiếu `htmlFor`/`aria-label`/`maxLength`; còn 11–13 warning `oxlint`. | Xóa `tailwind.config.js` & `autoprefixer`; thay `public/favicon.svg` bằng biểu tượng TìmLại (`#0f766e`); sửa `formatRelativeTime(null)` trả `''`; đồng bộ `minLength`/`maxLength`/`htmlFor`/`aria-label`; tách `src/context/useAuth.js` khỏi `AuthContext.jsx` và tối ưu `useEffect`/`useMemo` đưa `oxlint` về **0 errors, 0 warnings**. | ✅ Đã sửa |
 
 ---
 
@@ -139,8 +141,14 @@ ruff check app/ tests/ ocr_service/ gdino_service/ -> All checks passed!
 pytest -q tests/ -> 151 passed, 2 warnings in 8.59s (gồm 9 test mới trong tests/test_business_logic_phase3.py)
 ```
 
-### Đợt 4 (2026-12-04)
+### Đợt 4 (2026-12-04 — Commit `9a85fd4`)
 ```text
 frontend npm run lint -> 0 errors, 13 warnings (sẽ dọn sạch về 0 ở Đợt 5)
 frontend npm run build -> built cleanly (452ms)
+```
+
+### Đợt 5 (2026-12-04)
+```text
+frontend npm run lint -> Found 0 warnings and 0 errors (27 files, 104 rules)
+frontend npm run build -> built cleanly (449ms)
 ```

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
@@ -9,6 +9,7 @@ import {
   Navigation,
   Route,
   Search,
+  X,
 } from 'lucide-react';
 import {
   DEFAULT_MAP_CENTER,
@@ -53,6 +54,9 @@ const MapRoutePage = () => {
   const [mapPosts, setMapPosts] = useState([]);
   const [loadingPosts, setLoadingPosts] = useState(true);
   const [mapError, setMapError] = useState('');
+  const [reloadTick, setReloadTick] = useState(0);
+  const [locating, setLocating] = useState(false);
+  const [gpsNotice, setGpsNotice] = useState('');
 
   const [selectedPost, setSelectedPost] = useState(null);
   const [routeMatches, setRouteMatches] = useState([]);
@@ -71,9 +75,17 @@ const MapRoutePage = () => {
   }, [search]);
 
   useEffect(() => {
+    let cancelled = false;
     getCategories()
-      .then((d) => setCategories(Array.isArray(d) ? d : []))
-      .catch(() => setCategories([]));
+      .then((d) => {
+        if (!cancelled) setCategories(Array.isArray(d) ? d : []);
+      })
+      .catch(() => {
+        if (!cancelled) setCategories([]);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Init Leaflet map once
@@ -91,49 +103,65 @@ const MapRoutePage = () => {
     return () => {
       map.remove();
       mapInstanceRef.current = null;
+      markersLayerRef.current = null;
+      overlayLayerRef.current = null;
     };
   }, []);
 
-  const fetchMapPosts = useCallback(async () => {
-    setLoadingPosts(true);
-    setMapError('');
-    try {
-      const params = {};
-      if (postType !== 'all') params.post_type = postType;
-      if (categoryId) params.category_id = categoryId;
-      if (debouncedSearch) params.search = debouncedSearch;
-      const res = await getMapPosts(params);
-      const list = res.items || [];
-      setMapPosts(list);
-      if (initialPostId && !initialAppliedRef.current) {
-        const found = list.find((p) => p.id === initialPostId);
-        if (found) {
-          setSelectedPost(found);
-          initialAppliedRef.current = true;
-        }
-      }
-    } catch {
-      setMapPosts([]);
-      setMapError('Không thể tải dữ liệu bản đồ. Vui lòng thử lại.');
-    } finally {
-      setLoadingPosts(false);
-    }
-  }, [postType, categoryId, debouncedSearch, initialPostId]);
-
   useEffect(() => {
-    fetchMapPosts();
-  }, [fetchMapPosts]);
+    let cancelled = false;
+    const params = {};
+    if (postType !== 'all') params.post_type = postType;
+    if (categoryId) params.category_id = categoryId;
+    if (debouncedSearch) params.search = debouncedSearch;
+
+    Promise.resolve()
+      .then(() => {
+        if (!cancelled) {
+          setLoadingPosts(true);
+          setMapError('');
+        }
+        return getMapPosts(params);
+      })
+      .then((res) => {
+        if (cancelled) return;
+        const list = res.items || [];
+        setMapPosts(list);
+        if (initialPostId && !initialAppliedRef.current) {
+          const found = list.find((p) => p.id === initialPostId);
+          if (found) {
+            setSelectedPost(found);
+            initialAppliedRef.current = true;
+          }
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setMapPosts([]);
+        setMapError('Không thể tải dữ liệu bản đồ. Vui lòng thử lại.');
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingPosts(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [postType, categoryId, debouncedSearch, initialPostId, reloadTick]);
 
   // Load route matches when selectedPost changes (with stale response guard)
   useEffect(() => {
     if (!selectedPost) {
-      setRouteMatches([]);
-      setComparedMatchId(null);
       return undefined;
     }
     let cancelled = false;
-    setLoadingMatches(true);
-    getPostRouteMatches(selectedPost.id, { include_out_of_radius: includeOutOfRadius })
+    Promise.resolve()
+      .then(() => {
+        if (!cancelled) setLoadingMatches(true);
+        return getPostRouteMatches(selectedPost.id, {
+          include_out_of_radius: includeOutOfRadius,
+        });
+      })
       .then((res) => {
         if (!cancelled) setRouteMatches(res.matches || []);
       })
@@ -147,6 +175,15 @@ const MapRoutePage = () => {
       cancelled = true;
     };
   }, [selectedPost, includeOutOfRadius]);
+
+  const handleSelectPost = (post) => {
+    setSelectedPost(post);
+    setComparedMatchId(null);
+    if (!post) {
+      setRouteMatches([]);
+      setLoadingMatches(false);
+    }
+  };
 
   // Render markers
   useEffect(() => {
@@ -260,9 +297,18 @@ const MapRoutePage = () => {
   }, [selectedPost, comparedMatchId, routeMatches]);
 
   const handleLocateMe = async () => {
-    const pos = await getCurrentDevicePosition();
-    if (mapInstanceRef.current) {
-      mapInstanceRef.current.flyTo([pos.latitude, pos.longitude], 15, { duration: 0.6 });
+    setLocating(true);
+    setGpsNotice('');
+    try {
+      const pos = await getCurrentDevicePosition();
+      if (mapInstanceRef.current) {
+        mapInstanceRef.current.flyTo([pos.latitude, pos.longitude], 15, { duration: 0.6 });
+      }
+      if (pos.isFallback) {
+        setGpsNotice('Không truy cập được GPS trình duyệt — đã đưa về tọa độ trung tâm mặc định.');
+      }
+    } finally {
+      setLocating(false);
     }
   };
 
@@ -294,11 +340,14 @@ const MapRoutePage = () => {
         </div>
 
         <select
+          aria-label="Lọc danh mục trên bản đồ"
           value={categoryId}
           onChange={(e) => setCategoryId(e.target.value)}
           className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-[#3e4947] bg-white"
         >
-          <option value="">Tất cả 12 danh mục</option>
+          <option value="">
+            {categories.length > 0 ? `Tất cả ${categories.length} danh mục` : 'Tất cả danh mục'}
+          </option>
           {categories.map((c) => (
             <option key={c.id} value={c.id}>
               {c.name_vi || c.name}
@@ -310,6 +359,7 @@ const MapRoutePage = () => {
           <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-[#64748b]" />
           <input
             type="text"
+            aria-label="Tìm khu vực, đường phố hoặc đồ vật"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Tìm khu vực, đường phố hoặc đồ vật..."
@@ -319,19 +369,35 @@ const MapRoutePage = () => {
 
         <button
           type="button"
+          disabled={locating}
           onClick={handleLocateMe}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#f0fdfa] border border-[#99f6e4] text-[#0f766e] text-xs font-bold hover:bg-[#ccfbf1] cursor-pointer"
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#f0fdfa] border border-[#99f6e4] text-[#0f766e] text-xs font-bold hover:bg-[#ccfbf1] disabled:opacity-60 cursor-pointer"
         >
-          <Navigation size={14} /> Vị trí của tôi
+          {locating ? <Loader2 size={14} className="animate-spin" /> : <Navigation size={14} />}
+          Vị trí của tôi
         </button>
       </div>
+
+      {gpsNotice && (
+        <div className="px-4 py-2.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-900 flex items-center justify-between gap-2">
+          <span>{gpsNotice}</span>
+          <button
+            type="button"
+            onClick={() => setGpsNotice('')}
+            aria-label="Đóng thông báo GPS"
+            className="text-amber-700 hover:opacity-75 cursor-pointer"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
       {mapError && (
         <div className="px-4 py-3 rounded-2xl bg-red-50 border border-red-200 text-xs font-bold text-[#dc2626] flex items-center justify-between gap-2">
           <span>{mapError}</span>
           <button
             type="button"
-            onClick={fetchMapPosts}
+            onClick={() => setReloadTick((t) => t + 1)}
             className="px-3 py-1 rounded-lg bg-[#dc2626] text-white cursor-pointer"
           >
             Thử lại
@@ -342,7 +408,7 @@ const MapRoutePage = () => {
       {/* Main Map + Right Route Matching Drawer */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         <div className="lg:col-span-8 relative bg-white rounded-3xl border border-slate-200 overflow-hidden shadow-sm">
-          <div ref={mapContainerRef} className="w-full h-[640px]" />
+          <div ref={mapContainerRef} className="w-full h-[380px] sm:h-[500px] lg:h-[640px]" />
 
           {/* Floating Map Legend */}
           <div className="absolute bottom-4 left-4 z-20 bg-white/95 backdrop-blur-xs rounded-2xl border border-slate-200 px-3.5 py-2.5 shadow-md text-[11px] space-y-1">
@@ -366,9 +432,9 @@ const MapRoutePage = () => {
         </div>
 
         {/* Right Panel */}
-        <div className="lg:col-span-4 bg-white rounded-3xl border border-slate-200 p-5 space-y-4 max-h-[640px] overflow-y-auto">
+        <div className="lg:col-span-4 bg-white rounded-3xl border border-slate-200 p-5 space-y-4 lg:max-h-[640px] lg:overflow-y-auto">
           {!selectedPost ? (
-            <div className="py-12 text-center space-y-3">
+            <div className="py-10 text-center space-y-3">
               <div className="w-12 h-12 rounded-2xl bg-[#f0fdfa] text-[#0f766e] flex items-center justify-center mx-auto">
                 <Compass size={24} />
               </div>
@@ -377,7 +443,7 @@ const MapRoutePage = () => {
               </h2>
               <p className="text-xs text-[#64748b] leading-relaxed">
                 Nhấn vào bất kỳ điểm Mất (Đỏ) hoặc Nhặt (Xanh) nào để bung lộ trình và chạy thuật
-                toán đối chiếu chiếu vuông góc Point-to-Segment tìm bài đối ứng trong hành lang.
+                toán đối chiếu vuông góc tìm bài đối ứng trong khu vực.
               </p>
 
               {mapPosts.length > 0 && (
@@ -389,7 +455,7 @@ const MapRoutePage = () => {
                     <button
                       key={p.id}
                       type="button"
-                      onClick={() => setSelectedPost(p)}
+                      onClick={() => handleSelectPost(p)}
                       className="w-full p-2.5 rounded-xl border border-slate-200 hover:border-[#0f766e] text-left flex items-center gap-2.5 cursor-pointer"
                     >
                       <span
@@ -412,16 +478,26 @@ const MapRoutePage = () => {
             <>
               <div className="space-y-2.5 pb-4 border-b border-slate-100">
                 <div className="flex items-center justify-between gap-2">
-                  <span
-                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-extrabold uppercase text-white ${
-                      selectedPost.post_type === 'lost' ? 'bg-[#dc2626]' : 'bg-[#0f766e]'
-                    }`}
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full text-[11px] font-extrabold uppercase text-white ${
+                        selectedPost.post_type === 'lost' ? 'bg-[#dc2626]' : 'bg-[#0f766e]'
+                      }`}
+                    >
+                      {selectedPost.post_type === 'lost' ? 'Báo mất' : 'Nhặt được'}
+                    </span>
+                    <span className="text-xs font-bold text-[#64748b]">
+                      {formatShortCode(selectedPost.id)}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectPost(null)}
+                    aria-label="Đóng chi tiết ghim đang chọn"
+                    className="p-1 rounded-lg text-[#64748b] hover:text-[#0d1c2e] hover:bg-slate-100 cursor-pointer"
                   >
-                    {selectedPost.post_type === 'lost' ? 'Báo mất' : 'Nhặt được'}
-                  </span>
-                  <span className="text-xs font-bold text-[#64748b]">
-                    {formatShortCode(selectedPost.id)}
-                  </span>
+                    <X size={16} />
+                  </button>
                 </div>
 
                 <h2 className="text-base font-extrabold text-[#0d1c2e] leading-snug">
@@ -431,8 +507,9 @@ const MapRoutePage = () => {
                 <div className="text-xs text-[#475569] space-y-1">
                   <div className="flex items-center gap-1.5">
                     <Route size={13} className="text-[#0f766e]" />
-                    Lộ trình {selectedPost.route_points?.length || 1} điểm • Hành lang{' '}
-                    {Math.round(selectedPost.radius_meters || 300)}m
+                    {selectedPost.post_type === 'lost'
+                      ? `Lộ trình ${selectedPost.route_points?.length || 1} điểm • Hành lang ${Math.round(selectedPost.radius_meters || 300)}m`
+                      : 'Vị trí nhặt được (1 điểm)'}
                   </div>
                   <div className="flex items-center gap-1.5">
                     <MapPin size={13} className="text-[#64748b]" />
