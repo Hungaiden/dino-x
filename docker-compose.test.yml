@@ -1,0 +1,31 @@
+name: timlai-test
+
+services:
+  test-db:
+    build:
+      context: ./backend/docker/test-db
+      dockerfile: Dockerfile
+    image: timlai-test-db:pg16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${TEST_POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: timlai_test
+    ports:
+      - "${TEST_DB_PORT:-5439}:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d timlai_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  test-redis:
+    image: redis:7-alpine
+    ports:
+      - "${TEST_REDIS_PORT:-6389}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 15

@@ -52,3 +52,10 @@ target-version = "py311"
 [tool.ruff.lint]
 select = ["E", "F", "I", "B"]
 ignore = ["B008", "E501"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = [
+    "integration: tests requiring live test PostgreSQL (PostGIS + pgvector) and Redis containers",
+]

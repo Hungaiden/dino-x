@@ -1,14 +1,14 @@
-.PHONY: install dev up down up-full down-full migrate test lint format clean setup-gdino run-gdino run-ocr run-worker backup backup-db backup-storage backup-list backup-verify restore restore-dry-run
+.PHONY: install dev up down up-full down-full migrate test test-db-up test-db-down test-integration test-all lint format clean setup-gdino run-gdino run-ocr run-worker backup backup-db backup-storage backup-list backup-verify restore restore-dry-run
 
 # Tu dong nhan dien duong dan venv tren Windows vs POSIX
 ifeq ($(OS),Windows_NT)
-	VENV_BIN_DIR = .venv/Scripts
-	GDINO_BIN_DIR = .venv-gdino/Scripts
-	EXE = .exe
+VENV_BIN_DIR := .venv/Scripts
+GDINO_BIN_DIR := .venv-gdino/Scripts
+EXE := .exe
 else
-	VENV_BIN_DIR = .venv/bin
-	GDINO_BIN_DIR = .venv-gdino/bin
-	EXE =
+VENV_BIN_DIR := .venv/bin
+GDINO_BIN_DIR := .venv-gdino/bin
+EXE :=
 endif
 
 PYTHON_BIN = $(VENV_BIN_DIR)/python$(EXE)
@@ -62,9 +62,28 @@ migrate:
 	@echo "Running database migrations..."
 	$(ALEMBIC_BIN) upgrade head
 
+TEST_DATABASE_URL ?= postgresql+psycopg://postgres:postgres@127.0.0.1:5439/timlai_test
+TEST_REDIS_URL ?= redis://127.0.0.1:6389/0
+
 test:
-	@echo "Running tests..."
-	$(PYTEST_BIN) tests/
+	@echo "Running unit tests (excluding integration)..."
+	$(PYTEST_BIN) tests/ -m "not integration"
+
+test-db-up:
+	@echo "Starting isolated test PostgreSQL (PostGIS + pgvector) and Redis..."
+	docker compose -f ../docker-compose.test.yml up -d --build --wait
+
+test-db-down:
+	@echo "Stopping isolated test PostgreSQL and Redis..."
+	docker compose -f ../docker-compose.test.yml down -v
+
+test-integration:
+	@echo "Running integration tests against $(TEST_DATABASE_URL)..."
+	TEST_DATABASE_URL="$(TEST_DATABASE_URL)" DATABASE_URL="$(TEST_DATABASE_URL)" TEST_REDIS_URL="$(TEST_REDIS_URL)" REDIS_URL="$(TEST_REDIS_URL)" QUEUE_BACKEND=redis $(PYTEST_BIN) tests/integration/ -m integration
+
+test-all:
+	@echo "Running unit and integration tests..."
+	TEST_DATABASE_URL="$(TEST_DATABASE_URL)" DATABASE_URL="$(TEST_DATABASE_URL)" TEST_REDIS_URL="$(TEST_REDIS_URL)" REDIS_URL="$(TEST_REDIS_URL)" QUEUE_BACKEND=redis $(PYTEST_BIN) tests/
 
 lint:
 	@echo "Running linter and format check (check-only)..."
