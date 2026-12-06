@@ -1,6 +1,6 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
-import { Camera, CheckCircle2, Clock, CreditCard, MapPin, Route } from 'lucide-react';
+import { Camera, CheckCircle2, Clock, CreditCard, MapPin, Route, ShieldCheck } from 'lucide-react';
 import { formatRelativeTime } from '../utils/formatters';
 import SafeImage from './SafeImage';
 
@@ -8,7 +8,23 @@ const PostCard = ({ post }) => {
   const isLost = post.post_type === 'lost';
   const isResolved = post.status === 'resolved';
   const routeCount = Array.isArray(post.route_points) ? post.route_points.length : 0;
-  const imgCount = Array.isArray(post.image_urls) ? post.image_urls.length : 0;
+  const imgCount =
+    typeof post.image_count === 'number'
+      ? post.image_count
+      : Array.isArray(post.image_urls)
+        ? post.image_urls.length
+        : 0;
+  const aiStatus = post.ai_processing_status || 'completed';
+  const isAiPending = aiStatus === 'pending' || aiStatus === 'processing';
+  const isPendingHiddenImage = !post.primary_image_url && imgCount > 0 && isAiPending;
+  const isProtectedHiddenImage = !post.primary_image_url && imgCount > 0 && !isAiPending;
+  const fallbackText = post.primary_image_url
+    ? 'Không thể tải ảnh'
+    : isPendingHiddenImage
+      ? 'Ảnh đang xử lý'
+      : isProtectedHiddenImage
+        ? 'Ảnh đang được bảo vệ'
+        : 'Không có ảnh';
 
   return (
     <Link
@@ -22,7 +38,11 @@ const PostCard = ({ post }) => {
           alt={post.title}
           loading="lazy"
           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-          fallbackText={post.primary_image_url ? 'Không thể tải ảnh' : 'Không có ảnh'}
+          fallbackText={fallbackText}
+          fallbackIcon={!post.primary_image_url && imgCount > 0 ? ShieldCheck : undefined}
+          fallbackIconClassName={
+            !post.primary_image_url && imgCount > 0 ? 'text-[#0f766e]/75' : 'opacity-70'
+          }
         />
 
         {/* Top-left Type Pill */}

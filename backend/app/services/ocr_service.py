@@ -17,9 +17,12 @@ from app.infrastructure.storage.s3 import storage_client
 from app.models.card_ocr_result import CardOCRResult
 from app.models.category import Category
 from app.models.detected_object import DetectedObject
+from app.models.enums import PostStatusEnum
 from app.models.post import Post
 from app.models.post_image import PostImage
+from app.models.user import User
 from app.repositories.card_ocr_repo import card_ocr_repo
+from app.repositories.post_repo import can_view_closed_post
 
 logger = logging.getLogger(__name__)
 
@@ -202,9 +205,17 @@ class OCRService:
 
         return summary
 
-    def get_post_ocr_results(self, db: Session, post_id: uuid.UUID) -> dict[str, Any]:
+    def get_post_ocr_results(
+        self,
+        db: Session,
+        post_id: uuid.UUID,
+        *,
+        current_user: User | None = None,
+    ) -> dict[str, Any]:
         post = db.query(Post).filter(Post.id == post_id).first()
-        if post is None:
+        if post is None or (
+            post.status == PostStatusEnum.closed and not can_view_closed_post(post, current_user)
+        ):
             raise LookupError(f"Post {post_id} not found.")
         records = card_ocr_repo.get_by_post_id(db, post_id)
         return {

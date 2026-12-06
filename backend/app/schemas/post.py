@@ -98,6 +98,8 @@ class PostListItemResponse(BaseModel):
     route_points: list[dict[str, Any]] = []
     primary_image_url: str | None = None
     image_urls: list[str] = []
+    image_count: int = 0
+    ai_processing_status: str = "completed"
     detected_objects_count: int = 0
     has_card_ocr: bool = False
     ai_match_count: int = 0

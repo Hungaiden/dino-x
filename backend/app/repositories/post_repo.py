@@ -4,7 +4,17 @@ from sqlalchemy.orm import Session
 
 from app.models.post import Post
 from app.models.post_image import PostImage
+from app.models.user import User
 from app.repositories.base_repo import CRUDBase
+
+
+def can_view_closed_post(post: Post, current_user: User | None) -> bool:
+    """Return True if the caller (owner or admin) may inspect a closed/hidden post."""
+    if current_user is None:
+        return False
+    if getattr(current_user, "role", "user") == "admin":
+        return True
+    return post.user_id is not None and post.user_id == current_user.id
 
 
 class PostRepository(CRUDBase[Post]):

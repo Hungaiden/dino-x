@@ -7,6 +7,8 @@ const SafeImage = ({
   className = '',
   fallbackClassName = 'w-full h-full flex flex-col items-center justify-center gap-1 bg-slate-100 text-slate-400 text-xs font-medium',
   fallbackText = 'Không thể tải ảnh',
+  fallbackIcon: FallbackIcon = ImageOff,
+  fallbackIconClassName = 'opacity-70',
   iconSize = 18,
   loading,
 }) => {
@@ -16,7 +18,7 @@ const SafeImage = ({
   if (hasError) {
     return (
       <div className={fallbackClassName} role="img" aria-label={alt || fallbackText}>
-        <ImageOff size={iconSize} className="opacity-70" />
+        <FallbackIcon size={iconSize} className={fallbackIconClassName} />
         {fallbackText && <span>{fallbackText}</span>}
       </div>
     );

@@ -262,3 +262,37 @@ def test_hide_post_and_bulk_close_reject_pending_matches_and_close_sibling_repor
     assert bulk_res["updated_count"] == 1
     q_bulk_matches.filter.return_value.update.assert_called_once()
     q_bulk_reports.update.assert_called_once()
+
+
+def test_closed_post_ocr_results_returns_404_for_stranger_and_200_for_owner_or_admin():
+    from app.services.ocr_service import ocr_service
+
+    owner_id = uuid.uuid4()
+    owner = _fake_user(role="user", user_id=owner_id)
+    stranger = _fake_user(role="user")
+    admin = _fake_user(role="admin")
+    closed_post = _fake_post(user_id=owner_id, status=PostStatusEnum.closed)
+
+    mock_db = MagicMock()
+    mock_db.query.return_value.filter.return_value.first.return_value = closed_post
+
+    with pytest.raises(LookupError):
+        ocr_service.get_post_ocr_results(mock_db, closed_post.id, current_user=None)
+
+    with pytest.raises(LookupError):
+        ocr_service.get_post_ocr_results(mock_db, closed_post.id, current_user=stranger)
+
+    app.dependency_overrides[dependencies.get_db] = lambda: mock_db
+    try:
+        client = TestClient(app)
+        app.dependency_overrides[dependencies.get_optional_current_user] = lambda: stranger
+        assert client.get(f"/api/ocr/posts/{closed_post.id}").status_code == 404
+
+        for viewer in (owner, admin):
+            app.dependency_overrides[dependencies.get_optional_current_user] = lambda v=viewer: v
+            with patch("app.services.ocr_service.card_ocr_repo.get_by_post_id", return_value=[]):
+                resp = client.get(f"/api/ocr/posts/{closed_post.id}")
+            assert resp.status_code == 200
+            assert resp.json()["total"] == 0
+    finally:
+        app.dependency_overrides.clear()

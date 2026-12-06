@@ -63,11 +63,12 @@ async def extract_card_ocr(
 @router.get("/posts/{post_id}", response_model=PostCardOCRListResponse)
 def get_post_card_ocr(
     post_id: uuid.UUID,
+    current_user: User | None = Depends(dependencies.get_optional_current_user),
     db: Session = Depends(dependencies.get_db),
 ):
     """Lấy toàn bộ kết quả OCR thẻ (đã che PII) gắn với một bài đăng."""
     try:
-        return ocr_service.get_post_ocr_results(db, post_id)
+        return ocr_service.get_post_ocr_results(db, post_id, current_user=current_user)
     except LookupError as err:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
 

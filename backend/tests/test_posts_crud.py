@@ -167,3 +167,59 @@ def test_update_status_endpoint_forbids_non_owner():
         assert resp.status_code == 403
     finally:
         app.dependency_overrides.clear()
+
+
+def test_list_posts_includes_image_count_and_ai_processing_status_for_pending_images():
+    from app.models.enums import ProcessingStatusEnum
+
+    owner = _fake_user()
+    pending_post = _fake_post(user_id=owner.id, post_type=PostTypeEnum.lost)
+    pending_post.title = "Mất thẻ sinh viên HUST"
+    no_img_post = _fake_post(user_id=owner.id, post_type=PostTypeEnum.found)
+    no_img_post.title = "Nhặt được chìa khóa"
+
+    pending_img = MagicMock()
+    pending_img.post_id = pending_post.id
+    pending_img.original_url = "private://pending_card.jpg"
+    pending_img.blurred_url = None
+    pending_img.thumbnail_url = None
+    pending_img.processing_status = ProcessingStatusEnum.pending
+
+    q_posts = MagicMock()
+    q_posts.filter.return_value = q_posts
+    q_posts.count.return_value = 2
+    q_posts.order_by.return_value.offset.return_value.limit.return_value.all.return_value = [
+        pending_post,
+        no_img_post,
+    ]
+
+    q_cats = MagicMock()
+    q_cats.filter.return_value.all.return_value = []
+
+    q_imgs = MagicMock()
+    q_imgs.filter.return_value.order_by.return_value.all.return_value = [pending_img]
+
+    q_objs = MagicMock()
+    q_objs.filter.return_value.all.return_value = []
+
+    mock_db = MagicMock()
+    mock_db.query.side_effect = [q_posts, q_cats, q_imgs, q_objs]
+
+    with (
+        patch("app.services.post_service.user_repo.get_by_ids", return_value={owner.id: owner}),
+        patch("app.services.post_service.card_ocr_repo.get_by_post_ids", return_value={}),
+    ):
+        res = post_service.list_posts(mock_db, skip=0, limit=20)
+
+    assert len(res["items"]) == 2
+    by_id = {item["id"]: item for item in res["items"]}
+
+    pending_item = by_id[str(pending_post.id)]
+    assert pending_item["primary_image_url"] is None
+    assert pending_item["image_count"] == 1
+    assert pending_item["ai_processing_status"] == "pending"
+
+    no_img_item = by_id[str(no_img_post.id)]
+    assert no_img_item["primary_image_url"] is None
+    assert no_img_item["image_count"] == 0
+    assert no_img_item["ai_processing_status"] == "completed"

@@ -43,7 +43,7 @@ from app.models.post_image import PostImage
 from app.models.user import User
 from app.repositories.card_ocr_repo import card_ocr_repo
 from app.repositories.detected_object_repo import detected_object_repo
-from app.repositories.post_repo import post_repo
+from app.repositories.post_repo import can_view_closed_post, post_repo
 from app.repositories.user_repo import user_repo
 from app.services.notification_service import notification_service
 
@@ -85,14 +85,6 @@ def _assert_post_owner_or_admin(post: Post, current_user: User) -> None:
         return
     if post.user_id is None or post.user_id != current_user.id:
         raise PermissionError("Bạn không có quyền chỉnh sửa hoặc xóa bài đăng này.")
-
-
-def _can_view_closed_post(post: Post, current_user: User | None) -> bool:
-    if current_user is None:
-        return False
-    if getattr(current_user, "role", "user") == "admin":
-        return True
-    return post.user_id is not None and post.user_id == current_user.id
 
 
 def _assert_not_closed_for_non_admin(post: Post, current_user: User) -> None:
@@ -451,6 +443,8 @@ class PostService:
                     "route_points": _serialize_route_points(p),
                     "primary_image_url": img_urls[0] if img_urls else None,
                     "image_urls": img_urls,
+                    "image_count": len(p_imgs),
+                    "ai_processing_status": resolve_post_ai_processing_status(p_imgs),
                     "detected_objects_count": obj_count_by_post.get(p.id, 0),
                     "has_card_ocr": bool(ocr_by_post.get(p.id)),
                     "ai_match_count": ai_match_count_by_post.get(p.id, 0),
@@ -473,7 +467,7 @@ class PostService:
         post = db.query(Post).filter(Post.id == post_id).first()
         if post is None:
             raise LookupError(f"Post {post_id} not found.")
-        if post.status == PostStatusEnum.closed and not _can_view_closed_post(post, current_user):
+        if post.status == PostStatusEnum.closed and not can_view_closed_post(post, current_user):
             raise LookupError(f"Post {post_id} not found.")
 
         cat = (
@@ -815,7 +809,7 @@ class PostService:
         post = db.query(Post).filter(Post.id == post_id).first()
         if post is None:
             raise LookupError(f"Post {post_id} not found.")
-        if post.status == PostStatusEnum.closed and not _can_view_closed_post(post, current_user):
+        if post.status == PostStatusEnum.closed and not can_view_closed_post(post, current_user):
             raise LookupError(f"Post {post_id} not found.")
 
         target_type = (
