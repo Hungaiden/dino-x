@@ -1,7 +1,7 @@
 import io
 import logging
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +18,8 @@ def crop_image_bbox(
     Clamps within image boundaries and handles RGB conversion.
     Returns the cropped image bytes.
     """
-    with Image.open(io.BytesIO(image_bytes)) as img:
+    with Image.open(io.BytesIO(image_bytes)) as raw_img:
+        img = ImageOps.exif_transpose(raw_img)
         # Convert image to RGB if needed (handles RGBA, P, CMYK, etc.)
         if img.mode != "RGB":
             img = img.convert("RGB")

@@ -446,33 +446,150 @@ def hash_card_number(raw_number: str, card_type: str, salt: str | None = None) -
     return hashlib.sha256(payload).hexdigest()
 
 
-def sanitize_raw_ocr_text(raw_text: str, card_type: str) -> str:
-    """Che toàn bộ số thẻ ngân hàng (16 số) và số CCCD/GPLX/CMND (12/9 số) khỏi raw_ocr_text."""
-    if not raw_text:
+_MRZ_LINE_PREFIXES = ("IDVNM", "P<VNM", "I<VNM", "ID<", "P<", "I<")
+_MRZ_ONLY_CHARS_RE = re.compile(r"^[A-Z0-9<]{20,}$")
+_CVV_TEXT_RE = re.compile(
+    r"\b(cvv2?|cvc2?|csc|cid|4dbc)(\s*[:\-]?\s*)\d{3,4}\b",
+    flags=re.IGNORECASE,
+)
+_PAN_13_TO_19_RE = re.compile(r"(?<!\d)\d(?:[\s\-]?\d){12,18}(?!\d)")
+_ID_12_SEP_RE = re.compile(r"(?<!\d)\d(?:[\s.\-]?\d){11}(?!\d)")
+_ID_12_ZERO_SEP_RE = re.compile(r"(?<!\d)0(?:[\s.\-]?\d){11}(?!\d)")
+_ID_9_SEP_RE = re.compile(r"(?<!\d)\d(?:[\s.\-]?\d){8}(?!\d)")
+_BANK_EXPIRY_TEXT_RE = re.compile(
+    r"(?<![/\-\d])(?:0[1-9]|1[0-2])\s*[/\-]\s*(?:20\d{2}|\d{2})(?![/\-\d])"
+)
+_EXPIRY_LINE_HINTS = (
+    "valid thru",
+    "good thru",
+    "valid from",
+    "expires",
+    "exp ",
+    "exp:",
+    "hieu luc",
+    "thru",
+)
+
+
+def _is_mrz_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if "<<" in stripped:
+        return True
+    upper = stripped.upper().replace(" ", "")
+    if len(upper) >= 10 and upper.startswith(_MRZ_LINE_PREFIXES):
+        return True
+    if "<" in upper and _MRZ_ONLY_CHARS_RE.fullmatch(upper):
+        return True
+    return False
+
+
+def _sanitize_single_ocr_line(line: str, card_type: str | None) -> str:
+    if not line:
         return ""
-    sanitized = raw_text
+    if _is_mrz_line(line):
+        return "[MRZ REDACTED]"
 
-    # 1. Che mọi chuỗi 16 số thẻ ngân hàng (liền hoặc tách nhóm 4-4-4-4)
-    def _mask_pan_match(match: re.Match[str]) -> str:
-        return mask_card_number(match.group(0), "bank_card")
+    sanitized = line
 
-    sanitized = re.sub(
-        r"(?<!\d)(?:\d{4}[\s\-]?){3}\d{4}(?!\d)",
-        _mask_pan_match,
-        sanitized,
-    )
+    # 1. Che mã bảo mật thẻ ngân hàng (CVV / CVC / CSC / CID / 4DBC) 3–4 chữ số
+    sanitized = _CVV_TEXT_RE.sub(r"\1\2***", sanitized)
+    if card_type == "bank_card" and re.fullmatch(r"\d{3,4}", sanitized.strip()):
+        return "***"
 
-    # 2. Che mọi chuỗi 12 số CCCD (bắt đầu bằng 0) và mọi chuỗi 12/9 số trên CCCD/GPLX
+    # 2. Che mọi số thẻ ngân hàng (PAN) dài 13–19 chữ số (chỉ giữ 4 số cuối khi công khai)
+    def _mask_pan_last4(match: re.Match[str]) -> str:
+        digits = _clean_digits(match.group(0))
+        if 13 <= len(digits) <= 19:
+            return f"**** **** **** {digits[-4:]}"
+        return match.group(0)
+
+    sanitized = _PAN_13_TO_19_RE.sub(_mask_pan_last4, sanitized)
+
+    # 3. Che số CCCD/CMND 12 hoặc 9 chữ số kể cả khi có dấu cách / chấm / gạch nối
+    #    (giữ nguyên MSSV dạng số trên `student_card` theo chính sách nghiệp vụ)
     def _mask_cccd_match(match: re.Match[str]) -> str:
-        return mask_card_number(match.group(0), "cccd")
+        digits = _clean_digits(match.group(0))
+        return mask_card_number(digits, "cccd")
 
     if card_type in {"cccd", "driver_license"}:
-        sanitized = re.sub(r"(?<!\d)\d{12}(?!\d)", _mask_cccd_match, sanitized)
-        sanitized = re.sub(r"(?<!\d)\d{9}(?!\d)", _mask_cccd_match, sanitized)
-    else:
-        sanitized = re.sub(r"(?<!\d)0\d{11}(?!\d)", _mask_cccd_match, sanitized)
+        sanitized = _ID_12_SEP_RE.sub(_mask_cccd_match, sanitized)
+        sanitized = _ID_9_SEP_RE.sub(_mask_cccd_match, sanitized)
+    elif card_type != "student_card":
+        sanitized = _ID_12_ZERO_SEP_RE.sub(_mask_cccd_match, sanitized)
+
+    # 4. Che hạn thẻ MM/YY hoặc MM/YYYY trên thẻ ngân hàng hoặc dòng có nhãn hạn thẻ
+    norm_line = normalize_vn_text(sanitized)
+    has_expiry_hint = any(h in norm_line for h in _EXPIRY_LINE_HINTS)
+    if card_type == "bank_card" or has_expiry_hint:
+        sanitized = _BANK_EXPIRY_TEXT_RE.sub("**/**", sanitized)
 
     return sanitized
+
+
+def sanitize_raw_ocr_text(raw_text: str, card_type: str | None = None) -> str:
+    """
+    Che toàn bộ PII nhạy cảm khỏi văn bản OCR công khai:
+    - Dòng MRZ mặt sau CCCD/Hộ chiếu -> `[MRZ REDACTED]`
+    - Mã CVV/CVC/CSC/CID 3–4 chữ số -> `***`
+    - Số thẻ ngân hàng (PAN) 13–19 chữ số -> `**** **** **** <4 số cuối>`
+    - Số CCCD/CMND 12/9 chữ số (kể cả tách nhóm bằng khoảng trắng/chấm/gạch nối)
+    - Hạn thẻ ngân hàng `MM/YY` / `MM/YYYY` -> `**/**`
+    - Giữ nguyên MSSV trên `student_card`.
+    """
+    if not raw_text:
+        return ""
+    return "\n".join(_sanitize_single_ocr_line(line, card_type) for line in raw_text.splitlines())
+
+
+def sanitize_extracted_metadata(
+    metadata: dict[str, Any] | None,
+    card_type: str | None = None,
+) -> dict[str, Any] | None:
+    """Làm sạch phòng thủ toàn bộ `extracted_metadata` (kể cả dữ liệu OCR cũ đọc từ DB)."""
+    if metadata is None or not isinstance(metadata, dict):
+        return metadata
+    cleaned: dict[str, Any] = dict(metadata)
+    if card_type == "bank_card":
+        cleaned.pop("expiry_date", None)
+    raw_lines = cleaned.get("lines")
+    if isinstance(raw_lines, list):
+        safe_lines: list[Any] = []
+        for item in raw_lines:
+            if isinstance(item, dict):
+                item_copy = dict(item)
+                if isinstance(item_copy.get("text"), str):
+                    item_copy["text"] = sanitize_raw_ocr_text(item_copy["text"], card_type)
+                safe_lines.append(item_copy)
+            elif isinstance(item, str):
+                safe_lines.append(sanitize_raw_ocr_text(item, card_type))
+            else:
+                safe_lines.append(item)
+        cleaned["lines"] = safe_lines
+    return cleaned
+
+
+def sanitize_auto_description(
+    auto_description: str | None,
+    card_type: str | None = None,
+) -> str | None:
+    """Làm sạch `auto_description` công khai (loại bỏ hạn thẻ ngân hàng & PII còn sót ở dữ liệu cũ)."""
+    if not auto_description or not isinstance(auto_description, str):
+        return auto_description
+    inferred_type = card_type
+    if inferred_type is None:
+        if "[Thẻ ngân hàng]" in auto_description:
+            inferred_type = "bank_card"
+        elif "[Thẻ sinh viên]" in auto_description:
+            inferred_type = "student_card"
+        elif "[CCCD/CMND]" in auto_description:
+            inferred_type = "cccd"
+        elif "[GPLX]" in auto_description:
+            inferred_type = "driver_license"
+    # Loại bỏ đoạn '| Hạn thẻ: ...' trên thẻ ngân hàng cũ
+    cleaned = re.sub(r"\s*\|\s*Hạn thẻ\s*:\s*[^|]+", "", auto_description, flags=re.IGNORECASE)
+    return sanitize_raw_ocr_text(cleaned.strip(), inferred_type)
 
 
 def _has_any_keyword(norm_text: str, keywords: tuple[str, ...]) -> bool:
@@ -521,7 +638,16 @@ def is_card_candidate(
 
     # 4. Kiểm tra danh mục và nhãn DINO-X
     norm_cat = normalize_vn_text(category_name)
-    if norm_cat in {"documents", "giay to", "the / giay to", "the/giay to"}:
+    if norm_cat in {
+        "documents",
+        "id_card",
+        "id card",
+        "giay to",
+        "giay to / the",
+        "giay to/the",
+        "the / giay to",
+        "the/giay to",
+    }:
         return True
 
     norm_label = normalize_vn_text(label)
@@ -1105,9 +1231,8 @@ def build_auto_description(info: ParsedCardInfo) -> str:
         parts.append(f"Số: {info.card_number_masked}")
     elif info.card_number_last4:
         parts.append(f"4 số cuối: {info.card_number_last4}")
-    if info.birth_or_expiry:
-        lbl = "Hạn thẻ" if info.card_type == "bank_card" else "Ngày sinh"
-        parts.append(f"{lbl}: {info.birth_or_expiry}")
+    if info.birth_or_expiry and info.card_type != "bank_card":
+        parts.append(f"Ngày sinh: {info.birth_or_expiry}")
     return " | ".join(parts)
 
 
@@ -1153,6 +1278,9 @@ def parse_card_ocr_lines(
     raw_number = _extract_card_number(ocr_lines, card_type)
     holder_name = _extract_holder_name_from_lines(ocr_lines, card_type)
     birth_or_expiry, expiry_date, academic_cohort = _extract_birth_and_expiry(text_lines, card_type)
+    if card_type == "bank_card":
+        birth_or_expiry = None
+        expiry_date = None
 
     card_number_masked = mask_card_number(raw_number, card_type) if raw_number else None
     clean_alnum = _clean_alnum(raw_number) if raw_number else ""
@@ -1173,7 +1301,7 @@ def parse_card_ocr_lines(
             for line in ocr_lines
         ],
     }
-    if expiry_date:
+    if expiry_date and card_type != "bank_card":
         metadata["expiry_date"] = expiry_date
     if academic_cohort:
         metadata["academic_cohort"] = academic_cohort
@@ -1273,6 +1401,8 @@ def extract_card_info_from_post_text(
     card_number_masked = mask_card_number(raw_number, card_type) if raw_number else None
     card_number_hash = hash_card_number(raw_number, card_type) if raw_number else None
     birth_or_expiry, _, _ = _extract_birth_and_expiry([raw_text], card_type)
+    if card_type == "bank_card":
+        birth_or_expiry = None
 
     info = ParsedCardInfo(
         card_type=card_type,

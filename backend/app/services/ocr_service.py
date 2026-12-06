@@ -7,9 +7,13 @@ from sqlalchemy.orm import Session
 from app.ai.crop.cropper import crop_image_bbox
 from app.ai.ocr.card_parser import ParsedCardInfo, is_card_candidate
 from app.ai.ocr.ocr_engine import card_ocr_engine
-from app.ai.privacy.card_redactor import ocr_lines_from_metadata, redact_card_on_full_image
+from app.ai.privacy.card_redactor import (
+    is_card_post_context,
+    ocr_lines_from_metadata,
+    redact_card_on_full_image,
+)
 from app.core.config import settings
-from app.infrastructure.storage.minio import minio_storage
+from app.infrastructure.storage.s3 import storage_client
 from app.models.card_ocr_result import CardOCRResult
 from app.models.category import Category
 from app.models.detected_object import DetectedObject
@@ -43,13 +47,13 @@ class OCRService:
 
     def _load_crop_bytes(self, db: Session, obj: DetectedObject) -> bytes:
         if obj.crop_image_url:
-            return minio_storage.get_file_bytes(obj.crop_image_url)
+            return storage_client.get_file_bytes(obj.crop_image_url)
 
         image = db.query(PostImage).filter(PostImage.id == obj.image_id).first()
         if not image or not image.original_url:
             raise ValueError(f"Object {obj.id} has no crop_image_url and no original image.")
 
-        original_bytes = minio_storage.get_file_bytes(image.original_url)
+        original_bytes = storage_client.get_file_bytes(image.original_url)
         if obj.bbox and len(obj.bbox) == 4:
             return crop_image_bbox(original_bytes, obj.bbox)
         return original_bytes
@@ -167,8 +171,11 @@ class OCRService:
             object_id = obj.id
             try:
                 crop_bytes = None
-                if original_bytes is not None and obj.bbox and len(obj.bbox) == 4:
-                    crop_bytes = crop_image_bbox(original_bytes, obj.bbox)
+                if original_bytes is not None:
+                    if obj.bbox and len(obj.bbox) == 4:
+                        crop_bytes = crop_image_bbox(original_bytes, obj.bbox)
+                    else:
+                        crop_bytes = original_bytes
 
                 _, status = self.process_detected_object(
                     db,
@@ -328,36 +335,21 @@ class OCRService:
         raw_bytes = (
             original_bytes
             if original_bytes is not None
-            else minio_storage.get_file_bytes(image.original_url)
+            else storage_client.get_file_bytes(image.original_url)
         )
         blurred_bytes, redacted_count = redact_card_on_full_image(raw_bytes, card_items)
         if not blurred_bytes or redacted_count <= 0:
             if force_recompute and image.blurred_url:
-                old_key = image.blurred_url.rstrip("/").split("/")[-1]
                 image.blurred_url = None
-                if old_key:
-                    try:
-                        minio_storage.delete_file(old_key)
-                    except Exception:
-                        pass
             return None, "no_sensitive_regions", 0
 
-        old_blurred_url = image.blurred_url
-        saved_key = minio_storage.upload_bytes(
+        saved_key = storage_client.upload_bytes(
             blurred_bytes,
             f"blurred_{image.id}.jpg",
             content_type="image/jpeg",
         )
-        new_blurred_url = minio_storage.get_file_url(saved_key)
+        new_blurred_url = storage_client.get_file_url(saved_key)
         image.blurred_url = new_blurred_url
-
-        if force_recompute and old_blurred_url and old_blurred_url != new_blurred_url:
-            old_key = old_blurred_url.rstrip("/").split("/")[-1]
-            if old_key:
-                try:
-                    minio_storage.delete_file(old_key)
-                except Exception:
-                    pass
 
         return new_blurred_url, "blurred", redacted_count
 
@@ -370,6 +362,8 @@ class OCRService:
         force_recompute: bool = False,
     ) -> dict[str, Any]:
         """Chạy làm mờ ảnh thẻ an toàn, không bao giờ ném ngoại lệ ra ngoài làm gãy luồng AI chính."""
+        old_blurred_url = image.blurred_url
+        uploaded_new_url: str | None = None
         try:
             blurred_url, status, redacted_count = self.redact_post_image_cards(
                 db,
@@ -377,8 +371,21 @@ class OCRService:
                 original_bytes=original_bytes,
                 force_recompute=force_recompute,
             )
+            if status == "blurred" and blurred_url and blurred_url != old_blurred_url:
+                uploaded_new_url = blurred_url
+
             if status == "blurred" or force_recompute:
                 db.commit()
+
+            # Chỉ xóa bản ảnh làm mờ cũ SAU KHI db.commit() đã thành công
+            if force_recompute and old_blurred_url and old_blurred_url != image.blurred_url:
+                try:
+                    storage_client.delete_file(old_blurred_url)
+                except Exception as del_err:
+                    logger.debug(
+                        "Failed to delete old blurred image %s: %s", old_blurred_url, del_err
+                    )
+
             return {
                 "image_id": str(image.id),
                 "status": status,
@@ -387,6 +394,12 @@ class OCRService:
             }
         except Exception as err:
             db.rollback()
+            image.blurred_url = old_blurred_url
+            if uploaded_new_url:
+                try:
+                    storage_client.delete_file(uploaded_new_url)
+                except Exception:
+                    pass
             logger.warning("Card privacy blur failed for PostImage %s: %s", image.id, err)
             return {
                 "image_id": str(image.id),
@@ -416,7 +429,32 @@ class OCRService:
         if not force_recompute:
             query = query.filter(PostImage.blurred_url.is_(None))
 
-        images = query.order_by(PostImage.created_at.desc()).limit(safe_limit).all()
+        ocr_images = query.order_by(PostImage.created_at.desc()).limit(safe_limit).all()
+        seen_ids = {img.id for img in ocr_images}
+        images = list(ocr_images)
+
+        # Mở rộng quét cả ảnh thuộc bài thẻ/giấy tờ chưa có bản ghi CardOCRResult
+        if len(images) < safe_limit:
+            rem_limit = safe_limit - len(images)
+            extra_q = (
+                db.query(PostImage, Post, Category)
+                .join(Post, Post.id == PostImage.post_id)
+                .outerjoin(Category, Category.id == Post.category_id)
+            )
+            if not force_recompute:
+                extra_q = extra_q.filter(PostImage.blurred_url.is_(None))
+            for img, post_row, cat_row in (
+                extra_q.order_by(PostImage.created_at.desc()).limit(rem_limit * 4).all()
+            ):
+                if img.id in seen_ids:
+                    continue
+                if is_card_post_context(
+                    post_row.title, post_row.description, cat_row.name if cat_row else None
+                ):
+                    seen_ids.add(img.id)
+                    images.append(img)
+                    if len(images) >= safe_limit:
+                        break
 
         summary: dict[str, Any] = {
             "total": len(images),

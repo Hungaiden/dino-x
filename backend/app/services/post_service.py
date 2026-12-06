@@ -1,3 +1,4 @@
+import io
 import json
 import logging
 import uuid
@@ -15,9 +16,18 @@ from app.ai.matching.scorer import (
     compute_category_score,
     evaluate_route_match,
 )
-from app.ai.privacy.card_redactor import resolve_public_crop_url, resolve_public_image_url
+from app.ai.privacy.card_redactor import (
+    is_card_post_context,
+    resolve_public_crop_url,
+    resolve_public_image_url,
+)
+from app.core.upload_validation import MAX_IMAGES_PER_POST, read_and_validate_image_sync
 from app.infrastructure.queue import ai_job_queue
-from app.infrastructure.storage.s3 import storage_client
+from app.infrastructure.storage.s3 import (
+    extract_storage_ref,
+    make_private_storage_ref,
+    storage_client,
+)
 from app.models.category import Category
 from app.models.detected_object import DetectedObject
 from app.models.enums import (
@@ -35,6 +45,7 @@ from app.repositories.card_ocr_repo import card_ocr_repo
 from app.repositories.detected_object_repo import detected_object_repo
 from app.repositories.post_repo import post_repo
 from app.repositories.user_repo import user_repo
+from app.services.notification_service import notification_service
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +62,7 @@ def resolve_post_ai_processing_status(
         return "pending"
     if job_status == "started":
         return "processing"
-    if job_status == "failed":
+    if job_status in {"failed", "stopped", "canceled"}:
         return "failed"
 
     statuses = {
@@ -76,6 +87,22 @@ def _assert_post_owner_or_admin(post: Post, current_user: User) -> None:
         raise PermissionError("Bạn không có quyền chỉnh sửa hoặc xóa bài đăng này.")
 
 
+def _can_view_closed_post(post: Post, current_user: User | None) -> bool:
+    if current_user is None:
+        return False
+    if getattr(current_user, "role", "user") == "admin":
+        return True
+    return post.user_id is not None and post.user_id == current_user.id
+
+
+def _assert_not_closed_for_non_admin(post: Post, current_user: User) -> None:
+    """Bảo toàn hồ sơ kiểm duyệt: không cho user thường mở lại, sửa hoặc xóa bài đã bị Admin ẩn (`closed`)."""
+    if post.status == PostStatusEnum.closed and getattr(current_user, "role", "user") != "admin":
+        raise PermissionError(
+            "Bài đăng đã bị khóa/ẩn bởi quản trị viên nên không thể mở lại, chỉnh sửa hoặc xóa."
+        )
+
+
 def _serialize_route_points(post: Post) -> list[dict[str, Any]]:
     if post.route_points:
         return list(post.route_points)
@@ -85,12 +112,10 @@ def _serialize_route_points(post: Post) -> list[dict[str, Any]]:
 
 
 def _extract_storage_key(url_or_key: str | None) -> str | None:
-    if not url_or_key or not isinstance(url_or_key, str):
+    is_priv, key = extract_storage_ref(url_or_key)
+    if not key:
         return None
-    cleaned = url_or_key.strip()
-    if not cleaned:
-        return None
-    return cleaned.split("/")[-1]
+    return make_private_storage_ref(key) if is_priv else key
 
 
 def normalize_location_payload(
@@ -107,19 +132,37 @@ def normalize_location_payload(
     - Tọa độ chính (latitude, longitude) luôn lấy bằng tọa độ của điểm đầu tiên route_points[0].
     - Nếu chỉ truyền (latitude, longitude) mà không truyền route_points, tự động tạo route_points có 1 phần tử.
     """
-    radius = (
-        float(radius_meters)
-        if radius_meters is not None and float(radius_meters) > 0
-        else DEFAULT_ROUTE_RADIUS_METERS
-    )
+    if radius_meters is None:
+        radius = float(DEFAULT_ROUTE_RADIUS_METERS)
+    else:
+        try:
+            radius = float(radius_meters)
+        except (TypeError, ValueError) as err:
+            raise ValueError("Bán kính tìm kiếm không hợp lệ.") from err
+        if radius <= 0 or radius > 10000.0:
+            raise ValueError("Bán kính tìm kiếm phải nằm trong khoảng 1m đến 10.000m.")
+
+    def _validate_coord_pair(lat_v: Any, lng_v: Any) -> tuple[float, float]:
+        try:
+            lat_f = float(lat_v)
+            lng_f = float(lng_v)
+        except (TypeError, ValueError) as err:
+            raise ValueError("Tọa độ vĩ độ/kinh độ không hợp lệ.") from err
+        if not (-90.0 <= lat_f <= 90.0) or not (-180.0 <= lng_f <= 180.0):
+            raise ValueError("Tọa độ nằm ngoài phạm vi hợp lệ (lat: -90..90, lng: -180..180).")
+        return lat_f, lng_f
 
     parsed_points: list[dict[str, Any]] = []
     raw_list: list[Any] = []
 
     if isinstance(route_points, str) and route_points.strip():
-        loaded = json.loads(route_points)
-        if isinstance(loaded, list):
-            raw_list = loaded
+        try:
+            loaded = json.loads(route_points)
+        except json.JSONDecodeError as err:
+            raise ValueError("Định dạng JSON của lộ trình (route_points) không hợp lệ.") from err
+        if not isinstance(loaded, list):
+            raise ValueError("Lộ trình (route_points) phải là một danh sách điểm tọa độ.")
+        raw_list = loaded
     elif isinstance(route_points, list):
         raw_list = route_points
 
@@ -130,10 +173,11 @@ def normalize_location_payload(
             lat_val = item.get("latitude")
             lng_val = item.get("longitude")
             if lat_val is not None and lng_val is not None:
+                lat_f, lng_f = _validate_coord_pair(lat_val, lng_val)
                 pt_dict: dict[str, Any] = {
                     "order": int(item.get("order", idx + 1)),
-                    "latitude": float(lat_val),
-                    "longitude": float(lng_val),
+                    "latitude": lat_f,
+                    "longitude": lng_f,
                 }
                 if item.get("note"):
                     pt_dict["note"] = str(item["note"])
@@ -154,9 +198,11 @@ def normalize_location_payload(
         rep_lng = float(parsed_points[0]["longitude"])
         return rep_lat, rep_lng, radius, parsed_points
 
+    if (latitude is None) != (longitude is None):
+        raise ValueError("Cần cung cấp đầy đủ cả vĩ độ (latitude) và kinh độ (longitude).")
+
     if latitude is not None and longitude is not None:
-        rep_lat = float(latitude)
-        rep_lng = float(longitude)
+        rep_lat, rep_lng = _validate_coord_pair(latitude, longitude)
         single_route = [{"order": 1, "latitude": rep_lat, "longitude": rep_lng}]
         return rep_lat, rep_lng, radius, single_route
 
@@ -180,6 +226,22 @@ class PostService:
         route_points: str | list[Any] | None = None,
         user_id: uuid.UUID | None = None,
     ) -> Post:
+        clean_title = (title or "").strip()
+        if len(clean_title) < 3 or len(clean_title) > 255:
+            raise ValueError("Tiêu đề bài đăng phải có từ 3 đến 255 ký tự.")
+
+        if not files:
+            raise ValueError("Vui lòng tải lên ít nhất 1 ảnh.")
+        if len(files) > MAX_IMAGES_PER_POST:
+            raise ValueError(f"Mỗi bài đăng chỉ được tải lên tối đa {MAX_IMAGES_PER_POST} ảnh.")
+
+        category_exists = db.query(Category).filter(Category.id == category_id).first()
+        if category_exists is None:
+            raise ValueError("Danh mục đồ vật không tồn tại.")
+
+        # Xác minh toàn bộ ảnh trước khi tải lên Storage để tránh upload thừa nếu có tệp không hợp lệ
+        validated_files = [read_and_validate_image_sync(file) for file in files]
+
         rep_lat, rep_lng, norm_radius, norm_route = normalize_location_payload(
             post_type,
             latitude=latitude,
@@ -188,14 +250,19 @@ class PostService:
             route_points=route_points,
         )
 
+        clean_location_name = (
+            (location_name.strip() or None) if isinstance(location_name, str) else location_name
+        )
+
+        uploaded_refs: list[str] = []
         try:
             with db.begin_nested():
                 post_in: dict[str, Any] = {
                     "post_type": post_type,
-                    "title": title.strip(),
+                    "title": clean_title,
                     "category_id": category_id,
                     "description": description,
-                    "location_name": location_name,
+                    "location_name": clean_location_name,
                     "latitude": rep_lat,
                     "longitude": rep_lng,
                     "radius_meters": norm_radius,
@@ -206,17 +273,17 @@ class PostService:
                     post_in["user_id"] = user_id
 
                 images_in = []
-                for index, file in enumerate(files):
-                    content = file.file
-                    content_type = file.content_type
-                    filename = file.filename
-
-                    saved_filename = storage_client.upload_file(content, filename, content_type)
-                    file_url = storage_client.get_file_url(saved_filename)
+                for index, validated in enumerate(validated_files):
+                    file_ref = storage_client.upload_private_file(
+                        io.BytesIO(validated.data),
+                        validated.filename,
+                        validated.content_type,
+                    )
+                    uploaded_refs.append(file_ref)
 
                     images_in.append(
                         {
-                            "original_url": file_url,
+                            "original_url": file_ref,
                             "display_order": index,
                             "is_primary": (index == 0),
                         }
@@ -232,6 +299,15 @@ class PostService:
 
         except Exception as e:
             db.rollback()
+            for ref in uploaded_refs:
+                try:
+                    storage_client.delete_file(ref)
+                except Exception as cleanup_err:
+                    logger.warning(
+                        "Failed to clean up uploaded storage object %s after create_post error: %s",
+                        ref,
+                        cleanup_err,
+                    )
             raise e
 
     @staticmethod
@@ -341,7 +417,12 @@ class PostService:
             cat = categories_map.get(p.category_id) if p.category_id else None
             author = users_map.get(p.user_id) if p.user_id else None
             p_imgs = images_by_post.get(p.id, [])
-            img_urls = [u for u in (resolve_public_image_url(img) for img in p_imgs) if u]
+            is_card = is_card_post_context(p.title, p.description, cat.name if cat else None)
+            img_urls = [
+                u
+                for u in (resolve_public_image_url(img, is_card_post=is_card) for img in p_imgs)
+                if u
+            ]
             items.append(
                 {
                     "id": str(p.id),
@@ -382,10 +463,17 @@ class PostService:
         return {"total": total, "skip": skip, "limit": limit, "items": items}
 
     @staticmethod
-    def get_post_detail(db: Session, post_id: uuid.UUID) -> dict[str, Any]:
+    def get_post_detail(
+        db: Session,
+        post_id: uuid.UUID,
+        *,
+        current_user: User | None = None,
+    ) -> dict[str, Any]:
         """Lấy chi tiết đầy đủ của 1 bài đăng kèm ảnh, vật thể AI và kết quả OCR đã che PII."""
         post = db.query(Post).filter(Post.id == post_id).first()
         if post is None:
+            raise LookupError(f"Post {post_id} not found.")
+        if post.status == PostStatusEnum.closed and not _can_view_closed_post(post, current_user):
             raise LookupError(f"Post {post_id} not found.")
 
         cat = (
@@ -416,6 +504,7 @@ class PostService:
         job_status = ai_job_queue.get_post_job_status(post.id)
         ai_processing_status = resolve_post_ai_processing_status(images, job_status=job_status)
         images_by_id = {img.id: img for img in images}
+        is_card = is_card_post_context(post.title, post.description, cat.name if cat else None)
 
         return {
             "id": str(post.id),
@@ -448,7 +537,7 @@ class PostService:
             "images": [
                 {
                     "id": str(img.id),
-                    "original_url": resolve_public_image_url(img) or "",
+                    "original_url": resolve_public_image_url(img, is_card_post=is_card) or "",
                     "thumbnail_url": img.thumbnail_url,
                     "is_blurred": bool(img.blurred_url),
                     "display_order": int(img.display_order or 0),
@@ -464,7 +553,9 @@ class PostService:
                     "label": o.label,
                     "confidence": float(o.confidence) if o.confidence is not None else None,
                     "bbox": o.bbox,
-                    "crop_image_url": resolve_public_crop_url(o, images_by_id.get(o.image_id)),
+                    "crop_image_url": resolve_public_crop_url(
+                        o, images_by_id.get(o.image_id), is_card_post=is_card
+                    ),
                     "auto_description": o.auto_description,
                     "is_primary": bool(o.is_primary),
                     "has_embedding": o.id in embedded_ids,
@@ -491,15 +582,22 @@ class PostService:
         if post is None:
             raise LookupError(f"Post {post_id} not found.")
         _assert_post_owner_or_admin(post, current_user)
+        _assert_not_closed_for_non_admin(post, current_user)
 
         if title is not None:
-            post.title = title.strip()
+            clean_title = title.strip()
+            if len(clean_title) < 3 or len(clean_title) > 255:
+                raise ValueError("Tiêu đề bài đăng phải có từ 3 đến 255 ký tự.")
+            post.title = clean_title
         if description is not None:
             post.description = description
         if category_id is not None:
+            cat_exists = db.query(Category).filter(Category.id == category_id).first()
+            if cat_exists is None:
+                raise ValueError("Danh mục đồ vật không tồn tại.")
             post.category_id = category_id
         if location_name is not None:
-            post.location_name = location_name
+            post.location_name = location_name.strip() or None
         if event_time is not None:
             post.event_time = event_time
 
@@ -519,8 +617,23 @@ class PostService:
         if post is None:
             raise LookupError(f"Post {post_id} not found.")
         _assert_post_owner_or_admin(post, current_user)
+        _assert_not_closed_for_non_admin(post, current_user)
 
+        prev_status = post.status
         post.status = status
+        if (
+            getattr(current_user, "role", "user") == "admin"
+            and post.user_id is not None
+            and post.user_id != current_user.id
+            and prev_status != status
+            and status in (PostStatusEnum.closed, PostStatusEnum.active)
+        ):
+            notification_service.notify_post_moderated(
+                db,
+                post=post,
+                admin_user=current_user,
+                new_status=status,
+            )
         db.commit()
         db.refresh(post)
         return post
@@ -536,6 +649,7 @@ class PostService:
         if post is None:
             raise LookupError(f"Post {post_id} not found.")
         _assert_post_owner_or_admin(post, current_user)
+        _assert_not_closed_for_non_admin(post, current_user)
 
         images = db.query(PostImage).filter(PostImage.post_id == post.id).all()
         objects = db.query(DetectedObject).filter(DetectedObject.post_id == post.id).all()
@@ -552,6 +666,11 @@ class PostService:
 
         db.delete(post)
         db.commit()
+
+        try:
+            ai_job_queue.cancel_post_job(post_id)
+        except Exception as err:
+            logger.debug("Failed to cancel AI job for deleted post %s: %s", post_id, err)
 
         for key in storage_keys:
             try:
@@ -580,6 +699,7 @@ class PostService:
             raise LookupError(f"Post {post_id} not found.")
         if current_user is not None:
             _assert_post_owner_or_admin(post, current_user)
+            _assert_not_closed_for_non_admin(post, current_user)
 
         rep_lat, rep_lng, norm_radius, norm_route = normalize_location_payload(
             post.post_type,
@@ -589,7 +709,7 @@ class PostService:
             route_points=route_points,
         )
         if location_name is not None:
-            post.location_name = location_name
+            post.location_name = location_name.strip() or None
         post.latitude = rep_lat
         post.longitude = rep_lng
         post.radius_meters = norm_radius
@@ -607,7 +727,9 @@ class PostService:
         category_id: uuid.UUID | None = None,
         search: str | None = None,
         include_without_coords: bool = False,
+        limit: int = 300,
     ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 500))
         query = db.query(Post).filter(Post.status == PostStatusEnum.active)
         if not include_without_coords:
             query = query.filter(Post.latitude.isnot(None), Post.longitude.isnot(None))
@@ -625,7 +747,7 @@ class PostService:
                 )
             )
 
-        posts = query.order_by(Post.created_at.desc()).all()
+        posts = query.order_by(Post.created_at.desc()).limit(safe_limit).all()
         if not posts:
             return []
 
@@ -650,7 +772,12 @@ class PostService:
         for p in posts:
             cat = categories_map.get(p.category_id) if p.category_id else None
             p_imgs = images_by_post.get(p.id, [])
-            img_urls = [u for u in (resolve_public_image_url(img) for img in p_imgs) if u]
+            is_card = is_card_post_context(p.title, p.description, cat.name if cat else None)
+            img_urls = [
+                u
+                for u in (resolve_public_image_url(img, is_card_post=is_card) for img in p_imgs)
+                if u
+            ]
             primary_url = img_urls[0] if img_urls else None
             route_pts = _serialize_route_points(p)
             result.append(
@@ -683,9 +810,12 @@ class PostService:
         radius_meters: float | None = None,
         same_category_only: bool = False,
         include_out_of_radius: bool = False,
+        current_user: User | None = None,
     ) -> dict[str, Any]:
         post = db.query(Post).filter(Post.id == post_id).first()
         if post is None:
+            raise LookupError(f"Post {post_id} not found.")
+        if post.status == PostStatusEnum.closed and not _can_view_closed_post(post, current_user):
             raise LookupError(f"Post {post_id} not found.")
 
         target_type = (
@@ -763,7 +893,17 @@ class PostService:
                 continue
 
             cand_cat = categories_map.get(cand.category_id) if cand.category_id else None
+            cand_is_card = is_card_post_context(
+                cand.title, cand.description, cand_cat.name if cand_cat else None
+            )
             cand_imgs = images_by_post.get(cand.id, [])
+            cand_img_urls = [
+                u
+                for u in (
+                    resolve_public_image_url(img, is_card_post=cand_is_card) for img in cand_imgs
+                )
+                if u
+            ]
             cand_route = _serialize_route_points(cand)
 
             matches.append(
@@ -788,9 +928,7 @@ class PostService:
                         "longitude": float(cand.longitude) if cand.longitude is not None else None,
                         "radius_meters": float(cand.radius_meters or DEFAULT_ROUTE_RADIUS_METERS),
                         "route_points": cand_route,
-                        "primary_image_url": (
-                            resolve_public_image_url(cand_imgs[0]) if cand_imgs else None
-                        ),
+                        "primary_image_url": cand_img_urls[0] if cand_img_urls else None,
                         "event_time": cand.event_time,
                         "created_at": cand.created_at,
                     },
@@ -804,6 +942,15 @@ class PostService:
                 -item["category_score"],
             )
         )
+
+        src_is_card = is_card_post_context(
+            post.title, post.description, src_cat.name if src_cat else None
+        )
+        src_img_urls = [
+            u
+            for u in (resolve_public_image_url(img, is_card_post=src_is_card) for img in src_imgs)
+            if u
+        ]
 
         return {
             "post": {
@@ -819,7 +966,7 @@ class PostService:
                 "longitude": float(post.longitude) if post.longitude is not None else None,
                 "radius_meters": float(post.radius_meters or DEFAULT_ROUTE_RADIUS_METERS),
                 "route_points": src_route_pts,
-                "primary_image_url": resolve_public_image_url(src_imgs[0]) if src_imgs else None,
+                "primary_image_url": src_img_urls[0] if src_img_urls else None,
                 "event_time": post.event_time,
                 "created_at": post.created_at,
             },

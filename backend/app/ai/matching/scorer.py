@@ -826,6 +826,14 @@ def compute_card_ocr_score(
     if lost_card_ocr is None or found_card_ocr is None:
         return neutral
 
+    # Kiểm tra tương thích loại thẻ: không cộng điểm OCR giữa 2 loại thẻ chuyên biệt khác nhau
+    # (VD: CCCD vs thẻ ngân hàng). Loại chung `other_card` hoặc trống vẫn cho phép so khớp.
+    type_a = (_read_ocr_attr(lost_card_ocr, "card_type") or "").strip().lower()
+    type_b = (_read_ocr_attr(found_card_ocr, "card_type") or "").strip().lower()
+    specific_card_types = {"cccd", "student_card", "bank_card", "driver_license"}
+    if type_a in specific_card_types and type_b in specific_card_types and type_a != type_b:
+        return neutral
+
     hash_a = _read_ocr_attr(lost_card_ocr, "card_number_hash")
     hash_b = _read_ocr_attr(found_card_ocr, "card_number_hash")
     last4_a = (_read_ocr_attr(lost_card_ocr, "card_number_last4") or "").strip().upper()
@@ -1034,7 +1042,15 @@ def compute_match_scores(
     )
     gated_total = raw_total * SEMANTIC_MISMATCH_PENALTY if mismatch else raw_total
     ocr_eval = compute_card_ocr_score(lost_card_ocr, found_card_ocr)
-    total_score = apply_card_ocr_adjustment(gated_total, ocr_eval)
+    if mismatch:
+        # Bảo vệ Semantic Gate: khi 2 món đồ khác loại, không cho OCR boost đẩy điểm lên cao
+        total_score = (
+            apply_card_ocr_adjustment(gated_total, ocr_eval)
+            if ocr_eval.get("identity_conflict")
+            else float(gated_total)
+        )
+    else:
+        total_score = apply_card_ocr_adjustment(gated_total, ocr_eval)
 
     return {
         "image_score": float(image_score),

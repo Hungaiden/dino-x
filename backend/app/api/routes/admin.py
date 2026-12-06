@@ -95,12 +95,12 @@ def review_post_report(
 @router.post("/posts/bulk-status", response_model=BulkPostStatusResponse)
 def bulk_update_post_status(
     payload: BulkPostStatusRequest,
-    _admin: User = Depends(dependencies.get_current_admin),
+    admin_user: User = Depends(dependencies.get_current_admin),
     db: Session = Depends(dependencies.get_db),
 ):
     """Cập nhật trạng thái hàng loạt cho nhiều bài đăng đã chọn."""
     return admin_service.bulk_update_post_status(
-        db, post_ids=payload.post_ids, status=payload.status
+        db, post_ids=payload.post_ids, status=payload.status, admin_user=admin_user
     )
 
 

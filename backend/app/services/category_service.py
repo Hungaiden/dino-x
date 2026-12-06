@@ -2,6 +2,7 @@ import uuid
 from typing import Any
 
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.category import Category
@@ -64,7 +65,11 @@ class CategoryService:
 
         cat = Category(name=norm_name, name_vi=name_vi.strip(), icon=icon.strip() if icon else None)
         db.add(cat)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError as err:
+            db.rollback()
+            raise CategoryAlreadyExistsError(f"Danh mục '{norm_name}' đã tồn tại.") from err
         db.refresh(cat)
         return cat
 
@@ -96,7 +101,11 @@ class CategoryService:
         if icon is not None:
             cat.icon = icon.strip() or None
 
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError as err:
+            db.rollback()
+            raise CategoryAlreadyExistsError("Tên danh mục đã tồn tại.") from err
         db.refresh(cat)
         return cat
 

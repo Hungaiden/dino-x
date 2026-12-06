@@ -22,6 +22,14 @@ EMBEDDING_DIM = 512
 _DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[3] / ".cache" / "fastembed"
 
 
+def resolve_fastembed_cache_dir() -> Path:
+    """Ưu tiên biến môi trường FASTEMBED_CACHE_PATH (ví dụ Docker volume), fallback backend/.cache/fastembed."""
+    env_cache = os.environ.get("FASTEMBED_CACHE_PATH", "").strip()
+    if env_cache:
+        return Path(env_cache)
+    return _DEFAULT_CACHE_DIR
+
+
 def l2_normalize(vector, eps: float = 1e-12) -> list[float]:
     """
     Chuẩn hoá L2 một vector: v / ||v||_2 -> độ dài (norm) = 1.
@@ -42,9 +50,13 @@ class ClipEmbedder:
     - Thread-safe: dùng lock để tránh tải model nhiều lần khi có nhiều background task song song.
     """
 
-    def __init__(self, model_name: str = CLIP_MODEL_NAME, cache_dir: Path = _DEFAULT_CACHE_DIR):
+    def __init__(
+        self,
+        model_name: str = CLIP_MODEL_NAME,
+        cache_dir: Path | str | None = None,
+    ):
         self.model_name = model_name
-        self.cache_dir = cache_dir
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else resolve_fastembed_cache_dir()
         self._model = None
         self._load_lock = threading.Lock()
         self._infer_lock = threading.Lock()

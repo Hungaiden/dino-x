@@ -1,5 +1,5 @@
 """
-Script kiểm thử OCR thực tế (Read-Only trên DB) đối với các ảnh thẻ/giấy tờ đang có trong PostgreSQL + MinIO.
+Script kiểm thử OCR thực tế (Read-Only trên DB) đối với các ảnh thẻ/giấy tờ đang có trong PostgreSQL + Supabase Storage.
 Chạy:
     cd backend
     .venv/Scripts/python.exe scripts/test_card_ocr_samples.py --limit 10
@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.ai.ocr.card_parser import is_card_candidate
 from app.ai.ocr.ocr_engine import card_ocr_engine
 from app.core.database import SessionLocal
-from app.infrastructure.storage.minio import minio_storage
+from app.infrastructure.storage.s3 import storage_client
 from app.models.category import Category
 from app.models.detected_object import DetectedObject
 from app.models.post import Post
@@ -23,7 +23,9 @@ from app.models.post_image import PostImage
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Benchmark Card OCR on real card crops in DB/MinIO.")
+    parser = argparse.ArgumentParser(
+        description="Benchmark Card OCR on real card crops in DB/Supabase Storage."
+    )
     parser.add_argument("--limit", type=int, default=8, help="Max number of card objects to test")
     args = parser.parse_args()
 
@@ -50,7 +52,9 @@ def main() -> None:
             )
         ]
 
-        print(f"Found {len(card_rows)} card candidate objects in DB. Testing first {min(args.limit, len(card_rows))}...\n")
+        print(
+            f"Found {len(card_rows)} card candidate objects in DB. Testing first {min(args.limit, len(card_rows))}...\n"
+        )
         tested = 0
         total_ms = 0.0
 
@@ -59,7 +63,7 @@ def main() -> None:
             if not img_url:
                 continue
             try:
-                raw_bytes = minio_storage.get_file_bytes(img_url)
+                raw_bytes = storage_client.get_file_bytes(img_url)
             except Exception as err:
                 print(f"[SKIP] Post '{post.title}' ({obj.id}): cannot download image ({err})")
                 continue
@@ -74,11 +78,15 @@ def main() -> None:
             tested += 1
             total_ms += elapsed_ms
 
-            print(f"=== #{tested} | {elapsed_ms:.0f} ms | Post ({post.post_type.value}): {post.title} ===")
+            print(
+                f"=== #{tested} | {elapsed_ms:.0f} ms | Post ({post.post_type.value}): {post.title} ==="
+            )
             print(f"  Label DINO-X   : {obj.label} (conf={obj.confidence:.2f})")
             print(f"  Card Type      : {parsed.card_type}")
             print(f"  Holder Name    : {parsed.holder_name}  (norm: {parsed.holder_name_norm})")
-            print(f"  Card Number    : {parsed.card_number_masked}  (last4: {parsed.card_number_last4})")
+            print(
+                f"  Card Number    : {parsed.card_number_masked}  (last4: {parsed.card_number_last4})"
+            )
             print(f"  Issuer Org     : {parsed.issuer_org}")
             print(f"  Birth/Expiry   : {parsed.birth_or_expiry}")
             print(f"  OCR Confidence : {parsed.ocr_confidence:.3f}")
@@ -87,7 +95,9 @@ def main() -> None:
             print()
 
         if tested:
-            print(f"Done! Tested {tested} card crops. Avg latency: {total_ms / tested:.0f} ms/card.")
+            print(
+                f"Done! Tested {tested} card crops. Avg latency: {total_ms / tested:.0f} ms/card."
+            )
     finally:
         db.close()
 

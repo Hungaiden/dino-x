@@ -58,6 +58,23 @@ def _resolve_user_from_credentials(
                 headers={"WWW-Authenticate": "Bearer"},
             )
         return None
+
+    token_tv = payload.get("tv")
+    if token_tv is not None:
+        try:
+            token_tv_int = int(token_tv)
+        except (TypeError, ValueError):
+            token_tv_int = -1
+        current_tv = int(getattr(user, "token_version", 1) or 1)
+        if token_tv_int != current_tv:
+            if required:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Phiên đăng nhập đã hết hiệu lực. Vui lòng đăng nhập lại.",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            return None
+
     return user
 
 

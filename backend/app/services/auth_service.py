@@ -1,3 +1,4 @@
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.security import create_access_token, hash_password, verify_password
@@ -36,9 +37,17 @@ class AuthService:
             phone=phone,
             role="user",
         )
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError as err:
+            db.rollback()
+            raise EmailAlreadyRegisteredError("Email đã được đăng ký.") from err
         db.refresh(user)
-        token = create_access_token(subject=str(user.id), role=user.role or "user")
+        token = create_access_token(
+            subject=str(user.id),
+            role=user.role or "user",
+            token_version=int(getattr(user, "token_version", 1) or 1),
+        )
         return user, token
 
     def login(self, db: Session, *, email: str, password: str) -> tuple[User, str]:
@@ -48,7 +57,11 @@ class AuthService:
         if not getattr(user, "is_active", True):
             raise InvalidCredentialsError("Tài khoản đã bị vô hiệu hóa.")
 
-        token = create_access_token(subject=str(user.id), role=user.role or "user")
+        token = create_access_token(
+            subject=str(user.id),
+            role=user.role or "user",
+            token_version=int(getattr(user, "token_version", 1) or 1),
+        )
         return user, token
 
     def update_profile(
@@ -78,6 +91,7 @@ class AuthService:
         if not verify_password(current_password, user.password_hash):
             raise ValueError("Mật khẩu hiện tại không chính xác.")
         user.password_hash = hash_password(new_password)
+        user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
         db.commit()
 
 

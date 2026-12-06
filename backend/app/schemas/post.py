@@ -1,8 +1,9 @@
 from datetime import datetime
 from typing import Any
 
-from pydantic import UUID4, BaseModel, ConfigDict, Field
+from pydantic import UUID4, BaseModel, ConfigDict, Field, field_validator
 
+from app.ai.ocr.card_parser import sanitize_auto_description
 from app.models.enums import PostStatusEnum, PostTypeEnum, ProcessingStatusEnum
 from app.schemas.auth import UserPublicSummary
 from app.schemas.ocr import CardOCRRecordResponse
@@ -25,12 +26,21 @@ class PostLocationUpdateRequest(BaseModel):
 
 
 class PostUpdateRequest(BaseModel):
-    title: str | None = Field(None, min_length=2, max_length=255)
+    title: str | None = Field(None, min_length=3, max_length=255)
     description: str | None = None
     category_id: UUID4 | None = None
     location_name: str | None = None
     address_text: str | None = None
     event_time: datetime | None = None
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _strip_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            return value.strip()
+        return value
 
 
 class PostStatusUpdateRequest(BaseModel):
@@ -65,6 +75,11 @@ class PostDetectedObjectSummary(BaseModel):
     is_primary: bool = False
     has_embedding: bool = False
     created_at: datetime | None = None
+
+    @field_validator("auto_description", mode="after")
+    @classmethod
+    def _sanitize_auto_description(cls, value: str | None) -> str | None:
+        return sanitize_auto_description(value)
 
 
 class PostListItemResponse(BaseModel):

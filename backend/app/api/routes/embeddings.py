@@ -4,14 +4,18 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.api import dependencies
+from app.models.user import User
 from app.services.embedding_service import embedding_service
 
 router = APIRouter()
 
 
 @router.get("/stats")
-def get_embedding_stats(db: Session = Depends(dependencies.get_db)):
-    """Thống kê số vật thể đã có / chưa có image embedding."""
+def get_embedding_stats(
+    _admin: User = Depends(dependencies.get_current_admin),
+    db: Session = Depends(dependencies.get_db),
+):
+    """Thống kê số vật thể đã có / chưa có image embedding (Chỉ Admin)."""
     return embedding_service.get_stats(db)
 
 
@@ -19,9 +23,10 @@ def get_embedding_stats(db: Session = Depends(dependencies.get_db)):
 def generate_embedding(
     object_id: uuid.UUID,
     force_recompute: bool = Query(False, description="Tính lại ngay cả khi đã có embedding"),
+    _admin: User = Depends(dependencies.get_current_admin),
     db: Session = Depends(dependencies.get_db),
 ):
-    """Sinh image embedding (CLIP ViT-B/32, 512 chiều) cho một detected_object."""
+    """Sinh image embedding (CLIP ViT-B/32, 512 chiều) cho một detected_object (Chỉ Admin)."""
     try:
         return embedding_service.embed_by_object_id(db, object_id, force_recompute=force_recompute)
     except LookupError as err:
@@ -35,9 +40,10 @@ def generate_embedding(
 def backfill_embeddings(
     limit: int = Query(50, ge=1, le=500, description="Số vật thể tối đa xử lý trong một lần"),
     force_recompute: bool = Query(False, description="Tính lại cả các vật thể đã có embedding"),
+    _admin: User = Depends(dependencies.get_current_admin),
     db: Session = Depends(dependencies.get_db),
 ):
-    """Sinh embedding cho các detected_objects cũ chưa có vector."""
+    """Sinh embedding cho các detected_objects cũ chưa có vector (Chỉ Admin)."""
     return embedding_service.backfill_missing_embeddings(
         db, limit=limit, force_recompute=force_recompute
     )
@@ -47,9 +53,10 @@ def backfill_embeddings(
 def get_object_embedding(
     object_id: uuid.UUID,
     include_vector: bool = Query(False, description="Trả về toàn bộ vector 512 chiều"),
+    _admin: User = Depends(dependencies.get_current_admin),
     db: Session = Depends(dependencies.get_db),
 ):
-    """Xem embedding của một detected_object."""
+    """Xem embedding của một detected_object (Chỉ Admin)."""
     try:
         return embedding_service.get_object_embedding(db, object_id, include_vector=include_vector)
     except LookupError as err:

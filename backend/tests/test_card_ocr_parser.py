@@ -141,11 +141,13 @@ def test_parse_bank_card_enforces_pci_masking_and_extracts_bank_and_holder():
     assert info.card_number_masked == "9704 **** **** 5678"
     assert info.card_number_last4 == "5678"
     assert info.card_number_hash == hash_card_number("9704366812345678", "bank_card")
-    assert info.birth_or_expiry == "08/28"
-    # Tuyệt đối không lộ 16 số hay 8 số giữa trong raw_ocr_text
+    # Bảo mật PII: không trả hạn thẻ ngân hàng công khai & chỉ giữ 4 số cuối trong raw_ocr_text
+    assert info.birth_or_expiry is None
+    assert "08/28" not in info.raw_ocr_text
+    assert "08/28" not in info.auto_description
     assert "3668 1234" not in info.raw_ocr_text
     assert "9704366812345678" not in info.raw_ocr_text
-    assert "9704 **** **** 5678" in info.raw_ocr_text
+    assert "**** **** **** 5678" in info.raw_ocr_text
 
 
 def test_extract_card_info_from_lost_post_text_without_card_image():

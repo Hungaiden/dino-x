@@ -427,18 +427,18 @@ def restore_database(
 
 def create_s3_client(workers: int = 12) -> Any:
     """Create a boto3 S3 client configured from backend/.env settings."""
-    protocol = "https" if settings.MINIO_SECURE else "http"
-    endpoint_url = f"{protocol}://{settings.MINIO_ENDPOINT}"
+    protocol = "https" if settings.resolved_storage_secure else "http"
+    endpoint_url = f"{protocol}://{settings.resolved_storage_endpoint}"
     return boto3.client(
         "s3",
         endpoint_url=endpoint_url,
-        aws_access_key_id=settings.MINIO_ACCESS_KEY,
-        aws_secret_access_key=settings.MINIO_SECRET_KEY,
+        aws_access_key_id=settings.resolved_storage_access_key,
+        aws_secret_access_key=settings.resolved_storage_secret_key,
         config=Config(
             signature_version="s3v4",
             max_pool_connections=max(workers + 4, 16),
         ),
-        region_name=getattr(settings, "MINIO_REGION", "ap-southeast-1"),
+        region_name=settings.resolved_storage_region,
     )
 
 
@@ -736,9 +736,9 @@ def cmd_backup(args: argparse.Namespace) -> int:
             s3_client = create_s3_client(workers=args.workers)
             manifest = sync_storage_bucket(
                 s3_client=s3_client,
-                bucket_name=settings.MINIO_BUCKET,
+                bucket_name=settings.resolved_storage_bucket,
                 storage_root=backup_root / "storage",
-                endpoint=settings.MINIO_ENDPOINT,
+                endpoint=settings.resolved_storage_endpoint,
                 workers=args.workers,
             )
             manifest_path = snapshot_dir / "storage_manifest.json"
@@ -866,7 +866,9 @@ def cmd_restore(args: argparse.Namespace) -> int:
         if db_info:
             print(f"   Target DB: {db_info.host}:{db_info.port}/{db_info.dbname}")
         if restore_storage:
-            print(f"   Storage  : {settings.MINIO_BUCKET} ({settings.MINIO_ENDPOINT})")
+            print(
+                f"   Storage  : {settings.resolved_storage_bucket} ({settings.resolved_storage_endpoint})"
+            )
         print("=" * 72)
         confirm = input("Nhập chính xác 'RESTORE' để tiếp tục: ").strip()
         if confirm != "RESTORE":
@@ -888,7 +890,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
         s3_client = create_s3_client(workers=args.workers)
         stats = restore_storage_from_manifest(
             s3_client=s3_client,
-            bucket_name=settings.MINIO_BUCKET,
+            bucket_name=settings.resolved_storage_bucket,
             storage_root=backup_root / "storage",
             manifest=manifest,
             overwrite=args.overwrite_storage,

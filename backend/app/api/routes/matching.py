@@ -36,9 +36,10 @@ def evaluate_matching_ground_truths(
         "full_model",
         description="Tổ hợp tín hiệu ghép cặp Nhóm B (img_only | img_cat | img_loc | img_time | img_cat_loc | img_cat_time | img_loc_time | full_model)",
     ),
+    _admin: User = Depends(dependencies.get_current_admin),
     db: Session = Depends(dependencies.get_db),
 ):
-    """Đánh giá định lượng 5 thuật toán ghép đa ảnh (Nhóm A) × 8 tổ hợp tín hiệu (Nhóm B) trên bảng ground_truths."""
+    """Đánh giá định lượng 5 thuật toán ghép đa ảnh (Nhóm A) × 8 tổ hợp tín hiệu (Nhóm B) trên bảng ground_truths (Chỉ Admin)."""
     try:
         return evaluation_service.evaluate_ground_truths(
             db, active_algorithm=algorithm, active_combo=combo
@@ -50,8 +51,11 @@ def evaluate_matching_ground_truths(
 
 
 @router.get("/stats", response_model=MatchStatsResponse)
-def get_matching_stats(db: Session = Depends(dependencies.get_db)):
-    """Thống kê tổng số kết quả matching theo trạng thái."""
+def get_matching_stats(
+    _admin: User = Depends(dependencies.get_current_admin),
+    db: Session = Depends(dependencies.get_db),
+):
+    """Thống kê tổng số kết quả matching theo trạng thái (Chỉ Admin)."""
     return matching_service.get_stats(db)
 
 
@@ -113,9 +117,10 @@ def backfill_matching(
         DEFAULT_PRODUCTION_ALGORITHM,
         description="Thuật toán ghép đa ảnh Nhóm A (mặc định: greedy_bipartite)",
     ),
+    _admin: User = Depends(dependencies.get_current_admin),
     db: Session = Depends(dependencies.get_db),
 ):
-    """Chạy matching hàng loạt bằng Full Model (greedy_bipartite + 55/25/12/8 + Semantic Gate + Card OCR)."""
+    """Chạy matching hàng loạt bằng Full Model (Chỉ Admin)."""
     return matching_service.backfill_matches(
         db, limit_posts=limit_posts, top_k=top_k, min_score=min_score, algorithm=algorithm
     )
@@ -135,7 +140,7 @@ def get_matches_for_post(
         DEFAULT_PRODUCTION_ALGORITHM,
         description="Thuật toán ghép đa ảnh Nhóm A để xếp hạng & hiển thị",
     ),
-    current_user: User | None = Depends(dependencies.get_optional_current_user),
+    current_user: User = Depends(dependencies.get_current_user),
     db: Session = Depends(dependencies.get_db),
 ):
     """Lấy danh sách gợi ý ghép cặp đầy đủ breakdown điểm; thông tin liên hệ chỉ mở khi cả 2 bên đã xác nhận."""
