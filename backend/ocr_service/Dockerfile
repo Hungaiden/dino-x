@@ -40,7 +40,7 @@ ENV OCR_DEVICE=cpu
 
 EXPOSE 8002
 
-HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8002/health || exit 1
 
 CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8002"]

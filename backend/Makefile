@@ -1,17 +1,26 @@
-.PHONY: install dev up down up-full down-full migrate test lint clean setup-gdino run-gdino run-ocr run-worker backup backup-db backup-storage backup-list backup-verify restore restore-dry-run
+.PHONY: install dev up down up-full down-full migrate test lint format clean setup-gdino run-gdino run-ocr run-worker backup backup-db backup-storage backup-list backup-verify restore restore-dry-run
 
-# Các biến môi trường cơ bản
-PYTHON_BIN = .venv/bin/python
-UVICORN_BIN = .venv/bin/uvicorn
-ALEMBIC_BIN = .venv/bin/alembic
-RUFF_BIN = .venv/bin/ruff
-PYTEST_BIN = .venv/bin/pytest
-GDINO_UVICORN_BIN = .venv-gdino/bin/uvicorn
+# Tu dong nhan dien duong dan venv tren Windows vs POSIX
+ifeq ($(OS),Windows_NT)
+	VENV_BIN_DIR = .venv/Scripts
+	GDINO_BIN_DIR = .venv-gdino/Scripts
+	EXE = .exe
+else
+	VENV_BIN_DIR = .venv/bin
+	GDINO_BIN_DIR = .venv-gdino/bin
+	EXE =
+endif
+
+PYTHON_BIN = $(VENV_BIN_DIR)/python$(EXE)
+UVICORN_BIN = $(VENV_BIN_DIR)/uvicorn$(EXE)
+ALEMBIC_BIN = $(VENV_BIN_DIR)/alembic$(EXE)
+RUFF_BIN = $(VENV_BIN_DIR)/ruff$(EXE)
+PYTEST_BIN = $(VENV_BIN_DIR)/pytest$(EXE)
+GDINO_UVICORN_BIN = $(GDINO_BIN_DIR)/uvicorn$(EXE)
 
 install:
 	@echo "Installing dependencies using uv..."
-	uv venv
-	uv pip install -e .[dev]
+	uv sync
 
 setup-gdino:
 	@echo "Setting up Grounding DINO MMDetection environment (.venv-gdino)..."
@@ -58,14 +67,17 @@ test:
 	$(PYTEST_BIN) tests/
 
 lint:
-	@echo "Running linter..."
-	$(RUFF_BIN) check app/
-	$(RUFF_BIN) format app/
+	@echo "Running linter and format check (check-only)..."
+	$(RUFF_BIN) check app/ tests/
+	$(RUFF_BIN) format --check app/
+
+format:
+	@echo "Auto-formatting Python sources..."
+	$(RUFF_BIN) format app/ tests/
 
 clean:
 	@echo "Cleaning up __pycache__ and .ruff_cache..."
-	find . -type d -name "__pycache__" -exec rm -rf {} +
-	rm -rf .ruff_cache
+	$(PYTHON_BIN) -c "import pathlib, shutil; [shutil.rmtree(p, ignore_errors=True) for p in pathlib.Path('.').rglob('__pycache__')]; shutil.rmtree('.ruff_cache', ignore_errors=True)"
 
 SNAPSHOT ?= latest
 
@@ -82,13 +94,17 @@ backup-storage:
 	$(PYTHON_BIN) scripts/supabase_backup.py backup --storage-only
 
 backup-list:
+	@echo "Listing Supabase backups..."
 	$(PYTHON_BIN) scripts/supabase_backup.py list
 
 backup-verify:
+	@echo "Verifying Supabase backup snapshot $(SNAPSHOT)..."
 	$(PYTHON_BIN) scripts/supabase_backup.py verify --snapshot $(SNAPSHOT)
 
 restore-dry-run:
+	@echo "Running Supabase restore dry-run for snapshot $(SNAPSHOT)..."
 	$(PYTHON_BIN) scripts/supabase_backup.py restore --snapshot $(SNAPSHOT) --dry-run
 
 restore:
+	@echo "Restoring Supabase from snapshot $(SNAPSHOT)..."
 	$(PYTHON_BIN) scripts/supabase_backup.py restore --snapshot $(SNAPSHOT)

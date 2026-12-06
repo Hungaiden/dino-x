@@ -95,7 +95,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    image: timlai-backend:latest
+    image: timlai-worker:latest
     container_name: timlai_worker
     command: ["python", "-m", "app.infrastructure.queue.worker"]
     env_file:
@@ -112,10 +112,16 @@ services:
     volumes:
       - backend_ai_cache:/app/.cache
     healthcheck:
-      test: ["CMD", "python", "-c", "import os; from redis import Redis; Redis.from_url(os.environ['REDIS_URL']).ping()"]
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, sys; from redis import Redis; from rq import Worker; conn = Redis.from_url(os.environ['REDIS_URL']); sys.exit(0 if len(Worker.all(connection=conn)) > 0 else 1)",
+        ]
       interval: 30s
       timeout: 10s
-      start_period: 15s
+      start_period: 30s
       retries: 3
     depends_on:
       redis:
