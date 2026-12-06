@@ -1,17 +1,17 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AUTH_TOKEN_KEY,
+  AUTH_UNAUTHORIZED_EVENT,
   getCurrentUser,
   loginUser,
   registerUser,
   updateProfile as updateProfileApi,
 } from '../api/client';
-
-const AuthContext = createContext(null);
+import { AuthContext } from './useAuth';
 
 export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => Boolean(localStorage.getItem(AUTH_TOKEN_KEY)));
 
   const refreshMe = useCallback(async () => {
     const token = localStorage.getItem(AUTH_TOKEN_KEY);
@@ -34,7 +34,47 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   useEffect(() => {
-    refreshMe();
+    let active = true;
+    const token = localStorage.getItem(AUTH_TOKEN_KEY);
+    if (!token) return undefined;
+
+    getCurrentUser()
+      .then((me) => {
+        if (active) setUser(me);
+      })
+      .catch(() => {
+        localStorage.removeItem(AUTH_TOKEN_KEY);
+        if (active) setUser(null);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleUnauthorized = () => {
+      setUser(null);
+      setLoading(false);
+    };
+    const handleStorageChange = (event) => {
+      if (event.key !== AUTH_TOKEN_KEY) return;
+      if (!event.newValue) {
+        setUser(null);
+        setLoading(false);
+      } else {
+        refreshMe();
+      }
+    };
+    window.addEventListener(AUTH_UNAUTHORIZED_EVENT, handleUnauthorized);
+    window.addEventListener('storage', handleStorageChange);
+    return () => {
+      window.removeEventListener(AUTH_UNAUTHORIZED_EVENT, handleUnauthorized);
+      window.removeEventListener('storage', handleStorageChange);
+    };
   }, [refreshMe]);
 
   const login = useCallback(async (email, password) => {
@@ -79,12 +119,4 @@ export const AuthProvider = ({ children }) => {
       {children}
     </AuthContext.Provider>
   );
-};
-
-export const useAuth = () => {
-  const ctx = useContext(AuthContext);
-  if (!ctx) {
-    throw new Error('useAuth must be used inside AuthProvider');
-  }
-  return ctx;
 };

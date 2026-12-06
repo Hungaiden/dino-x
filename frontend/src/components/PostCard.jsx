@@ -2,6 +2,7 @@ import React from 'react';
 import { Link } from 'react-router-dom';
 import { Camera, CheckCircle2, Clock, CreditCard, MapPin, Route } from 'lucide-react';
 import { formatRelativeTime } from '../utils/formatters';
+import SafeImage from './SafeImage';
 
 const PostCard = ({ post }) => {
   const isLost = post.post_type === 'lost';
@@ -16,18 +17,13 @@ const PostCard = ({ post }) => {
     >
       {/* Thumbnail */}
       <div className="relative aspect-[4/3] bg-slate-100 overflow-hidden">
-        {post.primary_image_url ? (
-          <img
-            src={post.primary_image_url}
-            alt={post.title}
-            loading="lazy"
-            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-          />
-        ) : (
-          <div className="w-full h-full flex items-center justify-center text-slate-400 text-xs font-medium">
-            Không có ảnh
-          </div>
-        )}
+        <SafeImage
+          src={post.primary_image_url}
+          alt={post.title}
+          loading="lazy"
+          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+          fallbackText={post.primary_image_url ? 'Không thể tải ảnh' : 'Không có ảnh'}
+        />
 
         {/* Top-left Type Pill */}
         <div className="absolute top-3 left-3 flex items-center gap-1.5">

@@ -1,24 +1,32 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  AlertTriangle,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   CreditCard,
   Download,
+  ExternalLink,
   EyeOff,
   Loader2,
+  RefreshCw,
   Search,
   ShieldAlert,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   bulkUpdatePostStatus,
   deletePost,
   downloadAdminPostsCsv,
+  extractApiErrorMessage,
   getAdminReports,
   getCategories,
   listPosts,
   reviewAdminReport,
 } from '../../api/client';
+import SafeImage from '../../components/SafeImage';
 import {
   CARD_TYPE_LABELS,
   POST_STATUS_LABELS,
@@ -27,21 +35,39 @@ import {
   formatShortCode,
 } from '../../utils/formatters';
 
+const PAGE_SIZE = 25;
+
 const AdminPostsReportsPage = () => {
   const [tab, setTab] = useState('reports'); // 'reports' | 'active' | 'closed' | 'resolved'
   const [categories, setCategories] = useState([]);
   const [postType, setPostType] = useState('');
   const [categoryId, setCategoryId] = useState('');
-  const [search, setSearch] = useState('');
+  const [searchInput, setSearchInput] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [page, setPage] = useState(0);
+  const [reloadTick, setReloadTick] = useState(0);
 
   const [reports, setReports] = useState([]);
+  const [reportsTotal, setReportsTotal] = useState(0);
   const [pendingReportsCount, setPendingReportsCount] = useState(0);
   const [selectedReport, setSelectedReport] = useState(null);
 
   const [posts, setPosts] = useState([]);
+  const [postsTotal, setPostsTotal] = useState(0);
   const [selectedPostIds, setSelectedPostIds] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const [loadedKey, setLoadedKey] = useState('');
+  const [loadError, setLoadError] = useState('');
   const [notice, setNotice] = useState('');
+  const [exporting, setExporting] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(searchInput.trim());
+      setPage(0);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
 
   useEffect(() => {
     getCategories()
@@ -49,41 +75,65 @@ const AdminPostsReportsPage = () => {
       .catch(() => setCategories([]));
   }, []);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const repRes = await getAdminReports({
-        post_type: postType || undefined,
-        category_id: categoryId || undefined,
-        search: search.trim() || undefined,
-        limit: 50,
-      });
-      setReports(repRes.items || []);
-      setPendingReportsCount(repRes.pending_count || 0);
-
-      if (tab !== 'reports') {
-        const postRes = await listPosts({
-          status: tab,
-          post_type: postType || undefined,
-          category_id: categoryId || undefined,
-          search: search.trim() || undefined,
-          limit: 50,
-        });
-        setPosts(postRes.items || []);
-      }
-    } catch {
-      setReports([]);
-      setPosts([]);
-    } finally {
-      setLoading(false);
-    }
-  }, [tab, postType, categoryId, search]);
+  const requestKey = `${tab}|${postType}|${categoryId}|${debouncedSearch}|${page}|${reloadTick}`;
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    let cancelled = false;
+    const params = {
+      post_type: postType || undefined,
+      category_id: categoryId || undefined,
+      search: debouncedSearch || undefined,
+      skip: page * PAGE_SIZE,
+      limit: PAGE_SIZE,
+    };
+
+    const fetcher =
+      tab === 'reports'
+        ? getAdminReports(params).then((repRes) => {
+            if (cancelled) return;
+            setReports(repRes.items || []);
+            setReportsTotal(Number(repRes.total ?? (repRes.items || []).length));
+            setPendingReportsCount(Number(repRes.pending_count ?? 0));
+          })
+        : listPosts({ ...params, status: tab }).then((postRes) => {
+            if (cancelled) return;
+            setPosts(postRes.items || []);
+            setPostsTotal(Number(postRes.total ?? (postRes.items || []).length));
+          });
+
+    fetcher
+      .then(() => {
+        if (cancelled) return;
+        setLoadError('');
+        setLoadedKey(requestKey);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setLoadError(extractApiErrorMessage(err, 'Không thể tải dữ liệu quản trị.'));
+        setLoadedKey(requestKey);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, postType, categoryId, debouncedSearch, page, requestKey]);
+
+  const loading = loadedKey !== requestKey;
+  const triggerReload = () => setReloadTick((t) => t + 1);
+
+  const handleExportCsv = async () => {
+    setExporting(true);
+    try {
+      await downloadAdminPostsCsv();
+    } catch (err) {
+      setNotice(extractApiErrorMessage(err, 'Không thể xuất báo cáo CSV. Vui lòng thử lại.'));
+    } finally {
+      setExporting(false);
+    }
+  };
 
   const handleReviewReport = async (reportId, action) => {
+    setActionBusy(true);
     try {
       await reviewAdminReport(reportId, action);
       setNotice(
@@ -92,32 +142,50 @@ const AdminPostsReportsPage = () => {
           : 'Đã đánh dấu báo cáo là an toàn.'
       );
       setSelectedReport(null);
-      await loadData();
+      triggerReload();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Lỗi khi duyệt báo cáo.');
+      setNotice(extractApiErrorMessage(err, 'Lỗi khi duyệt báo cáo.'));
+    } finally {
+      setActionBusy(false);
     }
   };
 
   const handleBulkStatus = async (status) => {
     if (selectedPostIds.length === 0) return;
+    if (
+      !window.confirm(
+        `Chuyển ${selectedPostIds.length} bài đăng đã chọn sang trạng thái "${POST_STATUS_LABELS[status]}"?`
+      )
+    ) {
+      return;
+    }
+    setActionBusy(true);
     try {
       const res = await bulkUpdatePostStatus(selectedPostIds, status);
-      setNotice(`Đã cập nhật ${res.updated_count} bài đăng sang trạng thái ${POST_STATUS_LABELS[status]}.`);
+      setNotice(
+        `Đã cập nhật ${res.updated_count} bài đăng sang trạng thái ${POST_STATUS_LABELS[status]}.`
+      );
       setSelectedPostIds([]);
-      await loadData();
+      triggerReload();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể cập nhật hàng loạt.');
+      setNotice(extractApiErrorMessage(err, 'Không thể cập nhật hàng loạt.'));
+    } finally {
+      setActionBusy(false);
     }
   };
 
   const handleDeletePost = async (postId) => {
     if (!window.confirm('Xóa vĩnh viễn bài đăng này khỏi hệ thống?')) return;
+    setActionBusy(true);
     try {
       await deletePost(postId);
       setNotice('Đã xóa bài đăng.');
-      await loadData();
+      setSelectedPostIds((prev) => prev.filter((id) => id !== postId));
+      triggerReload();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể xóa bài đăng.');
+      setNotice(extractApiErrorMessage(err, 'Không thể xóa bài đăng.'));
+    } finally {
+      setActionBusy(false);
     }
   };
 
@@ -127,9 +195,22 @@ const AdminPostsReportsPage = () => {
     );
   };
 
+  const allCurrentSelected =
+    posts.length > 0 && posts.every((p) => selectedPostIds.includes(p.id));
+
+  const toggleSelectAllPosts = () => {
+    if (allCurrentSelected) {
+      setSelectedPostIds([]);
+    } else {
+      setSelectedPostIds(posts.map((p) => p.id));
+    }
+  };
+
+  const activeTotal = tab === 'reports' ? reportsTotal : postsTotal;
+  const totalPages = Math.max(1, Math.ceil(activeTotal / PAGE_SIZE));
+
   return (
     <div className="space-y-5">
-      {/* Header matching Figma 1:2756 */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-extrabold text-[#0d1c2e]">Quản lý bài đăng &amp; báo cáo</h1>
@@ -139,16 +220,35 @@ const AdminPostsReportsPage = () => {
         </div>
         <button
           type="button"
-          onClick={downloadAdminPostsCsv}
-          className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#0f766e] text-white text-xs font-bold cursor-pointer"
+          disabled={exporting}
+          onClick={handleExportCsv}
+          className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#0f766e] hover:bg-[#005c55] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
         >
-          <Download size={14} /> Xuất danh sách CSV
+          <Download size={14} /> {exporting ? 'Đang xuất...' : 'Xuất danh sách CSV'}
         </button>
       </div>
 
       {notice && (
-        <div className="px-4 py-3 rounded-2xl bg-[#f0fdfa] border border-[#99f6e4] text-xs font-bold text-[#0f766e]">
-          {notice}
+        <div className="px-4 py-3 rounded-2xl bg-[#f0fdfa] border border-[#99f6e4] text-xs font-bold text-[#0f766e] flex items-center justify-between gap-3">
+          <span>{notice}</span>
+          <button type="button" onClick={() => setNotice('')} className="cursor-pointer">
+            <X size={15} />
+          </button>
+        </div>
+      )}
+
+      {loadError && (
+        <div className="px-4 py-3 rounded-2xl bg-red-50 border border-red-200 text-xs font-bold text-[#dc2626] flex flex-wrap items-center justify-between gap-3">
+          <span className="inline-flex items-center gap-1.5">
+            <AlertTriangle size={15} /> {loadError}
+          </span>
+          <button
+            type="button"
+            onClick={triggerReload}
+            className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-white border border-red-200 cursor-pointer"
+          >
+            <RefreshCw size={12} /> Thử lại
+          </button>
         </div>
       )}
 
@@ -166,7 +266,9 @@ const AdminPostsReportsPage = () => {
               type="button"
               onClick={() => {
                 setTab(t.id);
+                setPage(0);
                 setSelectedPostIds([]);
+                setSelectedReport(null);
               }}
               className={`px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer ${
                 tab === t.id
@@ -184,15 +286,18 @@ const AdminPostsReportsPage = () => {
             <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-[#64748b]" />
             <input
               type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
               placeholder="Tìm theo tiêu đề, địa chỉ, nội dung báo cáo..."
               className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-xs"
             />
           </div>
           <select
             value={postType}
-            onChange={(e) => setPostType(e.target.value)}
+            onChange={(e) => {
+              setPostType(e.target.value);
+              setPage(0);
+            }}
             className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold bg-white"
           >
             <option value="">Loại tin: Tất cả</option>
@@ -201,7 +306,10 @@ const AdminPostsReportsPage = () => {
           </select>
           <select
             value={categoryId}
-            onChange={(e) => setCategoryId(e.target.value)}
+            onChange={(e) => {
+              setCategoryId(e.target.value);
+              setPage(0);
+            }}
             className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold bg-white"
           >
             <option value="">Danh mục: Tất cả</option>
@@ -218,15 +326,17 @@ const AdminPostsReportsPage = () => {
             <span className="font-bold text-[#0d1c2e]">Đã chọn {selectedPostIds.length} bài:</span>
             <button
               type="button"
+              disabled={actionBusy}
               onClick={() => handleBulkStatus('closed')}
-              className="px-3 py-1.5 rounded-lg bg-[#dc2626] text-white font-bold cursor-pointer"
+              className="px-3 py-1.5 rounded-lg bg-[#dc2626] disabled:opacity-50 text-white font-bold cursor-pointer"
             >
               Ẩn đã chọn
             </button>
             <button
               type="button"
+              disabled={actionBusy}
               onClick={() => handleBulkStatus('active')}
-              className="px-3 py-1.5 rounded-lg bg-[#0f766e] text-white font-bold cursor-pointer"
+              className="px-3 py-1.5 rounded-lg bg-[#0f766e] disabled:opacity-50 text-white font-bold cursor-pointer"
             >
               Đánh dấu an toàn / Mở lại
             </button>
@@ -243,7 +353,7 @@ const AdminPostsReportsPage = () => {
           <div className="lg:col-span-7 bg-white rounded-3xl border border-slate-200 overflow-hidden">
             {reports.length === 0 ? (
               <div className="p-10 text-center text-sm text-[#64748b]">
-                Chưa có báo cáo vi phạm nào.
+                Không có báo cáo vi phạm nào phù hợp.
               </div>
             ) : (
               <div className="divide-y divide-slate-100">
@@ -301,7 +411,7 @@ const AdminPostsReportsPage = () => {
               </div>
             ) : (
               <>
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <h2 className="text-base font-extrabold text-[#0d1c2e] flex items-center gap-1.5">
                     <ShieldAlert size={17} className="text-[#dc2626]" />
                     Chi tiết vi phạm {formatShortCode(selectedReport.post?.id)}
@@ -310,6 +420,20 @@ const AdminPostsReportsPage = () => {
                     {formatRelativeTime(selectedReport.created_at)}
                   </span>
                 </div>
+
+                {selectedReport.post?.id && (
+                  <div className="flex items-center justify-between gap-2 p-3 rounded-2xl bg-slate-50 border border-slate-200 text-xs">
+                    <span className="font-bold text-[#0d1c2e] line-clamp-1">
+                      {selectedReport.post.title}
+                    </span>
+                    <Link
+                      to={`/posts/${selectedReport.post.id}`}
+                      className="inline-flex items-center gap-1 font-bold text-[#0f766e] hover:underline shrink-0"
+                    >
+                      Xem bài <ExternalLink size={12} />
+                    </Link>
+                  </div>
+                )}
 
                 <div className="p-3.5 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-950 space-y-1">
                   <div className="font-extrabold">
@@ -332,35 +456,56 @@ const AdminPostsReportsPage = () => {
                   </div>
                 )}
 
-                {selectedReport.post?.image_urls?.length > 0 && (
+                {(selectedReport.post?.raw_image_urls?.length > 0 ||
+                  selectedReport.post?.image_urls?.length > 0) && (
                   <div className="grid grid-cols-3 gap-2">
-                    {selectedReport.post.image_urls.slice(0, 3).map((url) => (
-                      <img
-                        key={url}
-                        src={url}
-                        alt=""
-                        className="aspect-square rounded-xl object-cover border border-slate-200"
-                      />
-                    ))}
+                    {(selectedReport.post.raw_image_urls?.length > 0
+                      ? selectedReport.post.raw_image_urls
+                      : selectedReport.post.image_urls
+                    )
+                      .slice(0, 3)
+                      .map((url) => (
+                        <div
+                          key={url}
+                          className="aspect-square rounded-xl overflow-hidden border border-slate-200"
+                        >
+                          <SafeImage
+                            src={url}
+                            alt="Ảnh kiểm duyệt"
+                            className="w-full h-full object-cover"
+                            fallbackText=""
+                          />
+                        </div>
+                      ))}
                   </div>
                 )}
 
-                <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-100">
-                  <button
-                    type="button"
-                    onClick={() => handleReviewReport(selectedReport.id, 'hide_post')}
-                    className="flex-1 py-2.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <EyeOff size={14} /> Ẩn bài ngay
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleReviewReport(selectedReport.id, 'dismiss')}
-                    className="flex-1 py-2.5 rounded-xl bg-[#f0fdfa] border border-[#99f6e4] text-[#0f766e] text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <CheckCircle2 size={14} /> Đánh dấu an toàn
-                  </button>
-                </div>
+                {selectedReport.status === 'pending' ? (
+                  <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-100">
+                    <button
+                      type="button"
+                      disabled={actionBusy}
+                      onClick={() => handleReviewReport(selectedReport.id, 'hide_post')}
+                      className="flex-1 py-2.5 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <EyeOff size={14} /> Ẩn bài ngay
+                    </button>
+                    <button
+                      type="button"
+                      disabled={actionBusy}
+                      onClick={() => handleReviewReport(selectedReport.id, 'dismiss')}
+                      className="flex-1 py-2.5 rounded-xl bg-[#f0fdfa] border border-[#99f6e4] disabled:opacity-50 text-[#0f766e] text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <CheckCircle2 size={14} /> Đánh dấu an toàn
+                    </button>
+                  </div>
+                ) : (
+                  <div className="pt-2 border-t border-slate-100 text-xs font-bold text-[#64748b] flex items-center gap-1.5">
+                    <CheckCircle2 size={14} className="text-[#0f766e]" />
+                    Báo cáo này đã được xử lý (
+                    {selectedReport.status === 'resolved_hidden' ? 'Đã ẩn bài' : 'Đã bỏ qua'}).
+                  </div>
+                )}
               </>
             )}
           </div>
@@ -368,67 +513,108 @@ const AdminPostsReportsPage = () => {
       ) : (
         /* Posts Management Table */
         <div className="bg-white rounded-3xl border border-slate-200 overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead>
-              <tr className="border-b border-slate-200 text-[#64748b] uppercase text-[11px]">
-                <th className="p-3.5 w-10">Chọn</th>
-                <th className="p-3.5">Bài đăng</th>
-                <th className="p-3.5">Loại</th>
-                <th className="p-3.5">Danh mục</th>
-                <th className="p-3.5">Trạng thái</th>
-                <th className="p-3.5 text-right">Thao tác</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {posts.map((p) => (
-                <tr key={p.id} className="hover:bg-slate-50">
-                  <td className="p-3.5">
+          {posts.length === 0 ? (
+            <div className="p-10 text-center text-sm text-[#64748b]">
+              Không có bài đăng nào trong mục này.
+            </div>
+          ) : (
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 text-[#64748b] uppercase text-[11px]">
+                  <th className="p-3.5 w-10">
                     <input
                       type="checkbox"
-                      checked={selectedPostIds.includes(p.id)}
-                      onChange={() => toggleSelectPost(p.id)}
+                      aria-label="Chọn tất cả bài đăng trong trang"
+                      checked={allCurrentSelected}
+                      onChange={toggleSelectAllPosts}
                     />
-                  </td>
-                  <td className="p-3.5">
-                    <Link
-                      to={`/posts/${p.id}`}
-                      className="font-bold text-[#0d1c2e] hover:text-[#0f766e] line-clamp-1"
-                    >
-                      {p.title}
-                    </Link>
-                    <div className="text-[11px] text-[#64748b]">
-                      {formatShortCode(p.id)} • {p.location_name || 'Chưa có địa điểm'}
-                    </div>
-                  </td>
-                  <td className="p-3.5">
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase text-white ${
-                        p.post_type === 'lost' ? 'bg-[#dc2626]' : 'bg-[#0f766e]'
-                      }`}
-                    >
-                      {p.post_type === 'lost' ? 'Báo mất' : 'Nhặt được'}
-                    </span>
-                  </td>
-                  <td className="p-3.5 text-[#3e4947]">
-                    {p.category?.name_vi || p.category?.name || 'Khác'}
-                  </td>
-                  <td className="p-3.5 font-semibold text-[#475569]">
-                    {POST_STATUS_LABELS[p.status]}
-                  </td>
-                  <td className="p-3.5 text-right">
-                    <button
-                      type="button"
-                      onClick={() => handleDeletePost(p.id)}
-                      className="p-1.5 rounded-lg text-[#64748b] hover:text-[#dc2626] hover:bg-red-50 cursor-pointer"
-                      title="Xóa bài"
-                    >
-                      <Trash2 size={15} />
-                    </button>
-                  </td>
+                  </th>
+                  <th className="p-3.5">Bài đăng</th>
+                  <th className="p-3.5">Loại</th>
+                  <th className="p-3.5">Danh mục</th>
+                  <th className="p-3.5">Trạng thái</th>
+                  <th className="p-3.5 text-right">Thao tác</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {posts.map((p) => (
+                  <tr key={p.id} className="hover:bg-slate-50">
+                    <td className="p-3.5">
+                      <input
+                        type="checkbox"
+                        aria-label={`Chọn bài ${p.title}`}
+                        checked={selectedPostIds.includes(p.id)}
+                        onChange={() => toggleSelectPost(p.id)}
+                      />
+                    </td>
+                    <td className="p-3.5">
+                      <Link
+                        to={`/posts/${p.id}`}
+                        className="font-bold text-[#0d1c2e] hover:text-[#0f766e] line-clamp-1"
+                      >
+                        {p.title}
+                      </Link>
+                      <div className="text-[11px] text-[#64748b]">
+                        {formatShortCode(p.id)} • {p.location_name || 'Chưa có địa điểm'}
+                      </div>
+                    </td>
+                    <td className="p-3.5">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase text-white ${
+                          p.post_type === 'lost' ? 'bg-[#dc2626]' : 'bg-[#0f766e]'
+                        }`}
+                      >
+                        {p.post_type === 'lost' ? 'Báo mất' : 'Nhặt được'}
+                      </span>
+                    </td>
+                    <td className="p-3.5 text-[#3e4947]">
+                      {p.category?.name_vi || p.category?.name || 'Khác'}
+                    </td>
+                    <td className="p-3.5 font-semibold text-[#475569]">
+                      {POST_STATUS_LABELS[p.status]}
+                    </td>
+                    <td className="p-3.5 text-right">
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => handleDeletePost(p.id)}
+                        className="p-1.5 rounded-lg text-[#64748b] hover:text-[#dc2626] hover:bg-red-50 disabled:opacity-50 cursor-pointer"
+                        title="Xóa bài"
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+
+      {totalPages > 1 && (
+        <div className="flex items-center justify-between pt-1">
+          <span className="text-xs text-[#64748b]">
+            Trang {page + 1} / {totalPages} ({activeTotal} mục)
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={page === 0 || loading}
+              onClick={() => setPage((p) => Math.max(0, p - 1))}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-bold text-[#3e4947] disabled:opacity-40 cursor-pointer"
+            >
+              <ChevronLeft size={14} /> Trước
+            </button>
+            <button
+              type="button"
+              disabled={page + 1 >= totalPages || loading}
+              onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-bold text-[#3e4947] disabled:opacity-40 cursor-pointer"
+            >
+              Sau <ChevronRight size={14} />
+            </button>
+          </div>
         </div>
       )}
     </div>

@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   ArrowLeft,
   BellRing,
@@ -14,11 +14,21 @@ import {
   Sparkles,
   User as UserIcon,
 } from 'lucide-react';
-import { useAuth } from '../context/AuthContext';
+import { extractApiErrorMessage } from '../api/client';
+import { useAuth } from '../context/useAuth';
+
+const getSafeRedirect = (raw) => {
+  if (typeof raw !== 'string') return '/';
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return '/';
+  return trimmed;
+};
 
 const RegisterPage = () => {
-  const { register } = useAuth();
+  const { isAuthenticated, loading: authLoading, register } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  const redirectTo = getSafeRedirect(location.state?.from);
 
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -27,6 +37,12 @@ const RegisterPage = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (!authLoading && isAuthenticated) {
+      navigate(redirectTo, { replace: true });
+    }
+  }, [authLoading, isAuthenticated, redirectTo, navigate]);
 
   const passwordStrength = useMemo(() => {
     if (!password) return { label: '', color: 'bg-slate-200', width: '0%' };
@@ -51,9 +67,11 @@ const RegisterPage = () => {
         phone: phone.trim() || null,
         password,
       });
-      navigate('/');
+      navigate(redirectTo, { replace: true });
     } catch (err) {
-      setError(err?.response?.data?.detail || 'Không thể đăng ký tài khoản. Vui lòng kiểm tra lại.');
+      setError(
+        extractApiErrorMessage(err, 'Không thể đăng ký tài khoản. Vui lòng kiểm tra lại.')
+      );
     } finally {
       setSubmitting(false);
     }
@@ -163,6 +181,7 @@ const RegisterPage = () => {
                   type="text"
                   required
                   minLength={2}
+                  maxLength={120}
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
                   placeholder="Nguyễn Minh Hoàng"
@@ -203,6 +222,7 @@ const RegisterPage = () => {
                 />
                 <input
                   type="tel"
+                  maxLength={30}
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
                   placeholder="0912 345 678"
@@ -225,6 +245,7 @@ const RegisterPage = () => {
                   type={showPassword ? 'text' : 'password'}
                   required
                   minLength={6}
+                  maxLength={128}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Tối thiểu 6 ký tự"
@@ -265,7 +286,11 @@ const RegisterPage = () => {
 
           <div className="mt-6 pt-5 border-t border-slate-100 text-center text-sm text-[#475569]">
             Đã có tài khoản?{' '}
-            <Link to="/login" className="font-bold text-[#0f766e] hover:underline">
+            <Link
+              to="/login"
+              state={{ from: redirectTo }}
+              className="font-bold text-[#0f766e] hover:underline"
+            >
               Đăng nhập ngay
             </Link>
           </div>

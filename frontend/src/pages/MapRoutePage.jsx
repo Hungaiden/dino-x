@@ -1,17 +1,21 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
+  AlertTriangle,
   Compass,
   ExternalLink,
   Loader2,
   MapPin,
   Navigation,
+  RefreshCw,
   Route,
   Search,
+  X,
 } from 'lucide-react';
 import {
   DEFAULT_MAP_CENTER,
+  extractApiErrorMessage,
   getCategories,
   getCurrentDevicePosition,
   getMapPosts,
@@ -33,28 +37,46 @@ const makePin = (postType, selected = false) => {
   });
 };
 
+const createSafeTooltipNode = (text) => {
+  const el = document.createElement('span');
+  el.textContent = String(text ?? '');
+  return el;
+};
+
 const MapRoutePage = () => {
   const [searchParams] = useSearchParams();
   const initialPostId = searchParams.get('postId');
+  const appliedInitialRef = useRef(false);
 
   const [categories, setCategories] = useState([]);
   const [postType, setPostType] = useState('all');
   const [categoryId, setCategoryId] = useState('');
-  const [search, setSearch] = useState('');
+  const [searchInput, setSearchInput] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [includeOutOfRadius, setIncludeOutOfRadius] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
 
   const [mapPosts, setMapPosts] = useState([]);
-  const [loadingPosts, setLoadingPosts] = useState(true);
+  const [loadedPostsKey, setLoadedPostsKey] = useState('');
+  const [postsError, setPostsError] = useState('');
+  const [gpsNotice, setGpsNotice] = useState('');
 
   const [selectedPost, setSelectedPost] = useState(null);
   const [routeMatches, setRouteMatches] = useState([]);
-  const [loadingMatches, setLoadingMatches] = useState(false);
+  const [loadedMatchesKey, setLoadedMatchesKey] = useState('');
   const [comparedMatchId, setComparedMatchId] = useState(null);
 
   const mapContainerRef = useRef(null);
   const mapInstanceRef = useRef(null);
   const markersLayerRef = useRef(null);
   const overlayLayerRef = useRef(null);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(searchInput.trim());
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
 
   useEffect(() => {
     getCategories()
@@ -80,44 +102,78 @@ const MapRoutePage = () => {
     };
   }, []);
 
-  const fetchMapPosts = useCallback(async () => {
-    setLoadingPosts(true);
-    try {
-      const params = {};
-      if (postType !== 'all') params.post_type = postType;
-      if (categoryId) params.category_id = categoryId;
-      if (search.trim()) params.search = search.trim();
-      const res = await getMapPosts(params);
-      const list = res.items || [];
-      setMapPosts(list);
-      if (initialPostId) {
-        const found = list.find((p) => p.id === initialPostId);
-        if (found) setSelectedPost(found);
-      }
-    } catch {
-      setMapPosts([]);
-    } finally {
-      setLoadingPosts(false);
-    }
-  }, [postType, categoryId, search, initialPostId]);
+  const postsRequestKey = `${postType}|${categoryId}|${debouncedSearch}|${reloadTick}`;
 
   useEffect(() => {
-    fetchMapPosts();
-  }, [fetchMapPosts]);
+    let cancelled = false;
+    const params = {};
+    if (postType !== 'all') params.post_type = postType;
+    if (categoryId) params.category_id = categoryId;
+    if (debouncedSearch) params.search = debouncedSearch;
 
-  // Load route matches when selectedPost changes
+    getMapPosts(params)
+      .then((res) => {
+        if (cancelled) return;
+        const list = res.items || [];
+        setMapPosts(list);
+        setPostsError('');
+        setLoadedPostsKey(postsRequestKey);
+
+        if (initialPostId && !appliedInitialRef.current) {
+          appliedInitialRef.current = true;
+          const found = list.find((p) => p.id === initialPostId);
+          if (found) setSelectedPost(found);
+        } else {
+          setSelectedPost((prev) => {
+            if (!prev) return null;
+            const stillPresent = list.find((p) => p.id === prev.id);
+            return stillPresent || null;
+          });
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setMapPosts([]);
+        setPostsError(extractApiErrorMessage(err, 'Không thể tải danh sách bài đăng trên bản đồ.'));
+        setLoadedPostsKey(postsRequestKey);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [postType, categoryId, debouncedSearch, initialPostId, postsRequestKey]);
+
+  const loadingPosts = loadedPostsKey !== postsRequestKey;
+
+  // Load route matches when selectedPost changes (with stale guard)
+  const matchesRequestKey = selectedPost ? `${selectedPost.id}|${includeOutOfRadius}` : '';
+
   useEffect(() => {
-    if (!selectedPost) {
-      setRouteMatches([]);
-      setComparedMatchId(null);
-      return;
-    }
-    setLoadingMatches(true);
+    if (!selectedPost) return undefined;
+    let cancelled = false;
     getPostRouteMatches(selectedPost.id, { include_out_of_radius: includeOutOfRadius })
-      .then((res) => setRouteMatches(res.matches || []))
-      .catch(() => setRouteMatches([]))
-      .finally(() => setLoadingMatches(false));
-  }, [selectedPost, includeOutOfRadius]);
+      .then((res) => {
+        if (cancelled) return;
+        setRouteMatches(res.matches || []);
+        setLoadedMatchesKey(matchesRequestKey);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setRouteMatches([]);
+        setLoadedMatchesKey(matchesRequestKey);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedPost, includeOutOfRadius, matchesRequestKey]);
+
+  const loadingMatches = Boolean(selectedPost) && loadedMatchesKey !== matchesRequestKey;
+  const displayedRouteMatches = selectedPost ? routeMatches : [];
+
+  const handleSelectPost = (postItem) => {
+    setSelectedPost(postItem);
+    setComparedMatchId(null);
+  };
 
   // Render markers
   useEffect(() => {
@@ -129,10 +185,13 @@ const MapRoutePage = () => {
       const m = L.marker([p.latitude, p.longitude], {
         icon: makePin(p.post_type, selectedPost?.id === p.id),
       });
-      m.bindTooltip(`${p.post_type === 'lost' ? '[Mất]' : '[Nhặt]'} ${p.title}`, {
-        direction: 'top',
-        offset: [0, -14],
-      });
+      m.bindTooltip(
+        createSafeTooltipNode(`${p.post_type === 'lost' ? '[Mất]' : '[Nhặt]'} ${p.title || ''}`),
+        {
+          direction: 'top',
+          offset: [0, -14],
+        }
+      );
       m.on('click', () => {
         setSelectedPost(p);
         setComparedMatchId(null);
@@ -141,7 +200,7 @@ const MapRoutePage = () => {
     });
   }, [mapPosts, selectedPost]);
 
-  // Render selected post route/circle + optional compared counterpart
+  // Render selected post route/circle + optional compared counterpart (full route_points)
   useEffect(() => {
     const map = mapInstanceRef.current;
     const overlay = overlayLayerRef.current;
@@ -152,20 +211,22 @@ const MapRoutePage = () => {
     const pts =
       Array.isArray(selectedPost.route_points) && selectedPost.route_points.length > 0
         ? selectedPost.route_points
-        : selectedPost.latitude != null
+        : selectedPost.latitude != null && selectedPost.longitude != null
           ? [{ order: 1, latitude: selectedPost.latitude, longitude: selectedPost.longitude }]
           : [];
     const color = selectedPost.post_type === 'found' ? '#0f766e' : '#dc2626';
     const latlngs = pts.map((pt) => [pt.latitude, pt.longitude]);
 
     if (latlngs.length === 1) {
-      L.circle(latlngs[0], {
-        radius: Number(selectedPost.radius_meters || 300),
-        color,
-        fillColor: color,
-        fillOpacity: 0.14,
-        weight: 2,
-      }).addTo(overlay);
+      if (selectedPost.post_type === 'lost') {
+        L.circle(latlngs[0], {
+          radius: Number(selectedPost.radius_meters || 300),
+          color,
+          fillColor: color,
+          fillOpacity: 0.14,
+          weight: 2,
+        }).addTo(overlay);
+      }
       map.flyTo(latlngs[0], 15, { duration: 0.5 });
     } else if (latlngs.length > 1) {
       L.polyline(latlngs, { color, weight: 4, dashArray: '8, 6' }).addTo(overlay);
@@ -177,7 +238,7 @@ const MapRoutePage = () => {
           fillOpacity: 1,
           weight: 2,
         })
-          .bindTooltip(`Mốc ${idx + 1}${pt.note ? `: ${pt.note}` : ''}`)
+          .bindTooltip(createSafeTooltipNode(`Mốc ${idx + 1}${pt.note ? `: ${pt.note}` : ''}`))
           .addTo(overlay);
       });
       map.fitBounds(L.latLngBounds(latlngs), { padding: [50, 50] });
@@ -186,31 +247,79 @@ const MapRoutePage = () => {
     if (comparedMatchId) {
       const m = routeMatches.find((r) => r.candidate_post.id === comparedMatchId);
       const cp = m?.candidate_post;
-      if (cp && cp.latitude != null && cp.longitude != null) {
-        const cpColor = cp.post_type === 'found' ? '#0f766e' : '#dc2626';
-        L.circle([cp.latitude, cp.longitude], {
-          radius: 80,
-          color: cpColor,
-          fillColor: cpColor,
-          fillOpacity: 0.25,
-          weight: 3,
-        }).addTo(overlay);
-        const bounds = L.latLngBounds([...latlngs, [cp.latitude, cp.longitude]]);
-        map.fitBounds(bounds, { padding: [60, 60] });
+      if (cp) {
+        const cpPts =
+          Array.isArray(cp.route_points) && cp.route_points.length > 0
+            ? cp.route_points
+            : cp.latitude != null && cp.longitude != null
+              ? [{ order: 1, latitude: cp.latitude, longitude: cp.longitude }]
+              : [];
+        if (cpPts.length > 0) {
+          const cpColor = cp.post_type === 'found' ? '#0f766e' : '#dc2626';
+          const cpLatLngs = cpPts.map((pt) => [pt.latitude, pt.longitude]);
+
+          if (cpLatLngs.length > 1) {
+            L.polyline(cpLatLngs, { color: cpColor, weight: 4, opacity: 0.9 }).addTo(overlay);
+            cpPts.forEach((pt, idx) => {
+              L.circleMarker([pt.latitude, pt.longitude], {
+                radius: 6,
+                color: '#fff',
+                fillColor: cpColor,
+                fillOpacity: 1,
+                weight: 2,
+              })
+                .bindTooltip(
+                  createSafeTooltipNode(
+                    `Bài đối ứng • Mốc ${idx + 1}${pt.note ? `: ${pt.note}` : ''}`
+                  )
+                )
+                .addTo(overlay);
+            });
+          } else if (cp.post_type === 'lost') {
+            L.circle(cpLatLngs[0], {
+              radius: Number(cp.radius_meters || 300),
+              color: cpColor,
+              fillColor: cpColor,
+              fillOpacity: 0.16,
+              weight: 2.5,
+            }).addTo(overlay);
+          } else {
+            L.circleMarker(cpLatLngs[0], {
+              radius: 10,
+              color: '#fff',
+              fillColor: cpColor,
+              fillOpacity: 0.95,
+              weight: 3,
+            })
+              .bindTooltip(createSafeTooltipNode(`Bài đối ứng: ${cp.title || ''}`))
+              .addTo(overlay);
+          }
+
+          const allBoundsPts = [...latlngs, ...cpLatLngs];
+          if (allBoundsPts.length > 0) {
+            map.fitBounds(L.latLngBounds(allBoundsPts), { padding: [60, 60] });
+          }
+        }
       }
     }
   }, [selectedPost, comparedMatchId, routeMatches]);
 
   const handleLocateMe = async () => {
+    setGpsNotice('');
     const pos = await getCurrentDevicePosition();
     if (mapInstanceRef.current) {
       mapInstanceRef.current.flyTo([pos.latitude, pos.longitude], 15, { duration: 0.6 });
+    }
+    if (pos.isFallback) {
+      setGpsNotice(
+        'Không thể lấy vị trí GPS từ trình duyệt, bản đồ đã chuyển về khu vực mặc định.'
+      );
     }
   };
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-5 space-y-4">
-      {/* Top Filter Bar matching Figma 1:1243 */}
+      {/* Top Filter Bar */}
       <div className="bg-white rounded-2xl border border-slate-200 p-3.5 flex flex-wrap items-center gap-3">
         <div className="inline-flex p-1 bg-slate-100 rounded-xl">
           {[
@@ -240,7 +349,7 @@ const MapRoutePage = () => {
           onChange={(e) => setCategoryId(e.target.value)}
           className="px-3 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-[#3e4947] bg-white"
         >
-          <option value="">Tất cả 12 danh mục</option>
+          <option value="">Tất cả danh mục</option>
           {categories.map((c) => (
             <option key={c.id} value={c.id}>
               {c.name_vi || c.name}
@@ -252,8 +361,8 @@ const MapRoutePage = () => {
           <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-[#64748b]" />
           <input
             type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
             placeholder="Tìm khu vực, đường phố hoặc đồ vật..."
             className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-[#0f766e]"
           />
@@ -268,10 +377,34 @@ const MapRoutePage = () => {
         </button>
       </div>
 
+      {gpsNotice && (
+        <div className="px-4 py-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-900 flex items-center justify-between gap-3">
+          <span>{gpsNotice}</span>
+          <button type="button" onClick={() => setGpsNotice('')} className="cursor-pointer">
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      {postsError && (
+        <div className="px-4 py-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-[#dc2626] flex flex-wrap items-center justify-between gap-3">
+          <span className="inline-flex items-center gap-1.5">
+            <AlertTriangle size={14} /> {postsError}
+          </span>
+          <button
+            type="button"
+            onClick={() => setReloadTick((t) => t + 1)}
+            className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-white border border-red-200 cursor-pointer"
+          >
+            <RefreshCw size={12} /> Thử lại
+          </button>
+        </div>
+      )}
+
       {/* Main Map + Right Route Matching Drawer */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         <div className="lg:col-span-8 relative bg-white rounded-3xl border border-slate-200 overflow-hidden shadow-sm">
-          <div ref={mapContainerRef} className="w-full h-[640px]" />
+          <div ref={mapContainerRef} className="w-full h-[55vh] min-h-[340px] lg:h-[640px]" />
 
           {/* Floating Map Legend */}
           <div className="absolute bottom-4 left-4 z-20 bg-white/95 backdrop-blur-xs rounded-2xl border border-slate-200 px-3.5 py-2.5 shadow-md text-[11px] space-y-1">
@@ -295,9 +428,9 @@ const MapRoutePage = () => {
         </div>
 
         {/* Right Panel */}
-        <div className="lg:col-span-4 bg-white rounded-3xl border border-slate-200 p-5 space-y-4 max-h-[640px] overflow-y-auto">
+        <div className="lg:col-span-4 bg-white rounded-3xl border border-slate-200 p-5 space-y-4 lg:max-h-[640px] overflow-y-auto">
           {!selectedPost ? (
-            <div className="py-12 text-center space-y-3">
+            <div className="py-10 text-center space-y-3">
               <div className="w-12 h-12 rounded-2xl bg-[#f0fdfa] text-[#0f766e] flex items-center justify-center mx-auto">
                 <Compass size={24} />
               </div>
@@ -306,7 +439,7 @@ const MapRoutePage = () => {
               </h2>
               <p className="text-xs text-[#64748b] leading-relaxed">
                 Nhấn vào bất kỳ điểm Mất (Đỏ) hoặc Nhặt (Xanh) nào để bung lộ trình và chạy thuật
-                toán đối chiếu chiếu vuông góc Point-to-Segment tìm bài đối ứng trong hành lang.
+                toán đối chiếu vuông góc Point-to-Segment tìm bài đối ứng trong hành lang.
               </p>
 
               {mapPosts.length > 0 && (
@@ -318,7 +451,7 @@ const MapRoutePage = () => {
                     <button
                       key={p.id}
                       type="button"
-                      onClick={() => setSelectedPost(p)}
+                      onClick={() => handleSelectPost(p)}
                       className="w-full p-2.5 rounded-xl border border-slate-200 hover:border-[#0f766e] text-left flex items-center gap-2.5 cursor-pointer"
                     >
                       <span
@@ -348,9 +481,19 @@ const MapRoutePage = () => {
                   >
                     {selectedPost.post_type === 'lost' ? 'Báo mất' : 'Nhặt được'}
                   </span>
-                  <span className="text-xs font-bold text-[#64748b]">
-                    {formatShortCode(selectedPost.id)}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold text-[#64748b]">
+                      {formatShortCode(selectedPost.id)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectPost(null)}
+                      aria-label="Đóng chi tiết ghim"
+                      className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                    >
+                      <X size={16} />
+                    </button>
+                  </div>
                 </div>
 
                 <h2 className="text-base font-extrabold text-[#0d1c2e] leading-snug">
@@ -360,8 +503,10 @@ const MapRoutePage = () => {
                 <div className="text-xs text-[#475569] space-y-1">
                   <div className="flex items-center gap-1.5">
                     <Route size={13} className="text-[#0f766e]" />
-                    Lộ trình {selectedPost.route_points?.length || 1} điểm • Hành lang{' '}
-                    {Math.round(selectedPost.radius_meters || 300)}m
+                    Lộ trình {selectedPost.route_points?.length || 1} điểm
+                    {selectedPost.post_type === 'lost'
+                      ? ` • Hành lang ${Math.round(selectedPost.radius_meters || 300)}m`
+                      : ''}
                   </div>
                   <div className="flex items-center gap-1.5">
                     <MapPin size={13} className="text-[#64748b]" />
@@ -381,7 +526,7 @@ const MapRoutePage = () => {
               <div className="space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-xs font-extrabold uppercase tracking-wide text-[#0d1c2e]">
-                    Bài đối ứng khớp lộ trình ({routeMatches.length})
+                    Bài đối ứng khớp lộ trình ({displayedRouteMatches.length})
                   </h3>
                   <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#64748b] cursor-pointer">
                     <input
@@ -397,14 +542,14 @@ const MapRoutePage = () => {
                   <div className="py-8 flex justify-center">
                     <Loader2 size={20} className="animate-spin text-[#0f766e]" />
                   </div>
-                ) : routeMatches.length === 0 ? (
+                ) : displayedRouteMatches.length === 0 ? (
                   <div className="p-4 rounded-xl bg-slate-50 text-xs text-[#64748b] text-center">
                     Không có bài đối ứng nào nằm trong hành lang bán kính này. Thử tích “Hiện ngoài
                     bán kính”.
                   </div>
                 ) : (
                   <div className="space-y-2.5">
-                    {routeMatches.map((m) => {
+                    {displayedRouteMatches.map((m) => {
                       const cp = m.candidate_post;
                       const isCompared = comparedMatchId === cp.id;
                       return (

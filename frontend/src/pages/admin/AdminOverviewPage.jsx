@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -8,10 +8,13 @@ import {
   FileText,
   Handshake,
   Loader2,
+  RefreshCw,
   SlidersHorizontal,
+  X,
 } from 'lucide-react';
 import {
   downloadAdminPostsCsv,
+  extractApiErrorMessage,
   getAdminOverview,
   reviewAdminReport,
 } from '../../api/client';
@@ -19,53 +22,97 @@ import {
   REPORT_REASON_LABELS,
   formatRelativeTime,
   formatShortCode,
+  formatShortDate,
 } from '../../utils/formatters';
 
 const AdminOverviewPage = () => {
   const [days, setDays] = useState(30);
+  const [reloadTick, setReloadTick] = useState(0);
+  const requestKey = `${days}:${reloadTick}`;
+  const [loadedKey, setLoadedKey] = useState('');
   const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [actionError, setActionError] = useState('');
   const [exporting, setExporting] = useState(false);
-
-  const loadOverview = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await getAdminOverview(days);
-      setData(res);
-    } catch {
-      setData(null);
-    } finally {
-      setLoading(false);
-    }
-  }, [days]);
+  const [reviewBusyId, setReviewBusyId] = useState(null);
 
   useEffect(() => {
-    loadOverview();
-  }, [loadOverview]);
+    let cancelled = false;
+    getAdminOverview(days)
+      .then((res) => {
+        if (cancelled) return;
+        setData(res);
+        setError('');
+        setLoadedKey(requestKey);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setData(null);
+        setError(extractApiErrorMessage(err, 'Không thể tải số liệu tổng quan hệ thống.'));
+        setLoadedKey(requestKey);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [days, requestKey]);
+
+  const loading = loadedKey !== requestKey;
+
+  const triggerReload = () => {
+    setReloadTick((t) => t + 1);
+  };
 
   const handleExportCsv = async () => {
     setExporting(true);
+    setActionError('');
     try {
       await downloadAdminPostsCsv();
+    } catch (err) {
+      setActionError(extractApiErrorMessage(err, 'Không thể xuất báo cáo CSV. Vui lòng thử lại.'));
     } finally {
       setExporting(false);
     }
   };
 
   const handleQuickReview = async (reportId, action) => {
+    setReviewBusyId(reportId);
+    setActionError('');
     try {
       await reviewAdminReport(reportId, action);
-      await loadOverview();
-    } catch {
-      // handled silently, overview stays consistent
+      triggerReload();
+    } catch (err) {
+      setActionError(extractApiErrorMessage(err, 'Không thể duyệt báo cáo vi phạm lúc này.'));
+    } finally {
+      setReviewBusyId(null);
     }
   };
 
-  if (loading || !data) {
+  if (loading) {
     return (
       <div className="py-24 flex flex-col items-center gap-3 text-[#64748b]">
         <Loader2 size={28} className="animate-spin text-[#0f766e]" />
         <span className="text-sm font-medium">Đang tải số liệu tổng quan...</span>
+      </div>
+    );
+  }
+
+  if (error || !data) {
+    return (
+      <div className="py-16 max-w-lg mx-auto">
+        <div className="bg-white rounded-3xl border border-red-200 p-8 text-center space-y-4">
+          <AlertTriangle size={32} className="text-[#dc2626] mx-auto" />
+          <h2 className="text-lg font-extrabold text-[#0d1c2e]">Không thể tải trang tổng quan</h2>
+          <p className="text-sm text-[#64748b]">
+            {error || 'Dữ liệu thống kê hiện chưa sẵn sàng.'}
+          </p>
+          <button
+            type="button"
+            onClick={triggerReload}
+            className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl bg-[#0f766e] hover:bg-[#005c55] text-white text-xs font-bold cursor-pointer"
+          >
+            <RefreshCw size={14} /> Thử lại
+          </button>
+        </div>
       </div>
     );
   }
@@ -107,6 +154,15 @@ const AdminOverviewPage = () => {
           </button>
         </div>
       </div>
+
+      {actionError && (
+        <div className="px-4 py-3 rounded-2xl bg-red-50 border border-red-200 text-xs font-semibold text-[#dc2626] flex items-center justify-between gap-3">
+          <span>{actionError}</span>
+          <button type="button" onClick={() => setActionError('')} className="cursor-pointer">
+            <X size={15} />
+          </button>
+        </div>
+      )}
 
       {/* 4 KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
@@ -182,8 +238,19 @@ const AdminOverviewPage = () => {
 
           <div className="h-52 flex items-end gap-1.5 pt-4 border-b border-slate-100">
             {(data.daily_activity || []).map((pt) => {
-              const lostH = Math.round((pt.lost / maxDaily) * 100);
-              const foundH = Math.round((pt.found / maxDaily) * 100);
+              const totalDay = (pt.lost || 0) + (pt.found || 0);
+              const totalH =
+                totalDay > 0 ? Math.min(100, Math.max(8, Math.round((totalDay / maxDaily) * 100))) : 0;
+              let foundH = totalDay > 0 ? Math.round((pt.found / totalDay) * totalH) : 0;
+              let lostH = totalDay > 0 ? totalH - foundH : 0;
+              if (pt.found > 0 && foundH < 4) {
+                foundH = Math.min(4, totalH);
+                lostH = Math.max(0, totalH - foundH);
+              }
+              if (pt.lost > 0 && lostH < 4) {
+                lostH = Math.min(4, totalH);
+                foundH = Math.max(0, totalH - lostH);
+              }
               return (
                 <div
                   key={pt.date}
@@ -194,13 +261,13 @@ const AdminOverviewPage = () => {
                     {pt.found > 0 && (
                       <div
                         className="w-full rounded-t bg-[#0f766e]/85 group-hover:bg-[#0f766e]"
-                        style={{ height: `${Math.max(6, foundH)}%` }}
+                        style={{ height: `${foundH}%` }}
                       />
                     )}
                     {pt.lost > 0 && (
                       <div
                         className="w-full rounded-b bg-[#dc2626]/80 group-hover:bg-[#dc2626]"
-                        style={{ height: `${Math.max(6, lostH)}%` }}
+                        style={{ height: `${lostH}%` }}
                       />
                     )}
                     {pt.lost === 0 && pt.found === 0 && (
@@ -212,8 +279,12 @@ const AdminOverviewPage = () => {
             })}
           </div>
           <div className="flex justify-between text-[11px] font-semibold text-[#64748b]">
-            <span>{data.daily_activity?.[0]?.date}</span>
-            <span>{data.daily_activity?.[Math.floor((data.daily_activity?.length || 1) / 2)]?.date}</span>
+            <span>{formatShortDate(data.daily_activity?.[0]?.date)}</span>
+            <span>
+              {formatShortDate(
+                data.daily_activity?.[Math.floor((data.daily_activity?.length || 1) / 2)]?.date
+              )}
+            </span>
             <span>Hôm nay</span>
           </div>
         </div>
@@ -321,15 +392,17 @@ const AdminOverviewPage = () => {
                       )}
                       <button
                         type="button"
+                        disabled={reviewBusyId === rep.id}
                         onClick={() => handleQuickReview(rep.id, 'hide_post')}
-                        className="px-2.5 py-1 rounded-lg bg-[#dc2626] text-white font-bold cursor-pointer"
+                        className="px-2.5 py-1 rounded-lg bg-[#dc2626] disabled:opacity-50 text-white font-bold cursor-pointer"
                       >
-                        Ẩn bài
+                        {reviewBusyId === rep.id ? 'Đang xử lý...' : 'Ẩn bài'}
                       </button>
                       <button
                         type="button"
+                        disabled={reviewBusyId === rep.id}
                         onClick={() => handleQuickReview(rep.id, 'dismiss')}
-                        className="px-2.5 py-1 rounded-lg bg-slate-100 text-[#475569] font-bold cursor-pointer"
+                        className="px-2.5 py-1 rounded-lg bg-slate-100 disabled:opacity-50 text-[#475569] font-bold cursor-pointer"
                       >
                         Bỏ qua
                       </button>
