@@ -18,7 +18,7 @@ def mark_post_ai_pipeline_failed(
     exc_value: Any,
     traceback: Any,
 ) -> None:
-    """RQ on_failure callback: đánh dấu toàn bộ ảnh chưa hoàn tất của bài sang `failed` khi hết lượt thử."""
+    """RQ on_failure callback: chỉ đánh dấu ảnh sang `failed` khi job đã hết toàn bộ lượt retry."""
     _ = (connection, exc_type, traceback)
     args = getattr(job, "args", None) or ()
     if not args:
@@ -26,6 +26,20 @@ def mark_post_ai_pipeline_failed(
     try:
         post_id = uuid.UUID(str(args[0]))
     except (ValueError, TypeError):
+        return
+
+    # RQ gọi `on_failure` TRƯỚC `handle_job_failure()` (nơi kiểm tra `retries_left` để lên lịch retry).
+    # Nếu job vẫn còn lượt thử (`retries_left > 0`), KHÔNG được đánh dấu thất bại cuối.
+    raw_retries_left = getattr(job, "retries_left", None)
+    retries_left = int(raw_retries_left) if isinstance(raw_retries_left, int) else 0
+    if retries_left > 0:
+        logger.warning(
+            "[AI Worker] Job %s failed for post %s with %d retry(ies) remaining: %s",
+            getattr(job, "id", "unknown"),
+            post_id,
+            retries_left,
+            exc_value,
+        )
         return
 
     session = SessionLocal()
@@ -60,7 +74,7 @@ def run_post_ai_pipeline_job(
     """
     RQ background task entrypoint:
     Runs Grounding DINO -> Crop -> CLIP 512D -> Card OCR -> Matching for all images of a post.
-    Raises RuntimeError when all images failed so RQ's Retry(max=3) is triggered.
+    Raises RuntimeError when any image failed so RQ's Retry(max=3) is triggered (completed images are skipped).
     """
     started = time.perf_counter()
     post_id = uuid.UUID(post_id_str)
@@ -77,10 +91,13 @@ def run_post_ai_pipeline_job(
         run_matching=run_matching,
     )
 
-    if results and all(isinstance(r, dict) and r.get("status") == "failed" for r in results):
-        first_err = results[0].get("error") or "All images failed AI processing"
+    failed_results = [
+        r for r in (results or []) if isinstance(r, dict) and r.get("status") == "failed"
+    ]
+    if failed_results:
+        first_err = failed_results[0].get("error") or "Image failed AI processing"
         raise RuntimeError(
-            f"AI pipeline failed for all {len(results)} image(s) of post {post_id}: {first_err}"
+            f"AI pipeline failed for {len(failed_results)}/{len(results)} image(s) of post {post_id}: {first_err}"
         )
 
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)

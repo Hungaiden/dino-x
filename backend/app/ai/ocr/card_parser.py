@@ -528,6 +528,83 @@ def _sanitize_single_ocr_line(line: str, card_type: str | None) -> str:
     return sanitized
 
 
+_MULTIBOX_DATE_RE = re.compile(r"\b\d{1,2}\s*[/\-.]\s*\d{1,2}\s*[/\-.]\s*\d{4}\b")
+
+
+def _find_multibox_pan_line_indices(ocr_lines: list[OCRLine]) -> set[int]:
+    """
+    Nhận diện các OCR box toàn chữ số (3–8 chữ số/box) nằm cùng hàng ngang ghép lại thành
+    số thẻ ngân hàng PAN (13–19 chữ số), kể cả khi bị tách hỗn hợp (VD: `4111`, `2222 3333`, `4444`
+    hoặc Amex `3782`, `822463`, `10005`), để che kín trước khi sanitize từng dòng.
+    """
+    chunks: list[tuple[int, float, float, float, float, float, str]] = []
+    for idx_ln, ln in enumerate(ocr_lines):
+        raw_t = (ln.text or "").strip()
+        if not raw_t or not ln.bbox or len(ln.bbox) < 4:
+            continue
+        if _MULTIBOX_DATE_RE.search(raw_t):
+            continue
+        compact = re.sub(r"[\s\-]", "", raw_t)
+        if re.fullmatch(r"\d{3,8}", compact):
+            xs = [float(pt[0]) for pt in ln.bbox]
+            ys = [float(pt[1]) for pt in ln.bbox]
+            x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+            h = max(1.0, y2 - y1)
+            chunks.append((idx_ln, x1, x2, (y1 + y2) * 0.5, h, y1, compact))
+
+    if len(chunks) < 2:
+        return set()
+
+    chunks.sort(key=lambda c: c[3])
+    rows: list[list[tuple[int, float, float, float, float, float, str]]] = []
+    for ch in chunks:
+        placed = False
+        for row in rows:
+            avg_y = sum(c[3] for c in row) / len(row)
+            avg_h = sum(c[4] for c in row) / len(row)
+            if abs(ch[3] - avg_y) <= max(ch[4], avg_h) * 0.65:
+                row.append(ch)
+                placed = True
+                break
+        if not placed:
+            rows.append([ch])
+
+    pan_indices: set[int] = set()
+    for row in rows:
+        if len(row) < 2:
+            continue
+        row.sort(key=lambda c: c[1])
+        n_row = len(row)
+        start_i = 0
+        while start_i < n_row:
+            best_end: int | None = None
+            total_len = len(row[start_i][6])
+            for end_j in range(start_i + 1, min(n_row, start_i + 6)):
+                prev_c = row[end_j - 1]
+                curr_c = row[end_j]
+                gap = curr_c[1] - prev_c[2]
+                max_gap = max(prev_c[4], curr_c[4]) * 3.5
+                if gap < -max(prev_c[4], curr_c[4]) * 0.5 or gap > max_gap:
+                    break
+                total_len += len(curr_c[6])
+                if 13 <= total_len <= 19:
+                    best_end = end_j
+                elif total_len > 19:
+                    break
+            if best_end is not None:
+                for c in row[start_i : best_end + 1]:
+                    pan_indices.add(c[0])
+                start_i = best_end + 1
+            else:
+                start_i += 1
+
+    return pan_indices
+
+
+def _mask_pan_chunk_text(raw_text: str) -> str:
+    return re.sub(r"\d", "*", raw_text.strip())
+
+
 def sanitize_raw_ocr_text(raw_text: str, card_type: str | None = None) -> str:
     """
     Che toàn bộ PII nhạy cảm khỏi văn bản OCR công khai:
@@ -1288,17 +1365,24 @@ def parse_card_ocr_lines(
     card_number_hash = hash_card_number(raw_number, card_type) if raw_number else None
 
     avg_conf = sum(float(line.confidence) for line in ocr_lines) / len(ocr_lines)
-    sanitized_raw = sanitize_raw_ocr_text(full_raw, card_type)
+    pan_line_indices = _find_multibox_pan_line_indices(ocr_lines)
+    sanitized_line_texts = [
+        _mask_pan_chunk_text(line.text)
+        if idx in pan_line_indices
+        else sanitize_raw_ocr_text(line.text.strip(), card_type)
+        for idx, line in enumerate(ocr_lines)
+    ]
+    sanitized_raw = "\n".join(sanitized_line_texts)
 
     metadata: dict[str, Any] = {
         "lines_count": len(ocr_lines),
         "lines": [
             {
-                "text": sanitize_raw_ocr_text(line.text.strip(), card_type),
+                "text": sanitized_line_texts[idx],
                 "confidence": round(float(line.confidence), 4),
                 "bbox": line.bbox,
             }
-            for line in ocr_lines
+            for idx, line in enumerate(ocr_lines)
         ],
     }
     if expiry_date and card_type != "bank_card":

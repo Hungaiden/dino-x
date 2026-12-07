@@ -60,20 +60,24 @@ def _resolve_user_from_credentials(
         return None
 
     token_tv = payload.get("tv")
-    if token_tv is not None:
+    if token_tv is None:
+        # Token cũ phát hành trước khi bổ sung claim `tv` được coi là phiên bản khởi tạo (1)
+        # để vẫn thu hồi được ngay khi user đổi mật khẩu hoặc bị khóa tài khoản (`token_version > 1`).
+        token_tv_int = 1
+    else:
         try:
             token_tv_int = int(token_tv)
         except (TypeError, ValueError):
             token_tv_int = -1
-        current_tv = int(getattr(user, "token_version", 1) or 1)
-        if token_tv_int != current_tv:
-            if required:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Phiên đăng nhập đã hết hiệu lực. Vui lòng đăng nhập lại.",
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-            return None
+    current_tv = int(getattr(user, "token_version", 1) or 1)
+    if token_tv_int != current_tv:
+        if required:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Phiên đăng nhập đã hết hiệu lực. Vui lòng đăng nhập lại.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return None
 
     return user
 

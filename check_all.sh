@@ -22,7 +22,7 @@ fi
 "$RUFF_BIN" check app/ tests/
 "$RUFF_BIN" format --check app/
 echo "✓ Backend Lint & Format Check: PASS"
-"$PYTEST_BIN" tests/
+"$PYTEST_BIN" tests/ -m "not integration"
 echo "✓ Backend Tests: PASS"
 
 echo ""

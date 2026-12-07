@@ -104,6 +104,7 @@ class PostListItemResponse(BaseModel):
     has_card_ocr: bool = False
     ai_match_count: int = 0
     claim_request_count: int = 0
+    has_confirmed_handover: bool = False
     event_time: datetime | None = None
     created_at: datetime | None = None
 

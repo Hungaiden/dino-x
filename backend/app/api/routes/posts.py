@@ -346,6 +346,8 @@ def update_post_status(
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
     except PermissionError as err:
         raise HTTPException(status_code=403, detail=str(err)) from err
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
 
 
 @router.put("/{post_id}/location")
@@ -403,6 +405,8 @@ def delete_post(
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
     except PermissionError as err:
         raise HTTPException(status_code=403, detail=str(err)) from err
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
 
 
 @router.get("/{post_id}/route-matches")

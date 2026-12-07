@@ -314,16 +314,34 @@ def test_admin_owner_can_reset_match_to_pending_and_for_update_locks_real_sessio
         )
     assert res["status"] == MatchStatusEnum.pending
 
-    # Kiểm chứng _load_match_and_posts(..., for_update=True) gọi .with_for_update() trên Session thật
+    # Kiểm chứng _load_match_and_posts(..., for_update=True) trên Session thật tuân thủ thứ tự khóa
+    # chống deadlock: đọc cặp post_id không khóa -> khóa Post (ORDER BY id ASC FOR UPDATE) -> khóa MatchResult (FOR UPDATE)
+    lock_events: list[str] = []
     real_like_session = MagicMock(spec=Session)
-    q_match = MagicMock()
-    q_match.filter.return_value.with_for_update.return_value.first.return_value = rec
+    q_pair = MagicMock()
+    q_pair.filter.return_value.first.return_value = (lost_p.id, found_p.id)
+
     q_posts = MagicMock()
-    q_posts.filter.return_value.order_by.return_value.with_for_update.return_value.all.return_value = [
-        lost_p,
-        found_p,
-    ]
-    real_like_session.query.side_effect = [q_match, q_posts]
+
+    def _lock_posts():
+        lock_events.append("posts")
+        res_mock = MagicMock()
+        res_mock.all.return_value = [lost_p, found_p]
+        return res_mock
+
+    q_posts.filter.return_value.order_by.return_value.with_for_update.side_effect = _lock_posts
+
+    q_match = MagicMock()
+
+    def _lock_match():
+        lock_events.append("match")
+        res_mock = MagicMock()
+        res_mock.first.return_value = rec
+        return res_mock
+
+    q_match.filter.return_value.with_for_update.side_effect = _lock_match
+
+    real_like_session.query.side_effect = [q_pair, q_posts, q_match]
 
     loaded_rec, loaded_lost, loaded_found = matching_service._load_match_and_posts(
         real_like_session, rec.id, for_update=True
@@ -331,8 +349,10 @@ def test_admin_owner_can_reset_match_to_pending_and_for_update_locks_real_sessio
     assert loaded_rec is rec
     assert loaded_lost is lost_p
     assert loaded_found is found_p
-    q_match.filter.return_value.with_for_update.assert_called_once()
+    assert lock_events == ["posts", "match"]
+    q_pair.filter.return_value.with_for_update.assert_not_called()
     q_posts.filter.return_value.order_by.return_value.with_for_update.assert_called_once()
+    q_match.filter.return_value.with_for_update.assert_called_once()
 
 
 def test_jwt_token_version_revokes_old_tokens_after_password_change_and_admin_lock():

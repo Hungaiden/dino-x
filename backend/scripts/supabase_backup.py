@@ -682,26 +682,30 @@ def verify_snapshot(
             except Exception as exc:
                 issues.append(f"Failed to read dump TOC: {exc}")
 
-    storage_meta = metadata.get("storage", {})
-    if storage_meta.get("included"):
-        manifest_path = snapshot_dir / storage_meta.get("manifest_file", "storage_manifest.json")
-        if not manifest_path.exists():
-            issues.append(f"Missing storage manifest: {manifest_path}")
-        else:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            bucket_name = manifest.get("bucket", storage_meta.get("bucket", ""))
-            bucket_dir = backup_root / "storage" / bucket_name
-            for obj in manifest.get("objects", []):
-                key = obj["key"]
-                expected_size = int(obj["size"])
-                local_path = safe_local_object_path(bucket_dir, key)
-                if not local_path.exists():
-                    issues.append(f"Missing storage file: {key}")
-                elif local_path.stat().st_size != expected_size:
-                    issues.append(
-                        f"Storage file size mismatch for {key}: "
-                        f"expected {expected_size}, got {local_path.stat().st_size}"
-                    )
+    for storage_key, default_manifest in (
+        ("storage", "storage_manifest.json"),
+        ("private_storage", "storage_private_manifest.json"),
+    ):
+        storage_meta = metadata.get(storage_key, {})
+        if storage_meta.get("included"):
+            manifest_path = snapshot_dir / storage_meta.get("manifest_file", default_manifest)
+            if not manifest_path.exists():
+                issues.append(f"Missing {storage_key} manifest: {manifest_path}")
+            else:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                bucket_name = manifest.get("bucket", storage_meta.get("bucket", ""))
+                bucket_dir = backup_root / "storage" / bucket_name
+                for obj in manifest.get("objects", []):
+                    key = obj["key"]
+                    expected_size = int(obj["size"])
+                    local_path = safe_local_object_path(bucket_dir, key)
+                    if not local_path.exists():
+                        issues.append(f"Missing {storage_key} file ({bucket_name}): {key}")
+                    elif local_path.stat().st_size != expected_size:
+                        issues.append(
+                            f"Storage file size mismatch for {bucket_name}/{key}: "
+                            f"expected {expected_size}, got {local_path.stat().st_size}"
+                        )
 
     return len(issues) == 0, issues
 
@@ -720,6 +724,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
         "created_at": datetime.now(timezone.utc).isoformat(),
         "database": {"included": False},
         "storage": {"included": False},
+        "private_storage": {"included": False},
     }
 
     try:
@@ -756,6 +761,30 @@ def cmd_backup(args: argparse.Namespace) -> int:
                 "skipped_count": manifest["skipped_count"],
             }
 
+            private_bucket = settings.resolved_storage_private_bucket
+            if private_bucket and private_bucket != settings.resolved_storage_bucket:
+                priv_manifest = sync_storage_bucket(
+                    s3_client=s3_client,
+                    bucket_name=private_bucket,
+                    storage_root=backup_root / "storage",
+                    endpoint=settings.resolved_storage_endpoint,
+                    workers=args.workers,
+                )
+                priv_manifest_path = snapshot_dir / "storage_private_manifest.json"
+                priv_manifest_path.write_text(
+                    json.dumps(priv_manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+                metadata["private_storage"] = {
+                    "included": True,
+                    "bucket": priv_manifest["bucket"],
+                    "endpoint": priv_manifest["endpoint"],
+                    "manifest_file": "storage_private_manifest.json",
+                    "object_count": priv_manifest["object_count"],
+                    "total_bytes": priv_manifest["total_bytes"],
+                    "downloaded_count": priv_manifest["downloaded_count"],
+                    "skipped_count": priv_manifest["skipped_count"],
+                }
+
         meta_path = snapshot_dir / "metadata.json"
         meta_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
     except Exception:
@@ -780,6 +809,16 @@ def cmd_backup(args: argparse.Namespace) -> int:
             st_m["downloaded_count"],
             st_m["skipped_count"],
         )
+        priv_m = metadata.get("private_storage", {})
+        if priv_m.get("included"):
+            logger.info(
+                "   Private : %d files, %.2f MB (downloaded=%d, skipped=%d) [bucket=%s]",
+                priv_m["object_count"],
+                priv_m["total_bytes"] / (1024 * 1024),
+                priv_m["downloaded_count"],
+                priv_m["skipped_count"],
+                priv_m.get("bucket", ""),
+            )
     return 0
 
 
@@ -850,7 +889,13 @@ def cmd_restore(args: argparse.Namespace) -> int:
     metadata = json.loads(meta_path.read_text(encoding="utf-8"))
 
     restore_db = (not args.storage_only) and bool(metadata.get("database", {}).get("included"))
-    restore_storage = (not args.db_only) and bool(metadata.get("storage", {}).get("included"))
+    restore_public_storage = (not args.db_only) and bool(
+        metadata.get("storage", {}).get("included")
+    )
+    restore_private_storage = (not args.db_only) and bool(
+        metadata.get("private_storage", {}).get("included")
+    )
+    restore_storage = restore_public_storage or restore_private_storage
 
     if not restore_db and not restore_storage:
         logger.warning("Nothing to restore for snapshot %s with current flags.", snap_dir.name)
@@ -865,10 +910,15 @@ def cmd_restore(args: argparse.Namespace) -> int:
         print(f"   Snapshot : {snap_dir.name}")
         if db_info:
             print(f"   Target DB: {db_info.host}:{db_info.port}/{db_info.dbname}")
-        if restore_storage:
+        if restore_public_storage:
             print(
                 f"   Storage  : {settings.resolved_storage_bucket} ({settings.resolved_storage_endpoint})"
             )
+        if restore_private_storage:
+            target_priv_bucket = settings.resolved_storage_private_bucket or metadata[
+                "private_storage"
+            ].get("bucket", "")
+            print(f"   Private  : {target_priv_bucket} ({settings.resolved_storage_endpoint})")
         print("=" * 72)
         confirm = input("Nhập chính xác 'RESTORE' để tiếp tục: ").strip()
         if confirm != "RESTORE":
@@ -885,23 +935,56 @@ def cmd_restore(args: argparse.Namespace) -> int:
         )
 
     if restore_storage:
-        manifest_path = snap_dir / metadata["storage"].get("manifest_file", "storage_manifest.json")
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         s3_client = create_s3_client(workers=args.workers)
-        stats = restore_storage_from_manifest(
-            s3_client=s3_client,
-            bucket_name=settings.resolved_storage_bucket,
-            storage_root=backup_root / "storage",
-            manifest=manifest,
-            overwrite=args.overwrite_storage,
-            dry_run=args.dry_run,
-            workers=args.workers,
-        )
-        logger.info(
-            "Storage restore summary: uploaded=%d, skipped=%d",
-            stats["uploaded"],
-            stats["skipped"],
-        )
+        if restore_public_storage:
+            manifest_path = snap_dir / metadata["storage"].get(
+                "manifest_file", "storage_manifest.json"
+            )
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            stats = restore_storage_from_manifest(
+                s3_client=s3_client,
+                bucket_name=settings.resolved_storage_bucket,
+                storage_root=backup_root / "storage",
+                manifest=manifest,
+                overwrite=args.overwrite_storage,
+                dry_run=args.dry_run,
+                workers=args.workers,
+            )
+            logger.info(
+                "Public storage restore summary: uploaded=%d, skipped=%d",
+                stats["uploaded"],
+                stats["skipped"],
+            )
+        if restore_private_storage:
+            priv_meta = metadata["private_storage"]
+            priv_manifest_path = snap_dir / priv_meta.get(
+                "manifest_file", "storage_private_manifest.json"
+            )
+            priv_manifest = json.loads(priv_manifest_path.read_text(encoding="utf-8"))
+            target_priv_bucket = (
+                settings.resolved_storage_private_bucket
+                or priv_manifest.get("bucket")
+                or priv_meta.get("bucket")
+            )
+            if not target_priv_bucket:
+                raise RuntimeError(
+                    "Snapshot includes private_storage, but STORAGE_PRIVATE_BUCKET is not configured."
+                )
+            priv_stats = restore_storage_from_manifest(
+                s3_client=s3_client,
+                bucket_name=target_priv_bucket,
+                storage_root=backup_root / "storage",
+                manifest=priv_manifest,
+                overwrite=args.overwrite_storage,
+                dry_run=args.dry_run,
+                workers=args.workers,
+            )
+            logger.info(
+                "Private storage restore summary (%s): uploaded=%d, skipped=%d",
+                target_priv_bucket,
+                priv_stats["uploaded"],
+                priv_stats["skipped"],
+            )
 
     logger.info("✅ Restore flow finished.")
     return 0

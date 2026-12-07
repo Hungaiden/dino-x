@@ -123,9 +123,10 @@ def resolve_public_image_url(
     if isinstance(blurred, str) and blurred and not is_private_storage_ref(blurred):
         return blurred
 
-    thumb = getattr(img, "thumbnail_url", None)
-    if isinstance(thumb, str) and thumb and not is_private_storage_ref(thumb):
-        return thumb
+    if not is_card_post:
+        thumb = getattr(img, "thumbnail_url", None)
+        if isinstance(thumb, str) and thumb and not is_private_storage_ref(thumb):
+            return thumb
 
     if orig_str and is_private_storage_ref(orig_str):
         return None
@@ -160,9 +161,10 @@ def resolve_public_crop_url(
             return blurred
         parent_orig = getattr(parent_image, "original_url", None)
         if isinstance(parent_orig, str) and is_private_storage_ref(parent_orig):
-            thumb = getattr(parent_image, "thumbnail_url", None)
-            if isinstance(thumb, str) and thumb and not is_private_storage_ref(thumb):
-                return thumb
+            if not is_card_post:
+                thumb = getattr(parent_image, "thumbnail_url", None)
+                if isinstance(thumb, str) and thumb and not is_private_storage_ref(thumb):
+                    return thumb
             return None
         if is_card_post:
             status_val = _extract_processing_status_value(parent_image)
@@ -262,7 +264,7 @@ def classify_sensitive_ocr_boxes(
         if _FULL_DATE_RE.search(raw_t):
             continue
         compact_digits = re.sub(r"[\s\-]", "", raw_t)
-        if re.fullmatch(r"\d{3,8}", compact_digits):
+        if re.fullmatch(r"[\d\*]{3,8}", compact_digits):
             xs_d = [float(pt[0]) for pt in ln.bbox]
             ys_d = [float(pt[1]) for pt in ln.bbox]
             dx1, dy1, dx2, dy2 = min(xs_d), min(ys_d), max(xs_d), max(ys_d)

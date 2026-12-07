@@ -370,6 +370,7 @@ class PostService:
 
         ai_match_count_by_post: dict[uuid.UUID, int] = {}
         claim_count_by_post: dict[uuid.UUID, int] = {}
+        confirmed_handover_post_ids: set[uuid.UUID] = set()
         if include_match_counts:
             lost_ids = [p.id for p in posts if p.post_type == PostTypeEnum.lost]
             found_ids = [p.id for p in posts if p.post_type == PostTypeEnum.found]
@@ -399,10 +400,15 @@ class PostService:
                             claim_count_by_post[m.lost_post_id] = (
                                 claim_count_by_post.get(m.lost_post_id, 0) + 1
                             )
-                    if m.found_post_id in found_id_set and is_claimed:
-                        claim_count_by_post[m.found_post_id] = (
-                            claim_count_by_post.get(m.found_post_id, 0) + 1
-                        )
+                        if m.status == MatchStatusEnum.confirmed:
+                            confirmed_handover_post_ids.add(m.lost_post_id)
+                    if m.found_post_id in found_id_set:
+                        if is_claimed:
+                            claim_count_by_post[m.found_post_id] = (
+                                claim_count_by_post.get(m.found_post_id, 0) + 1
+                            )
+                        if m.status == MatchStatusEnum.confirmed:
+                            confirmed_handover_post_ids.add(m.found_post_id)
 
         items: list[dict[str, Any]] = []
         for p in posts:
@@ -449,6 +455,7 @@ class PostService:
                     "has_card_ocr": bool(ocr_by_post.get(p.id)),
                     "ai_match_count": ai_match_count_by_post.get(p.id, 0),
                     "claim_request_count": claim_count_by_post.get(p.id, 0),
+                    "has_confirmed_handover": p.id in confirmed_handover_post_ids,
                     "event_time": p.event_time,
                     "created_at": p.created_at,
                 }
@@ -532,7 +539,9 @@ class PostService:
                 {
                     "id": str(img.id),
                     "original_url": resolve_public_image_url(img, is_card_post=is_card) or "",
-                    "thumbnail_url": img.thumbnail_url,
+                    "thumbnail_url": (
+                        img.blurred_url if (is_card or img.blurred_url) else img.thumbnail_url
+                    ),
                     "is_blurred": bool(img.blurred_url),
                     "display_order": int(img.display_order or 0),
                     "is_primary": bool(img.is_primary),
@@ -578,6 +587,14 @@ class PostService:
         _assert_post_owner_or_admin(post, current_user)
         _assert_not_closed_for_non_admin(post, current_user)
 
+        old_cat_name: str | None = None
+        if post.category_id is not None:
+            old_cat = db.query(Category).filter(Category.id == post.category_id).first()
+            raw_old_name = getattr(old_cat, "name", None)
+            old_cat_name = raw_old_name if isinstance(raw_old_name, str) else None
+        was_card = is_card_post_context(post.title, post.description, old_cat_name)
+
+        new_cat_name = old_cat_name
         if title is not None:
             clean_title = title.strip()
             if len(clean_title) < 3 or len(clean_title) > 255:
@@ -590,13 +607,59 @@ class PostService:
             if cat_exists is None:
                 raise ValueError("Danh mục đồ vật không tồn tại.")
             post.category_id = category_id
+            raw_new_name = getattr(cat_exists, "name", None)
+            new_cat_name = raw_new_name if isinstance(raw_new_name, str) else None
         if location_name is not None:
             post.location_name = location_name.strip() or None
         if event_time is not None:
             post.event_time = event_time
 
+        is_card_now = is_card_post_context(post.title, post.description, new_cat_name)
+        superseded_thumbnails: list[str] = []
+        needs_card_redaction = False
+        if not was_card and is_card_now:
+            post_images = db.query(PostImage).filter(PostImage.post_id == post.id).all()
+            for img in post_images:
+                old_thumb = getattr(img, "thumbnail_url", None)
+                if isinstance(old_thumb, str) and old_thumb:
+                    superseded_thumbnails.append(old_thumb)
+                    img.thumbnail_url = None
+                if not getattr(img, "blurred_url", None):
+                    img.processing_status = ProcessingStatusEnum.pending
+                    needs_card_redaction = True
+
         db.commit()
         db.refresh(post)
+
+        for old_thumb in superseded_thumbnails:
+            try:
+                if not storage_client.delete_file(old_thumb):
+                    logger.warning(
+                        "Storage delete_file returned False for unredacted thumbnail %s after post %s became card post",
+                        old_thumb,
+                        post.id,
+                    )
+            except Exception as del_err:
+                logger.warning(
+                    "Failed to delete unredacted thumbnail %s after post %s became card post: %s",
+                    old_thumb,
+                    post.id,
+                    del_err,
+                )
+        if needs_card_redaction:
+            try:
+                ai_job_queue.enqueue_post_pipeline(
+                    post.id,
+                    force_reprocess=True,
+                    run_matching=True,
+                )
+            except Exception as q_err:
+                logger.warning(
+                    "Could not re-enqueue AI privacy redaction for reclassified card post %s: %s",
+                    post.id,
+                    q_err,
+                )
+
         return post
 
     @staticmethod
@@ -613,10 +676,44 @@ class PostService:
         _assert_post_owner_or_admin(post, current_user)
         _assert_not_closed_for_non_admin(post, current_user)
 
+        is_admin = getattr(current_user, "role", "user") == "admin"
+        if status == PostStatusEnum.closed and not is_admin:
+            raise PermissionError("Chỉ quản trị viên mới có quyền ẩn/khóa bài đăng kiểm duyệt.")
+
         prev_status = post.status
-        post.status = status
         if (
-            getattr(current_user, "role", "user") == "admin"
+            prev_status == PostStatusEnum.resolved
+            and status == PostStatusEnum.active
+            and not is_admin
+        ):
+            confirmed_handover = (
+                db.query(MatchResult)
+                .filter(
+                    MatchResult.status == MatchStatusEnum.confirmed,
+                    or_(
+                        MatchResult.lost_post_id == post.id,
+                        MatchResult.found_post_id == post.id,
+                    ),
+                )
+                .first()
+            )
+            if confirmed_handover is not None:
+                raise ValueError(
+                    "Bài đăng đã hoàn tất trao trả với đối phương, không thể tự ý mở lại một phía."
+                )
+
+        post.status = status
+        if is_admin and status == PostStatusEnum.closed and prev_status != PostStatusEnum.closed:
+            from app.services.admin_service import admin_service
+
+            admin_service._cascade_close_post_moderation(
+                db,
+                [post.id],
+                admin_user=current_user,
+            )
+
+        if (
+            is_admin
             and post.user_id is not None
             and post.user_id != current_user.id
             and prev_status != status

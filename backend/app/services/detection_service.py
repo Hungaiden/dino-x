@@ -324,24 +324,71 @@ class DetectionService:
                             image.id,
                             pub_err,
                         )
+                        blur_summary = {
+                            "status": "failed",
+                            "blurred_url": image.blurred_url,
+                            "thumbnail_url": image.thumbnail_url,
+                            "redacted_regions": 0,
+                            "error": str(pub_err),
+                        }
 
             # 8D. Chỉ đánh dấu `completed` SAU KHI hoàn tất Detection + CLIP + OCR + Blur / Public Copy.
-            # Nếu là ảnh thẻ và bước Blur lỗi (chưa có `blurred_url`), đánh `failed` để không fallback lộ ảnh gốc.
+            # - Nếu là ảnh thẻ mà OCR lỗi (kể cả 1 trong nhiều thẻ cùng ảnh) hoặc Blur lỗi -> đánh `failed`
+            #   và gỡ bỏ `blurred_url` bán phần (nếu có) để không lộ thẻ còn lại và để RQ tự động retry.
+            # - Ở chế độ 1-bucket (không có `private://`), nếu OCR đọc rỗng (`empty_skipped > 0`) và chưa che được
+            #   (`not has_blurred_copy`), đánh `failed` để không fallback công khai ảnh gốc chưa che.
+            # - Nếu là ảnh đồ thường ở Private Bucket mà xuất bản `thumbnail_url` thất bại -> đánh `failed`.
             has_blurred_copy = isinstance(image.blurred_url, str) and bool(image.blurred_url)
-            if is_card_image and blur_summary.get("status") == "failed" and not has_blurred_copy:
+            has_public_thumb = isinstance(image.thumbnail_url, str) and bool(image.thumbnail_url)
+            ocr_failed = int(ocr_summary.get("failed", 0) or 0) > 0
+            ocr_empty = int(ocr_summary.get("empty_skipped", 0) or 0) > 0
+            is_private_orig = is_private_storage_ref(image.original_url)
+            card_redaction_failed = is_card_image and (
+                ocr_failed
+                or (blur_summary.get("status") == "failed" and not has_blurred_copy)
+                or (not is_private_orig and ocr_empty and not has_blurred_copy)
+            )
+            normal_publish_failed = (
+                not is_card_image
+                and is_private_orig
+                and (blur_summary.get("status") == "failed" or not has_public_thumb)
+            )
+            partial_blurred_to_delete: str | None = None
+            if card_redaction_failed or normal_publish_failed:
+                if is_card_image and ocr_failed and has_blurred_copy:
+                    partial_blurred_to_delete = image.blurred_url
+                    image.blurred_url = None
                 image.processing_status = ProcessingStatusEnum.failed
             else:
                 image.processing_status = ProcessingStatusEnum.completed
             db.commit()
+
+            if partial_blurred_to_delete:
+                try:
+                    if not storage_client.delete_file(partial_blurred_to_delete):
+                        logger.warning(
+                            "Storage delete_file returned False for partial blurred image %s (image %s)",
+                            partial_blurred_to_delete,
+                            image.id,
+                        )
+                except Exception as del_err:
+                    logger.warning(
+                        "Failed to delete partial blurred image %s (image %s): %s",
+                        partial_blurred_to_delete,
+                        image.id,
+                        del_err,
+                    )
 
             # 9. [Optional Step 4 - Object Matching] Only run if explicitly requested.
             matching_summary = {"matches_created": 0, "matches_updated": 0}
             if run_matching:
                 matching_summary = matching_service.match_post_safely(db, post.id)
 
+            final_status = str(getattr(image.processing_status, "value", image.processing_status))
             logger.info(
-                "Image %s successfully processed. %d object(s) saved (specific_mode=%s, embedded=%d, ocr=%d, blur=%s).",
+                "Image %s finished with status=%s. %d object(s) saved (specific_mode=%s, embedded=%d, ocr=%d, blur=%s).",
                 image.id,
+                final_status,
                 len(created_objects),
                 is_specific_extracted,
                 embedding_summary.get("embedded", 0),
@@ -349,9 +396,9 @@ class DetectionService:
                 blur_summary.get("status"),
             )
 
-            return {
+            result_payload: dict[str, Any] = {
                 "image_id": str(image.id),
-                "status": "completed",
+                "status": final_status,
                 "fallback_mode": fallback_mode,
                 "blurred_url": image.blurred_url,
                 "detected_count": len(created_objects),
@@ -390,6 +437,19 @@ class DetectionService:
                     "matches_updated": matching_summary.get("matches_updated", 0),
                 },
             }
+            if final_status == ProcessingStatusEnum.failed.value:
+                ocr_errors = ocr_summary.get("errors") or []
+                first_ocr_err = (
+                    ocr_errors[0].get("error")
+                    if ocr_errors and isinstance(ocr_errors[0], dict)
+                    else None
+                )
+                result_payload["error"] = (
+                    blur_summary.get("error")
+                    or first_ocr_err
+                    or "Image privacy redaction or public publishing failed"
+                )
+            return result_payload
 
         except Exception as err:
             logger.exception("Detection error for image %s", image.id)

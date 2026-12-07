@@ -12,19 +12,20 @@ from redis import Redis
 from sqlalchemy import create_engine, text
 
 from alembic import command
-from tests.integration.safety import validate_test_database_url
+from tests.integration.safety import validate_test_database_url, validate_test_redis_url
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _resolve_validated_test_urls() -> tuple[str, str]:
     raw_db_url = os.environ.get("TEST_DATABASE_URL", "")
+    raw_redis_url = os.environ.get("TEST_REDIS_URL", "redis://127.0.0.1:6389/0")
     try:
         validated_db_url = validate_test_database_url(raw_db_url)
+        validated_redis_url = validate_test_redis_url(raw_redis_url)
     except ValueError as exc:
         pytest.exit(str(exc), returncode=2)
-    redis_url = os.environ.get("TEST_REDIS_URL", "redis://127.0.0.1:6389/0").strip()
-    return validated_db_url, redis_url
+    return validated_db_url, validated_redis_url
 
 
 class InMemoryS3Client:

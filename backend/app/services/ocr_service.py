@@ -69,6 +69,7 @@ class OCRService:
         post: Post | None = None,
         category_name: str | None = None,
         crop_bytes: bytes | None = None,
+        original_bytes: bytes | None = None,
         force_recompute: bool = False,
     ) -> tuple[CardOCRResult | None, str]:
         """
@@ -108,7 +109,13 @@ class OCRService:
                 return existing, "skipped"
 
         if crop_bytes is None:
-            crop_bytes = self._load_crop_bytes(db, obj)
+            if original_bytes is not None:
+                if obj.bbox and len(obj.bbox) == 4:
+                    crop_bytes = crop_image_bbox(original_bytes, obj.bbox)
+                else:
+                    crop_bytes = original_bytes
+            else:
+                crop_bytes = self._load_crop_bytes(db, obj)
 
         parsed = card_ocr_engine.extract_card(
             crop_bytes,
@@ -173,6 +180,20 @@ class OCRService:
         for obj in objects:
             object_id = obj.id
             try:
+                resolved_cat = category_name
+                if resolved_cat is None and post is not None and getattr(post, "category_id", None):
+                    cat_row = db.query(Category).filter(Category.id == post.category_id).first()
+                    resolved_cat = cat_row.name if cat_row else None
+
+                if not is_card_candidate(
+                    label=obj.label,
+                    title=post.title if post else None,
+                    description=post.description if post else None,
+                    category_name=resolved_cat,
+                ):
+                    summary["non_card_skipped"] += 1
+                    continue
+
                 crop_bytes = None
                 if original_bytes is not None:
                     if obj.bbox and len(obj.bbox) == 4:
@@ -184,7 +205,7 @@ class OCRService:
                     db,
                     obj,
                     post=post,
-                    category_name=category_name,
+                    category_name=resolved_cat,
                     crop_bytes=crop_bytes,
                     force_recompute=force_recompute,
                 )
@@ -361,6 +382,8 @@ class OCRService:
         )
         new_blurred_url = storage_client.get_file_url(saved_key)
         image.blurred_url = new_blurred_url
+        if getattr(image, "thumbnail_url", None):
+            image.thumbnail_url = None
 
         return new_blurred_url, "blurred", redacted_count
 
@@ -374,6 +397,7 @@ class OCRService:
     ) -> dict[str, Any]:
         """Chạy làm mờ ảnh thẻ an toàn, không bao giờ ném ngoại lệ ra ngoài làm gãy luồng AI chính."""
         old_blurred_url = image.blurred_url
+        old_thumbnail_url = getattr(image, "thumbnail_url", None)
         uploaded_new_url: str | None = None
         try:
             blurred_url, status, redacted_count = self.redact_post_image_cards(
@@ -388,13 +412,33 @@ class OCRService:
             if status == "blurred" or force_recompute:
                 db.commit()
 
-            # Chỉ xóa bản ảnh làm mờ cũ SAU KHI db.commit() đã thành công
+            # Chỉ xóa bản ảnh làm mờ / thumbnail cũ SAU KHI db.commit() đã thành công
             if force_recompute and old_blurred_url and old_blurred_url != image.blurred_url:
                 try:
                     storage_client.delete_file(old_blurred_url)
                 except Exception as del_err:
                     logger.debug(
                         "Failed to delete old blurred image %s: %s", old_blurred_url, del_err
+                    )
+            if (
+                status == "blurred"
+                and old_thumbnail_url
+                and old_thumbnail_url != image.blurred_url
+                and getattr(image, "thumbnail_url", None) is None
+            ):
+                try:
+                    if not storage_client.delete_file(old_thumbnail_url):
+                        logger.warning(
+                            "Storage delete_file returned False for superseded unredacted thumbnail %s (image %s)",
+                            old_thumbnail_url,
+                            image.id,
+                        )
+                except Exception as del_err:
+                    logger.warning(
+                        "Failed to delete superseded unredacted thumbnail %s (image %s): %s",
+                        old_thumbnail_url,
+                        image.id,
+                        del_err,
                     )
 
             return {
@@ -406,6 +450,8 @@ class OCRService:
         except Exception as err:
             db.rollback()
             image.blurred_url = old_blurred_url
+            if hasattr(image, "thumbnail_url"):
+                image.thumbnail_url = old_thumbnail_url
             if uploaded_new_url:
                 try:
                     storage_client.delete_file(uploaded_new_url)

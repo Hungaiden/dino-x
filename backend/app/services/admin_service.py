@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.ai.privacy.card_redactor import resolve_public_image_url
@@ -72,7 +73,13 @@ class AdminService:
             status="pending",
         )
         db.add(report)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError as err:
+            db.rollback()
+            raise FileExistsError(
+                "Bạn đã gửi báo cáo cho bài đăng này và đang chờ quản trị viên duyệt."
+            ) from err
         db.refresh(report)
         return report
 

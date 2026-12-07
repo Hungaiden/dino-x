@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import and_, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.ai.matching.scorer import (
@@ -393,11 +394,39 @@ class MatchingService:
                     category_score=scores["category_score"],
                     status=MatchStatusEnum.pending,
                 )
-                db.add(new_rec)
-                newly_created_matches.append(
-                    (lost_post_ref, found_post_ref, new_rec, float(scores["total_score"]))
-                )
-                created_count += 1
+                if isinstance(db, Session):
+                    try:
+                        with db.begin_nested():
+                            db.add(new_rec)
+                            db.flush()
+                        kept_match_ids.add(new_rec.id)
+                        newly_created_matches.append(
+                            (lost_post_ref, found_post_ref, new_rec, float(scores["total_score"]))
+                        )
+                        created_count += 1
+                    except IntegrityError:
+                        existing_concurrent = (
+                            db.query(MatchResult)
+                            .filter(
+                                MatchResult.lost_post_id == lost_post_id,
+                                MatchResult.found_post_id == found_post_id,
+                            )
+                            .first()
+                        )
+                        if existing_concurrent is not None:
+                            existing_concurrent.lost_object_id = lost_obj.id
+                            existing_concurrent.found_object_id = found_obj.id
+                            existing_concurrent.total_score = scores["total_score"]
+                            existing_concurrent.image_score = scores["image_score"]
+                            existing_concurrent.category_score = scores["category_score"]
+                            kept_match_ids.add(existing_concurrent.id)
+                            updated_count += 1
+                else:
+                    db.add(new_rec)
+                    newly_created_matches.append(
+                        (lost_post_ref, found_post_ref, new_rec, float(scores["total_score"]))
+                    )
+                    created_count += 1
 
         for rec in existing_rows:
             has_any_confirmation = bool(
@@ -592,8 +621,33 @@ class MatchingService:
                     category_score=float(scores["category_score"]),
                     status=MatchStatusEnum.pending,
                 )
-                db.add(new_rec)
-                total_created += 1
+                if isinstance(db, Session):
+                    try:
+                        with db.begin_nested():
+                            db.add(new_rec)
+                            db.flush()
+                        kept_ids.add(new_rec.id)
+                        total_created += 1
+                    except IntegrityError:
+                        existing_concurrent = (
+                            db.query(MatchResult)
+                            .filter(
+                                MatchResult.lost_post_id == lp_id,
+                                MatchResult.found_post_id == fp_id,
+                            )
+                            .first()
+                        )
+                        if existing_concurrent is not None:
+                            existing_concurrent.lost_object_id = lost_obj.id
+                            existing_concurrent.found_object_id = found_obj.id
+                            existing_concurrent.total_score = float(scores["total_score"])
+                            existing_concurrent.image_score = float(scores["image_score"])
+                            existing_concurrent.category_score = float(scores["category_score"])
+                            kept_ids.add(existing_concurrent.id)
+                            total_updated += 1
+                else:
+                    db.add(new_rec)
+                    total_created += 1
 
         for rec in existing_all:
             has_any_confirmation = bool(
@@ -766,6 +820,9 @@ class MatchingService:
         ocr_by_post = card_ocr_repo.get_by_post_ids(db, all_involved_post_ids)
         src_card_ocr = self._resolve_post_card_ocr(post, ocr_by_post)
 
+        viewer_is_admin = (
+            current_user is not None and getattr(current_user, "role", "user") == "admin"
+        )
         items: list[dict[str, Any]] = []
         for r in deduped_records:
             cand_post_id = r.found_post_id if is_source_lost else r.lost_post_id
@@ -774,6 +831,8 @@ class MatchingService:
 
             cand_post = cand_posts_map.get(cand_post_id) if cand_post_id else None
             if cand_post is None:
+                continue
+            if cand_post.status == PostStatusEnum.closed and not viewer_is_admin:
                 continue
 
             src_obj = objs_by_id.get(src_obj_id) if src_obj_id else None
@@ -1019,25 +1078,46 @@ class MatchingService:
     def _load_match_and_posts(
         self, db: Session, match_id: uuid.UUID, *, for_update: bool = False
     ) -> tuple[MatchResult, Post, Post]:
+        """
+        Tải MatchResult và 2 Post liên quan.
+        Khi `for_update=True` trên Session thật, LUÔN tuân thủ thứ tự khóa toàn cục:
+        1. Đọc `(lost_post_id, found_post_id)` không khóa.
+        2. Khóa 2 bản ghi `Post` theo thứ tự `Post.id ASC FOR UPDATE`.
+        3. Sau đó mới khóa `MatchResult` (`FOR UPDATE`).
+        Thứ tự khóa Post -> MatchResult này triệt tiêu hoàn toàn nguy cơ deadlock AB-BA
+        khi hai giao dịch trao trả có chung một bài đăng chạy đồng thời.
+        """
         if for_update and isinstance(db, Session):
-            record = (
-                db.query(MatchResult).filter(MatchResult.id == match_id).with_for_update().first()
+            pair_row = (
+                db.query(MatchResult.lost_post_id, MatchResult.found_post_id)
+                .filter(MatchResult.id == match_id)
+                .first()
             )
-        else:
-            record = match_result_repo.get(db, match_id)
-        if record is None:
-            raise LookupError(f"MatchResult {match_id} not found.")
-        post_ids = [pid for pid in (record.lost_post_id, record.found_post_id) if pid is not None]
-        if for_update and isinstance(db, Session):
+            if pair_row is None:
+                raise LookupError(f"MatchResult {match_id} not found.")
+            post_ids = sorted({pid for pid in (pair_row[0], pair_row[1]) if pid is not None})
             locked_posts = (
                 db.query(Post)
                 .filter(Post.id.in_(post_ids))
                 .order_by(Post.id.asc())
                 .with_for_update()
                 .all()
+                if post_ids
+                else []
             )
             posts = {p.id: p for p in locked_posts}
+            record = (
+                db.query(MatchResult).filter(MatchResult.id == match_id).with_for_update().first()
+            )
+            if record is None:
+                raise LookupError(f"MatchResult {match_id} not found.")
         else:
+            record = match_result_repo.get(db, match_id)
+            if record is None:
+                raise LookupError(f"MatchResult {match_id} not found.")
+            post_ids = [
+                pid for pid in (record.lost_post_id, record.found_post_id) if pid is not None
+            ]
             posts = {p.id: p for p in db.query(Post).filter(Post.id.in_(post_ids)).all()}
         lost_post = posts.get(record.lost_post_id)
         found_post = posts.get(record.found_post_id)
@@ -1270,20 +1350,22 @@ class MatchingService:
         lost_post.status = PostStatusEnum.resolved
         found_post.status = PostStatusEnum.resolved
 
-        competing_matches = (
-            db.query(MatchResult)
-            .filter(
-                MatchResult.id != record.id,
-                MatchResult.status != MatchStatusEnum.rejected,
-                or_(
-                    MatchResult.lost_post_id == lost_post.id,
-                    MatchResult.found_post_id == lost_post.id,
-                    MatchResult.lost_post_id == found_post.id,
-                    MatchResult.found_post_id == found_post.id,
-                ),
-            )
-            .all()
+        competing_query = db.query(MatchResult).filter(
+            MatchResult.id != record.id,
+            MatchResult.status != MatchStatusEnum.rejected,
+            or_(
+                MatchResult.lost_post_id == lost_post.id,
+                MatchResult.found_post_id == lost_post.id,
+                MatchResult.lost_post_id == found_post.id,
+                MatchResult.found_post_id == found_post.id,
+            ),
         )
+        if isinstance(db, Session):
+            competing_matches = (
+                competing_query.order_by(MatchResult.id.asc()).with_for_update().all()
+            )
+        else:
+            competing_matches = competing_query.all()
         claimed_competing_pairs: list[tuple[uuid.UUID, uuid.UUID]] = []
         for other in competing_matches:
             other_was_claimed = bool(
@@ -1478,6 +1560,8 @@ class MatchingService:
 
             if my_post is None or cp_post is None:
                 continue
+            if cp_post.status == PostStatusEnum.closed:
+                continue
 
             has_active_claim = (
                 bool(getattr(r, "lost_confirmed", False))
@@ -1498,7 +1582,11 @@ class MatchingService:
                 for u in (resolve_public_image_url(img, is_card_post=cp_is_card) for img in cp_imgs)
                 if u
             ]
-            unlocked = r.status == MatchStatusEnum.confirmed
+            unlocked = (
+                r.status == MatchStatusEnum.confirmed
+                and my_post.status != PostStatusEnum.closed
+                and cp_post.status != PostStatusEnum.closed
+            )
             is_handover_resolved = unlocked and (
                 my_post.status == PostStatusEnum.resolved
                 or cp_post.status == PostStatusEnum.resolved
