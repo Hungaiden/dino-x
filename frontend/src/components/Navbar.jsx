@@ -12,7 +12,8 @@ import {
   User as UserIcon,
   X,
 } from 'lucide-react';
-import { useAuth } from '../context/AuthContext';
+import { useAuth } from '../context/useAuth';
+import NotificationBell from './NotificationBell';
 
 const navLinkClass = ({ isActive }) =>
   `flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-semibold transition-colors ${
@@ -84,6 +85,7 @@ const Navbar = () => {
 
           {isAuthenticated ? (
             <div className="flex items-center gap-2 pl-2 border-l border-slate-200">
+              <NotificationBell />
               <Link
                 to="/my-posts"
                 className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl hover:bg-slate-100 transition-colors"
@@ -127,15 +129,18 @@ const Navbar = () => {
           )}
         </div>
 
-        {/* Mobile menu button */}
-        <button
-          type="button"
-          onClick={() => setMobileOpen((prev) => !prev)}
-          className="md:hidden p-2 rounded-xl text-[#3e4947] hover:bg-slate-100"
-          aria-label="Mở menu"
-        >
-          {mobileOpen ? <X size={22} /> : <Menu size={22} />}
-        </button>
+        {/* Mobile actions: notification bell + menu button */}
+        <div className="md:hidden flex items-center gap-1">
+          {isAuthenticated && <NotificationBell />}
+          <button
+            type="button"
+            onClick={() => setMobileOpen((prev) => !prev)}
+            className="p-2 rounded-xl text-[#3e4947] hover:bg-slate-100"
+            aria-label="Mở menu"
+          >
+            {mobileOpen ? <X size={22} /> : <Menu size={22} />}
+          </button>
+        </div>
       </div>
 
       {/* Mobile drawer */}

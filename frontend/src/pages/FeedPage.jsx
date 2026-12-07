@@ -1,39 +1,71 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import React, { useEffect, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
+  AlertTriangle,
   CheckCircle2,
   Compass,
   HandHeart,
   Loader2,
+  RefreshCw,
   Search,
   SearchAlert,
   ShieldCheck,
 } from 'lucide-react';
-import { getCategories, listPosts } from '../api/client';
+import { extractApiErrorMessage, getCategories, listPosts } from '../api/client';
 import PostCard from '../components/PostCard';
 
 const PAGE_SIZE = 16;
+const VALID_TYPES = new Set(['all', 'lost', 'found']);
+const VALID_STATUSES = new Set(['active', 'resolved']);
 
 const FeedPage = () => {
+  const [searchParams, setSearchParams] = useSearchParams();
   const [categories, setCategories] = useState([]);
   const [posts, setPosts] = useState([]);
   const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const [loadedKey, setLoadedKey] = useState('');
+  const [loadError, setLoadError] = useState('');
+  const [reloadTick, setReloadTick] = useState(0);
 
-  const [postType, setPostType] = useState('all'); // 'all' | 'lost' | 'found'
-  const [categoryId, setCategoryId] = useState('');
-  const [statusFilter, setStatusFilter] = useState('active'); // 'active' | 'resolved'
-  const [searchInput, setSearchInput] = useState('');
-  const [debouncedSearch, setDebouncedSearch] = useState('');
-  const [page, setPage] = useState(0);
+  const rawType = searchParams.get('type') || 'all';
+  const postType = VALID_TYPES.has(rawType) ? rawType : 'all';
+  const categoryId = searchParams.get('category') || '';
+  const rawStatus = searchParams.get('status') || 'active';
+  const statusFilter = VALID_STATUSES.has(rawStatus) ? rawStatus : 'active';
+  const urlQuery = searchParams.get('q') || '';
+  const rawPage = Number.parseInt(searchParams.get('page') || '0', 10);
+  const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 0;
+
+  const [searchDraft, setSearchDraft] = useState({ baseUrlQuery: urlQuery, value: urlQuery });
+  const searchInput = searchDraft.baseUrlQuery === urlQuery ? searchDraft.value : urlQuery;
+  const setSearchInput = (nextValue) =>
+    setSearchDraft({ baseUrlQuery: urlQuery, value: nextValue });
+
+  const updateUrlParams = (patch) => {
+    const next = new URLSearchParams(searchParams);
+    Object.entries(patch).forEach(([k, v]) => {
+      if (v === undefined || v === null || v === '' || (k === 'type' && v === 'all') || (k === 'status' && v === 'active') || (k === 'page' && Number(v) === 0)) {
+        next.delete(k);
+      } else {
+        next.set(k, String(v));
+      }
+    });
+    setSearchParams(next, { replace: true });
+  };
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      setDebouncedSearch(searchInput.trim());
-      setPage(0);
+    const trimmed = searchInput.trim();
+    if (trimmed === urlQuery) return undefined;
+    const timer = window.setTimeout(() => {
+      const next = new URLSearchParams(searchParams);
+      if (trimmed) next.set('q', trimmed);
+      else next.delete('q');
+      next.delete('page');
+      setSearchDraft({ baseUrlQuery: trimmed, value: trimmed });
+      setSearchParams(next, { replace: true });
     }, 300);
-    return () => clearTimeout(timer);
-  }, [searchInput]);
+    return () => window.clearTimeout(timer);
+  }, [searchInput, urlQuery, searchParams, setSearchParams]);
 
   useEffect(() => {
     getCategories()
@@ -41,38 +73,46 @@ const FeedPage = () => {
       .catch(() => setCategories([]));
   }, []);
 
-  const fetchFeed = useCallback(async () => {
-    setLoading(true);
-    try {
-      const params = {
-        status: statusFilter,
-        skip: page * PAGE_SIZE,
-        limit: PAGE_SIZE,
-      };
-      if (postType !== 'all') params.post_type = postType;
-      if (categoryId) params.category_id = categoryId;
-      if (debouncedSearch) params.search = debouncedSearch;
-
-      const data = await listPosts(params);
-      setPosts(data.items || []);
-      setTotal(data.total || 0);
-    } catch {
-      setPosts([]);
-      setTotal(0);
-    } finally {
-      setLoading(false);
-    }
-  }, [postType, categoryId, statusFilter, debouncedSearch, page]);
+  const requestKey = `${postType}|${categoryId}|${statusFilter}|${urlQuery}|${page}|${reloadTick}`;
 
   useEffect(() => {
-    fetchFeed();
-  }, [fetchFeed]);
+    let cancelled = false;
+    const params = {
+      status: statusFilter,
+      skip: page * PAGE_SIZE,
+      limit: PAGE_SIZE,
+    };
+    if (postType !== 'all') params.post_type = postType;
+    if (categoryId) params.category_id = categoryId;
+    if (urlQuery) params.search = urlQuery;
 
+    listPosts(params)
+      .then((data) => {
+        if (cancelled) return;
+        setPosts(data.items || []);
+        setTotal(data.total || 0);
+        setLoadError('');
+        setLoadedKey(requestKey);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setPosts([]);
+        setTotal(0);
+        setLoadError(extractApiErrorMessage(err, 'Không thể tải danh sách bài đăng.'));
+        setLoadedKey(requestKey);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [postType, categoryId, statusFilter, urlQuery, page, requestKey]);
+
+  const loading = loadedKey !== requestKey;
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
-      {/* Compact Hero Banner matching Figma 1:2 */}
+      {/* Compact Hero Banner */}
       <section className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-[#0d1c2e] via-[#0f3d3e] to-[#0f766e] text-white p-6 sm:p-8 shadow-lg shadow-slate-200/70">
         <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
           <div className="max-w-2xl space-y-3">
@@ -108,7 +148,11 @@ const FeedPage = () => {
                 <CheckCircle2 size={14} className="text-emerald-300" /> AI đối chiếu đa tín hiệu
               </span>
               <span>•</span>
-              <span>{categories.length || 12} danh mục phổ biến</span>
+              <span>
+                {categories.length > 0
+                  ? `${categories.length} danh mục phổ biến`
+                  : 'Nhiều danh mục phổ biến'}
+              </span>
             </div>
           </div>
         </div>
@@ -117,7 +161,6 @@ const FeedPage = () => {
       {/* Filter & Search Bar */}
       <section className="bg-white rounded-2xl border border-slate-200/90 p-4 space-y-4 shadow-xs">
         <div className="flex flex-col lg:flex-row gap-3 items-stretch lg:items-center justify-between">
-          {/* Type segmented tabs */}
           <div className="inline-flex p-1 bg-slate-100 rounded-xl shrink-0">
             {[
               { id: 'all', label: 'Tất cả' },
@@ -127,10 +170,7 @@ const FeedPage = () => {
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => {
-                  setPostType(tab.id);
-                  setPage(0);
-                }}
+                onClick={() => updateUrlParams({ type: tab.id, page: 0 })}
                 className={`px-4 py-2 rounded-lg text-xs sm:text-sm font-bold transition-all cursor-pointer ${
                   postType === tab.id
                     ? tab.id === 'lost'
@@ -144,7 +184,6 @@ const FeedPage = () => {
             ))}
           </div>
 
-          {/* Search input */}
           <div className="relative flex-1">
             <Search
               size={17}
@@ -159,14 +198,10 @@ const FeedPage = () => {
             />
           </div>
 
-          {/* Status toggle & Map link */}
           <div className="flex items-center gap-2 shrink-0">
             <select
               value={statusFilter}
-              onChange={(e) => {
-                setStatusFilter(e.target.value);
-                setPage(0);
-              }}
+              onChange={(e) => updateUrlParams({ status: e.target.value, page: 0 })}
               className="px-3 py-2.5 rounded-xl border border-slate-200 text-sm font-semibold text-[#3e4947] bg-white focus:outline-none focus:border-[#0f766e]"
             >
               <option value="active">Đang tìm kiếm</option>
@@ -186,10 +221,7 @@ const FeedPage = () => {
         <div className="flex items-center gap-2 overflow-x-auto pb-1">
           <button
             type="button"
-            onClick={() => {
-              setCategoryId('');
-              setPage(0);
-            }}
+            onClick={() => updateUrlParams({ category: '', page: 0 })}
             className={`px-3.5 py-1.5 rounded-full text-xs font-bold whitespace-nowrap border transition-colors cursor-pointer ${
               categoryId === ''
                 ? 'bg-[#0d1c2e] text-white border-[#0d1c2e]'
@@ -202,10 +234,7 @@ const FeedPage = () => {
             <button
               key={cat.id}
               type="button"
-              onClick={() => {
-                setCategoryId(cat.id);
-                setPage(0);
-              }}
+              onClick={() => updateUrlParams({ category: cat.id, page: 0 })}
               className={`px-3.5 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap border transition-colors cursor-pointer ${
                 categoryId === cat.id
                   ? 'bg-[#0f766e] text-white border-[#0f766e]'
@@ -222,18 +251,33 @@ const FeedPage = () => {
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2.5">
           <h2 className="text-lg font-extrabold text-[#0d1c2e]">Tin đăng mới cập nhật</h2>
-          <span className="px-2.5 py-0.5 rounded-full bg-[#f0fdfa] border border-[#ccfbf1] text-xs font-bold text-[#0f766e]">
-            {total} tin
-          </span>
+          {!loadError && (
+            <span className="px-2.5 py-0.5 rounded-full bg-[#f0fdfa] border border-[#ccfbf1] text-xs font-bold text-[#0f766e]">
+              {total} tin
+            </span>
+          )}
         </div>
         <span className="text-xs font-medium text-[#64748b]">Sắp xếp: Mới nhất</span>
       </div>
 
-      {/* Posts Grid */}
+      {/* Posts Grid / Error / Empty */}
       {loading ? (
         <div className="py-20 flex flex-col items-center justify-center text-[#64748b] gap-3">
           <Loader2 size={28} className="animate-spin text-[#0f766e]" />
           <p className="text-sm font-medium">Đang tải bảng tin...</p>
+        </div>
+      ) : loadError ? (
+        <div className="bg-white rounded-3xl border border-red-200 p-12 text-center space-y-3">
+          <AlertTriangle size={28} className="text-[#dc2626] mx-auto" />
+          <p className="text-base font-bold text-[#0d1c2e]">Không thể tải bảng tin</p>
+          <p className="text-sm text-[#64748b]">{loadError}</p>
+          <button
+            type="button"
+            onClick={() => setReloadTick((t) => t + 1)}
+            className="inline-flex items-center gap-1.5 mt-2 px-5 py-2.5 rounded-xl bg-[#0f766e] hover:bg-[#005c55] text-white text-sm font-bold cursor-pointer"
+          >
+            <RefreshCw size={15} /> Thử lại
+          </button>
         </div>
       ) : posts.length === 0 ? (
         <div className="bg-white rounded-3xl border border-slate-200 p-12 text-center space-y-3">
@@ -256,13 +300,12 @@ const FeedPage = () => {
             ))}
           </div>
 
-          {/* Pagination */}
           {totalPages > 1 && (
             <div className="flex items-center justify-center gap-3 pt-4">
               <button
                 type="button"
                 disabled={page === 0}
-                onClick={() => setPage((p) => Math.max(0, p - 1))}
+                onClick={() => updateUrlParams({ page: Math.max(0, page - 1) })}
                 className="px-4 py-2 rounded-xl border border-slate-200 bg-white text-sm font-semibold text-[#3e4947] disabled:opacity-40 hover:border-[#0f766e] cursor-pointer"
               >
                 Trước
@@ -273,7 +316,7 @@ const FeedPage = () => {
               <button
                 type="button"
                 disabled={page + 1 >= totalPages}
-                onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+                onClick={() => updateUrlParams({ page: Math.min(totalPages - 1, page + 1) })}
                 className="px-4 py-2 rounded-xl border border-slate-200 bg-white text-sm font-semibold text-[#3e4947] disabled:opacity-40 hover:border-[#0f766e] cursor-pointer"
               >
                 Sau

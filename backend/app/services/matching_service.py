@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import and_, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.ai.matching.scorer import (
@@ -16,8 +17,12 @@ from app.ai.matching.scorer import (
     compute_multi_image_algorithms,
     evaluate_route_match,
 )
-from app.ai.ocr.card_parser import extract_card_info_from_post_text
-from app.ai.privacy.card_redactor import resolve_public_crop_url, resolve_public_image_url
+from app.ai.ocr.card_parser import ParsedCardInfo, extract_card_info_from_post_text
+from app.ai.privacy.card_redactor import (
+    is_card_post_context,
+    resolve_public_crop_url,
+    resolve_public_image_url,
+)
 from app.models.category import Category
 from app.models.detected_object import DetectedObject
 from app.models.enums import MatchStatusEnum, PostStatusEnum, PostTypeEnum
@@ -30,6 +35,7 @@ from app.repositories.card_ocr_repo import card_ocr_repo
 from app.repositories.detected_object_repo import detected_object_repo
 from app.repositories.match_result_repo import match_result_repo
 from app.repositories.user_repo import user_repo
+from app.services.notification_service import notification_service
 
 logger = logging.getLogger(__name__)
 
@@ -78,22 +84,114 @@ class MatchingService:
             return algorithm
         return DEFAULT_PRODUCTION_ALGORITHM
 
+    _SPECIFIC_CARD_TYPES = {"cccd", "student_card", "bank_card", "driver_license"}
+
     def _resolve_post_card_ocr(
         self,
         post: Post,
         ocr_by_post: dict[uuid.UUID, list[Any]],
     ) -> Any | None:
-        """Ưu tiên bản ghi CardOCRResult từ ảnh (độ tin cậy cao nhất); nếu chưa có thì bóc tách từ text."""
+        """
+        Ưu tiên bản ghi CardOCRResult từ ảnh (độ tin cậy cao nhất) và tự động gộp bổ sung
+        các trường định danh còn thiếu từ tiêu đề/mô tả bài đăng (phục vụ ca ảnh cũ bị mờ).
+        """
         recs = ocr_by_post.get(post.id, [])
-        if recs:
-            return max(
-                recs,
-                key=lambda r: (
-                    1 if (r.card_number_hash or r.holder_name_norm) else 0,
-                    float(r.ocr_confidence or 0.0),
-                ),
-            )
-        return extract_card_info_from_post_text(post.title, post.description)
+        text_info = extract_card_info_from_post_text(post.title, post.description)
+        if not recs:
+            return text_info
+
+        best_rec = max(
+            recs,
+            key=lambda r: (
+                1
+                if (getattr(r, "card_number_hash", None) or getattr(r, "holder_name_norm", None))
+                else 0,
+                1 if getattr(r, "card_number_last4", None) else 0,
+                float(getattr(r, "ocr_confidence", None) or 0.0),
+            ),
+        )
+        if text_info is None:
+            return best_rec
+
+        img_type = (getattr(best_rec, "card_type", None) or "").strip().lower()
+        txt_type = (getattr(text_info, "card_type", None) or "").strip().lower()
+        if (
+            img_type in self._SPECIFIC_CARD_TYPES
+            and txt_type in self._SPECIFIC_CARD_TYPES
+            and img_type != txt_type
+        ):
+            return best_rec
+
+        merged_type = (
+            txt_type
+            if (not img_type or img_type == "other_card") and txt_type in self._SPECIFIC_CARD_TYPES
+            else (img_type or txt_type or "other_card")
+        )
+        rec_name_norm = getattr(best_rec, "holder_name_norm", None)
+        rec_name = getattr(best_rec, "holder_name", None)
+        rec_last4 = getattr(best_rec, "card_number_last4", None)
+        rec_hash = getattr(best_rec, "card_number_hash", None)
+        rec_masked = getattr(best_rec, "card_number_masked", None)
+        rec_org = getattr(best_rec, "issuer_org", None)
+        rec_org_norm = getattr(best_rec, "issuer_org_norm", None)
+        rec_dob = getattr(best_rec, "birth_or_expiry", None)
+        rec_conf = float(getattr(best_rec, "ocr_confidence", None) or 0.0)
+
+        txt_name_norm = getattr(text_info, "holder_name_norm", None)
+        txt_name = getattr(text_info, "holder_name", None)
+        txt_last4 = getattr(text_info, "card_number_last4", None)
+        txt_hash = getattr(text_info, "card_number_hash", None)
+        txt_masked = getattr(text_info, "card_number_masked", None)
+        txt_org = getattr(text_info, "issuer_org", None)
+        txt_org_norm = getattr(text_info, "issuer_org_norm", None)
+        txt_dob = getattr(text_info, "birth_or_expiry", None)
+
+        can_fill_number = not rec_last4 or (
+            bool(txt_last4) and str(rec_last4).strip().upper() == str(txt_last4).strip().upper()
+        )
+        merged_name_norm = rec_name_norm or txt_name_norm
+        merged_name = rec_name or (txt_name if not rec_name_norm else None)
+        merged_last4 = rec_last4 or txt_last4
+        merged_hash = rec_hash or (txt_hash if can_fill_number else None)
+        merged_masked = rec_masked or (txt_masked if can_fill_number else None)
+        merged_org_norm = rec_org_norm or txt_org_norm
+        merged_org = rec_org or (txt_org if not rec_org_norm else None)
+        merged_dob = rec_dob or txt_dob
+
+        supplemented_identity = bool(
+            (not rec_name_norm and merged_name_norm)
+            or (not rec_last4 and merged_last4)
+            or (not rec_hash and merged_hash)
+        )
+        changed = bool(
+            supplemented_identity
+            or merged_type != (img_type or "other_card")
+            or (not rec_org_norm and merged_org_norm)
+            or (not rec_dob and merged_dob)
+        )
+        if not changed:
+            return best_rec
+
+        merged_conf = (
+            max(rec_conf, float(getattr(text_info, "ocr_confidence", None) or 1.0))
+            if supplemented_identity
+            else rec_conf
+        )
+        return ParsedCardInfo(
+            card_type=merged_type,
+            holder_name=merged_name,
+            holder_name_norm=merged_name_norm,
+            card_number_masked=merged_masked,
+            card_number_last4=merged_last4,
+            card_number_hash=merged_hash,
+            issuer_org=merged_org,
+            issuer_org_norm=merged_org_norm,
+            birth_or_expiry=merged_dob,
+            raw_ocr_text=getattr(best_rec, "raw_ocr_text", None) or "",
+            ocr_confidence=merged_conf,
+            auto_description=getattr(best_rec, "auto_description", None) or "",
+            extracted_metadata={"source": "image_and_post_text"},
+        )
 
     def _get_post_embedded_objects(
         self,
@@ -220,6 +318,17 @@ class MatchingService:
             raise LookupError(f"Post {post_id} not found.")
 
         selected_algo = self._resolve_algorithm(algorithm)
+        if post.status != PostStatusEnum.active:
+            return {
+                "post_id": str(post.id),
+                "post_type": post.post_type,
+                "algorithm": selected_algo,
+                "source_objects_total": 0,
+                "source_objects_embedded": 0,
+                "matches_created": 0,
+                "matches_updated": 0,
+            }
+
         target_post_type = (
             PostTypeEnum.found if post.post_type == PostTypeEnum.lost else PostTypeEnum.lost
         )
@@ -336,6 +445,7 @@ class MatchingService:
         created_count = 0
         updated_count = 0
         kept_match_ids: set[uuid.UUID] = set()
+        newly_created_matches: list[tuple[Post, Post, MatchResult, float]] = []
 
         # Bài Lost giữ top_k gợi ý tốt nhất; bài Found chạy ngầm cần đẩy vào TẤT CẢ bài Lost đạt ngưỡng
         selected_candidates = (
@@ -345,8 +455,10 @@ class MatchingService:
         for cand_post, lost_obj, found_obj, scores in selected_candidates:
             if is_source_lost:
                 lost_post_id, found_post_id = post.id, cand_post.id
+                lost_post_ref, found_post_ref = post, cand_post
             else:
                 lost_post_id, found_post_id = cand_post.id, post.id
+                lost_post_ref, found_post_ref = cand_post, post
 
             pair_key = (lost_post_id, found_post_id)
             existing_list = existing_by_pair.get(pair_key, [])
@@ -364,6 +476,7 @@ class MatchingService:
                 updated_count += 1
             else:
                 new_rec = MatchResult(
+                    id=uuid.uuid4(),
                     lost_post_id=lost_post_id,
                     found_post_id=found_post_id,
                     lost_object_id=lost_obj.id,
@@ -373,8 +486,39 @@ class MatchingService:
                     category_score=scores["category_score"],
                     status=MatchStatusEnum.pending,
                 )
-                db.add(new_rec)
-                created_count += 1
+                if isinstance(db, Session):
+                    try:
+                        with db.begin_nested():
+                            db.add(new_rec)
+                            db.flush()
+                        kept_match_ids.add(new_rec.id)
+                        newly_created_matches.append(
+                            (lost_post_ref, found_post_ref, new_rec, float(scores["total_score"]))
+                        )
+                        created_count += 1
+                    except IntegrityError:
+                        existing_concurrent = (
+                            db.query(MatchResult)
+                            .filter(
+                                MatchResult.lost_post_id == lost_post_id,
+                                MatchResult.found_post_id == found_post_id,
+                            )
+                            .first()
+                        )
+                        if existing_concurrent is not None:
+                            existing_concurrent.lost_object_id = lost_obj.id
+                            existing_concurrent.found_object_id = found_obj.id
+                            existing_concurrent.total_score = scores["total_score"]
+                            existing_concurrent.image_score = scores["image_score"]
+                            existing_concurrent.category_score = scores["category_score"]
+                            kept_match_ids.add(existing_concurrent.id)
+                            updated_count += 1
+                else:
+                    db.add(new_rec)
+                    newly_created_matches.append(
+                        (lost_post_ref, found_post_ref, new_rec, float(scores["total_score"]))
+                    )
+                    created_count += 1
 
         for rec in existing_rows:
             has_any_confirmation = bool(
@@ -386,6 +530,19 @@ class MatchingService:
                 and rec.id not in kept_match_ids
             ):
                 db.delete(rec)
+
+        if newly_created_matches:
+            if isinstance(db, Session):
+                db.flush()
+            for lost_p, found_p, match_rec, score in newly_created_matches:
+                if score >= DEFAULT_UI_MIN_SCORE:
+                    notification_service.notify_match_suggested(
+                        db,
+                        lost_post=lost_p,
+                        found_post=found_p,
+                        match_id=match_rec.id,
+                        total_score=score,
+                    )
 
         db.commit()
         return {
@@ -495,8 +652,12 @@ class MatchingService:
                 if eval_res is not None:
                     pair_eval_cache[(lp.id, fp.id)] = eval_res
 
+        scoped_lost_posts = lost_posts[:limit_posts]
+        scoped_found_posts = found_posts[:limit_posts]
+        scoped_post_ids = {p.id for p in scoped_lost_posts} | {p.id for p in scoped_found_posts}
+
         selected_pairs: set[tuple[uuid.UUID, uuid.UUID]] = set()
-        for lp in lost_posts[:limit_posts]:
+        for lp in scoped_lost_posts:
             cands = [
                 (fp.id, float(pair_eval_cache[(lp.id, fp.id)]["scores"]["total_score"]))
                 for fp in found_posts
@@ -507,7 +668,7 @@ class MatchingService:
             for fp_id, _ in cands[:top_k]:
                 selected_pairs.add((lp.id, fp_id))
 
-        for fp in found_posts[:limit_posts]:
+        for fp in scoped_found_posts:
             cands = [
                 (lp.id, float(pair_eval_cache[(lp.id, fp.id)]["scores"]["total_score"]))
                 for lp in lost_posts
@@ -552,11 +713,45 @@ class MatchingService:
                     category_score=float(scores["category_score"]),
                     status=MatchStatusEnum.pending,
                 )
-                db.add(new_rec)
-                total_created += 1
+                if isinstance(db, Session):
+                    try:
+                        with db.begin_nested():
+                            db.add(new_rec)
+                            db.flush()
+                        kept_ids.add(new_rec.id)
+                        total_created += 1
+                    except IntegrityError:
+                        existing_concurrent = (
+                            db.query(MatchResult)
+                            .filter(
+                                MatchResult.lost_post_id == lp_id,
+                                MatchResult.found_post_id == fp_id,
+                            )
+                            .first()
+                        )
+                        if existing_concurrent is not None:
+                            existing_concurrent.lost_object_id = lost_obj.id
+                            existing_concurrent.found_object_id = found_obj.id
+                            existing_concurrent.total_score = float(scores["total_score"])
+                            existing_concurrent.image_score = float(scores["image_score"])
+                            existing_concurrent.category_score = float(scores["category_score"])
+                            kept_ids.add(existing_concurrent.id)
+                            total_updated += 1
+                else:
+                    db.add(new_rec)
+                    total_created += 1
 
         for rec in existing_all:
-            if rec.status == MatchStatusEnum.pending and rec.id not in kept_ids:
+            has_any_confirmation = bool(
+                getattr(rec, "lost_confirmed", False) or getattr(rec, "found_confirmed", False)
+            )
+            in_scope = rec.lost_post_id in scoped_post_ids or rec.found_post_id in scoped_post_ids
+            if (
+                rec.status == MatchStatusEnum.pending
+                and not has_any_confirmation
+                and in_scope
+                and rec.id not in kept_ids
+            ):
                 db.delete(rec)
 
         db.commit()
@@ -618,10 +813,11 @@ class MatchingService:
         is_source_lost = post.post_type == PostTypeEnum.lost
 
         query = db.query(MatchResult).filter(
+            MatchResult.status != MatchStatusEnum.rejected,
             or_(
                 MatchResult.lost_post_id == post.id,
                 MatchResult.found_post_id == post.id,
-            )
+            ),
         )
         # Bài Nhặt được (found): KHÔNG trả gợi ý AI thô; CHỈ trả yêu cầu nhận đồ đã được người mất gửi xác minh
         if not is_source_lost:
@@ -633,6 +829,7 @@ class MatchingService:
             )
 
         records = query.order_by(MatchResult.total_score.desc()).all()
+        records = [r for r in records if r.status != MatchStatusEnum.rejected]
         if not is_source_lost:
             records = [
                 r
@@ -715,6 +912,9 @@ class MatchingService:
         ocr_by_post = card_ocr_repo.get_by_post_ids(db, all_involved_post_ids)
         src_card_ocr = self._resolve_post_card_ocr(post, ocr_by_post)
 
+        viewer_is_admin = (
+            current_user is not None and getattr(current_user, "role", "user") == "admin"
+        )
         items: list[dict[str, Any]] = []
         for r in deduped_records:
             cand_post_id = r.found_post_id if is_source_lost else r.lost_post_id
@@ -723,6 +923,8 @@ class MatchingService:
 
             cand_post = cand_posts_map.get(cand_post_id) if cand_post_id else None
             if cand_post is None:
+                continue
+            if cand_post.status == PostStatusEnum.closed and not viewer_is_admin:
                 continue
 
             src_obj = objs_by_id.get(src_obj_id) if src_obj_id else None
@@ -792,12 +994,31 @@ class MatchingService:
                 continue
 
             cat_name = None
+            raw_cat_name = None
             if cand_post.category_id and cand_post.category_id in categories_map:
                 cat = categories_map[cand_post.category_id]
                 cat_name = cat.name_vi or cat.name
+                raw_cat_name = cat.name
 
+            src_cat = (
+                categories_map.get(post.category_id)
+                if post.category_id and post.category_id in categories_map
+                else None
+            )
+            src_is_card = is_card_post_context(
+                post.title, post.description, src_cat.name if src_cat else None
+            )
+            cand_is_card = is_card_post_context(
+                cand_post.title, cand_post.description, raw_cat_name
+            )
             cand_images = images_by_post.get(cand_post.id, [])
-            image_urls = [u for u in (resolve_public_image_url(img) for img in cand_images) if u]
+            image_urls = [
+                u
+                for u in (
+                    resolve_public_image_url(img, is_card_post=cand_is_card) for img in cand_images
+                )
+                if u
+            ]
             primary_img_url = image_urls[0] if image_urls else None
 
             cand_author = users_map.get(cand_post.user_id) if cand_post.user_id else None
@@ -882,7 +1103,9 @@ class MatchingService:
                             "label": src_obj.label,
                             "confidence": float(src_obj.confidence),
                             "crop_image_url": resolve_public_crop_url(
-                                src_obj, images_by_id.get(src_obj.image_id)
+                                src_obj,
+                                images_by_id.get(src_obj.image_id),
+                                is_card_post=src_is_card,
                             ),
                         }
                         if src_obj
@@ -894,7 +1117,9 @@ class MatchingService:
                             "label": cand_obj.label,
                             "confidence": float(cand_obj.confidence),
                             "crop_image_url": resolve_public_crop_url(
-                                cand_obj, images_by_id.get(cand_obj.image_id)
+                                cand_obj,
+                                images_by_id.get(cand_obj.image_id),
+                                is_card_post=cand_is_card,
                             ),
                         }
                         if cand_obj
@@ -932,23 +1157,60 @@ class MatchingService:
             )
 
         items.sort(key=lambda item: item["scores"]["total_score"], reverse=True)
+        total_matches = len(items)
         items = items[:limit]
 
         return {
             "post_id": str(post.id),
             "post_type": post.post_type,
-            "total": len(items),
+            "total": total_matches,
             "items": items,
         }
 
     def _load_match_and_posts(
-        self, db: Session, match_id: uuid.UUID
+        self, db: Session, match_id: uuid.UUID, *, for_update: bool = False
     ) -> tuple[MatchResult, Post, Post]:
-        record = match_result_repo.get(db, match_id)
-        if record is None:
-            raise LookupError(f"MatchResult {match_id} not found.")
-        post_ids = [pid for pid in (record.lost_post_id, record.found_post_id) if pid is not None]
-        posts = {p.id: p for p in db.query(Post).filter(Post.id.in_(post_ids)).all()}
+        """
+        Tải MatchResult và 2 Post liên quan.
+        Khi `for_update=True` trên Session thật, LUÔN tuân thủ thứ tự khóa toàn cục:
+        1. Đọc `(lost_post_id, found_post_id)` không khóa.
+        2. Khóa 2 bản ghi `Post` theo thứ tự `Post.id ASC FOR UPDATE`.
+        3. Sau đó mới khóa `MatchResult` (`FOR UPDATE`).
+        Thứ tự khóa Post -> MatchResult này triệt tiêu hoàn toàn nguy cơ deadlock AB-BA
+        khi hai giao dịch trao trả có chung một bài đăng chạy đồng thời.
+        """
+        if for_update and isinstance(db, Session):
+            pair_row = (
+                db.query(MatchResult.lost_post_id, MatchResult.found_post_id)
+                .filter(MatchResult.id == match_id)
+                .first()
+            )
+            if pair_row is None:
+                raise LookupError(f"MatchResult {match_id} not found.")
+            post_ids = sorted({pid for pid in (pair_row[0], pair_row[1]) if pid is not None})
+            locked_posts = (
+                db.query(Post)
+                .filter(Post.id.in_(post_ids))
+                .order_by(Post.id.asc())
+                .with_for_update()
+                .all()
+                if post_ids
+                else []
+            )
+            posts = {p.id: p for p in locked_posts}
+            record = (
+                db.query(MatchResult).filter(MatchResult.id == match_id).with_for_update().first()
+            )
+            if record is None:
+                raise LookupError(f"MatchResult {match_id} not found.")
+        else:
+            record = match_result_repo.get(db, match_id)
+            if record is None:
+                raise LookupError(f"MatchResult {match_id} not found.")
+            post_ids = [
+                pid for pid in (record.lost_post_id, record.found_post_id) if pid is not None
+            ]
+            posts = {p.id: p for p in db.query(Post).filter(Post.id.in_(post_ids)).all()}
         lost_post = posts.get(record.lost_post_id)
         found_post = posts.get(record.found_post_id)
         if lost_post is None or found_post is None:
@@ -986,13 +1248,26 @@ class MatchingService:
         - Chỉ khi CẢ HAI phía cùng xác nhận (kể cả khi 1 trong 2 chủ bài có role='admin') thì mới
           chuyển sang `confirmed` và mở khóa thông tin liên hệ (SĐT/Email) của đối phương.
         """
-        record, lost_post, found_post = self._load_match_and_posts(db, match_id)
+        record, lost_post, found_post = self._load_match_and_posts(db, match_id, for_update=True)
         side = self._resolve_actor_side(lost_post, found_post, current_user)
 
         if record.status == MatchStatusEnum.rejected:
             raise ValueError("Gợi ý ghép cặp này đã bị từ chối trước đó.")
+        if lost_post.status != PostStatusEnum.active or found_post.status != PostStatusEnum.active:
+            raise ValueError(
+                "Một trong hai bài đăng không còn đang hoạt động, không thể xác nhận ghép cặp."
+            )
 
-        if verification_note is not None and verification_note.strip():
+        was_already_confirmed = record.status == MatchStatusEnum.confirmed
+        prev_lost_confirmed = bool(getattr(record, "lost_confirmed", False))
+        prev_found_confirmed = bool(getattr(record, "found_confirmed", False))
+
+        if (
+            side != "found"
+            and verification_note is not None
+            and verification_note.strip()
+            and not (getattr(record, "verification_note", None) or "").strip()
+        ):
             record.verification_note = verification_note.strip()
 
         if side == "lost":
@@ -1020,6 +1295,38 @@ class MatchingService:
                 record.confirmed_at = datetime.now(timezone.utc)
         else:
             record.status = MatchStatusEnum.pending
+
+        if record.status == MatchStatusEnum.confirmed and not was_already_confirmed:
+            if side == "lost":
+                notification_service.notify_match_confirmed(
+                    db,
+                    recipient_user_id=found_post.user_id,
+                    actor=current_user,
+                    target_post=found_post,
+                    match_id=record.id,
+                )
+            elif side == "found":
+                notification_service.notify_match_confirmed(
+                    db,
+                    recipient_user_id=lost_post.user_id,
+                    actor=current_user,
+                    target_post=lost_post,
+                    match_id=record.id,
+                )
+        elif record.status == MatchStatusEnum.pending:
+            is_new_claim = (side == "lost" and not prev_lost_confirmed) or (
+                side == "found" and not prev_found_confirmed
+            )
+            if is_new_claim:
+                target_post = found_post if side == "lost" else lost_post
+                notification_service.notify_claim_received(
+                    db,
+                    recipient_user_id=target_post.user_id,
+                    actor=current_user,
+                    target_post=target_post,
+                    match_id=record.id,
+                    verification_note=getattr(record, "verification_note", None),
+                )
 
         db.commit()
 
@@ -1052,8 +1359,8 @@ class MatchingService:
         current_user: User,
     ) -> dict[str, Any]:
         """Từ chối gợi ý ghép cặp (kể cả sau khi liên hệ không khớp); hai bài đăng giữ nguyên trạng thái active."""
-        record, lost_post, found_post = self._load_match_and_posts(db, match_id)
-        self._resolve_actor_side(lost_post, found_post, current_user)
+        record, lost_post, found_post = self._load_match_and_posts(db, match_id, for_update=True)
+        side = self._resolve_actor_side(lost_post, found_post, current_user)
 
         if (
             record.status == MatchStatusEnum.confirmed
@@ -1062,10 +1369,44 @@ class MatchingService:
         ):
             raise ValueError("Giao dịch này đã hoàn tất bàn giao đồ, không thể hủy.")
 
+        was_claimed = bool(
+            getattr(record, "lost_confirmed", False)
+            or getattr(record, "found_confirmed", False)
+            or record.status == MatchStatusEnum.confirmed
+        )
+
         record.status = MatchStatusEnum.rejected
         record.lost_confirmed = False
         record.found_confirmed = False
         record.confirmed_at = None
+
+        if was_claimed:
+            if side == "lost":
+                notification_service.notify_claim_rejected(
+                    db,
+                    recipient_user_id=found_post.user_id,
+                    actor=current_user,
+                    target_post=found_post,
+                    match_id=record.id,
+                )
+            elif side == "found":
+                notification_service.notify_claim_rejected(
+                    db,
+                    recipient_user_id=lost_post.user_id,
+                    actor=current_user,
+                    target_post=lost_post,
+                    match_id=record.id,
+                )
+            elif side == "admin":
+                for target_p in (lost_post, found_post):
+                    notification_service.notify_claim_rejected(
+                        db,
+                        recipient_user_id=target_p.user_id,
+                        actor=current_user,
+                        target_post=target_p,
+                        match_id=record.id,
+                    )
+
         db.commit()
 
         return {
@@ -1090,31 +1431,93 @@ class MatchingService:
         1. Chuyển cả `lost_post` và `found_post` sang `resolved`.
         2. Đóng toàn bộ các `match_results` khác còn đang `pending` của 2 bài đăng này sang `rejected`.
         """
-        record, lost_post, found_post = self._load_match_and_posts(db, match_id)
-        self._resolve_actor_side(lost_post, found_post, current_user)
+        record, lost_post, found_post = self._load_match_and_posts(db, match_id, for_update=True)
+        side = self._resolve_actor_side(lost_post, found_post, current_user)
 
         if record.status != MatchStatusEnum.confirmed:
             raise ValueError("Cần cả hai bên xác nhận khớp (confirmed) trước khi hoàn tất trả đồ.")
+        if lost_post.status != PostStatusEnum.active or found_post.status != PostStatusEnum.active:
+            raise ValueError("Một trong hai bài đăng đã hoàn tất trao trả hoặc bị đóng trước đó.")
 
         lost_post.status = PostStatusEnum.resolved
         found_post.status = PostStatusEnum.resolved
 
-        other_pending = (
-            db.query(MatchResult)
-            .filter(
-                MatchResult.id != record.id,
-                MatchResult.status == MatchStatusEnum.pending,
-                or_(
-                    MatchResult.lost_post_id == lost_post.id,
-                    MatchResult.found_post_id == found_post.id,
-                ),
-            )
-            .all()
+        competing_query = db.query(MatchResult).filter(
+            MatchResult.id != record.id,
+            MatchResult.status != MatchStatusEnum.rejected,
+            or_(
+                MatchResult.lost_post_id == lost_post.id,
+                MatchResult.found_post_id == lost_post.id,
+                MatchResult.lost_post_id == found_post.id,
+                MatchResult.found_post_id == found_post.id,
+            ),
         )
-        for other in other_pending:
+        if isinstance(db, Session):
+            competing_matches = (
+                competing_query.order_by(MatchResult.id.asc()).with_for_update().all()
+            )
+        else:
+            competing_matches = competing_query.all()
+        claimed_competing_pairs: list[tuple[uuid.UUID, uuid.UUID]] = []
+        for other in competing_matches:
+            other_was_claimed = bool(
+                getattr(other, "lost_confirmed", False)
+                or getattr(other, "found_confirmed", False)
+                or other.status == MatchStatusEnum.confirmed
+            )
+            if other_was_claimed:
+                third_post_id = (
+                    other.lost_post_id
+                    if other.lost_post_id not in (lost_post.id, found_post.id)
+                    else other.found_post_id
+                )
+                if third_post_id is not None:
+                    claimed_competing_pairs.append((other.id, third_post_id))
             other.status = MatchStatusEnum.rejected
             other.lost_confirmed = False
             other.found_confirmed = False
+            other.confirmed_at = None
+
+        if side == "lost":
+            notification_service.notify_handover_resolved(
+                db,
+                recipient_user_id=found_post.user_id,
+                actor=current_user,
+                target_post=found_post,
+                match_id=record.id,
+            )
+        elif side == "found":
+            notification_service.notify_handover_resolved(
+                db,
+                recipient_user_id=lost_post.user_id,
+                actor=current_user,
+                target_post=lost_post,
+                match_id=record.id,
+            )
+        elif side == "admin":
+            for target_p in (lost_post, found_post):
+                notification_service.notify_handover_resolved(
+                    db,
+                    recipient_user_id=target_p.user_id,
+                    actor=current_user,
+                    target_post=target_p,
+                    match_id=record.id,
+                )
+
+        if claimed_competing_pairs and isinstance(db, Session):
+            third_post_ids = list({pid for _, pid in claimed_competing_pairs})
+            third_posts_map = {
+                p.id: p for p in db.query(Post).filter(Post.id.in_(third_post_ids)).all()
+            }
+            for other_match_id, third_pid in claimed_competing_pairs:
+                third_post = third_posts_map.get(third_pid)
+                if third_post is not None:
+                    notification_service.notify_claim_closed_by_other(
+                        db,
+                        recipient_user_id=third_post.user_id,
+                        target_post=third_post,
+                        match_id=other_match_id,
+                    )
 
         db.commit()
         return {
@@ -1122,7 +1525,7 @@ class MatchingService:
             "resolved": True,
             "lost_post_id": str(lost_post.id),
             "found_post_id": str(found_post.id),
-            "closed_pending_matches": len(other_pending),
+            "closed_pending_matches": len(competing_matches),
         }
 
     def update_match_status(
@@ -1145,11 +1548,10 @@ class MatchingService:
         if status == MatchStatusEnum.rejected:
             return self.reject_match(db, match_id, current_user=current_user)
 
-        # Đặt lại về pending chỉ cho admin
-        record, lost_post, found_post = self._load_match_and_posts(db, match_id)
-        side = self._resolve_actor_side(lost_post, found_post, current_user)
-        if side != "admin":
+        # Đặt lại về pending chỉ cho admin (kiểm tra trực tiếp role thay vì side để Admin sở hữu bài vẫn thao tác được)
+        if getattr(current_user, "role", "user") != "admin":
             raise PermissionError("Chỉ quản trị viên mới có thể đặt lại trạng thái về pending.")
+        record, _, _ = self._load_match_and_posts(db, match_id, for_update=True)
         record.status = MatchStatusEnum.pending
         record.lost_confirmed = False
         record.found_confirmed = False
@@ -1250,6 +1652,8 @@ class MatchingService:
 
             if my_post is None or cp_post is None:
                 continue
+            if cp_post.status == PostStatusEnum.closed:
+                continue
 
             has_active_claim = (
                 bool(getattr(r, "lost_confirmed", False))
@@ -1262,8 +1666,19 @@ class MatchingService:
             cp_cat = categories_map.get(cp_post.category_id) if cp_post.category_id else None
             cp_author = users_map.get(cp_post.user_id) if cp_post.user_id else None
             cp_imgs = images_by_post.get(cp_post.id, [])
-            img_urls = [img.original_url for img in cp_imgs if img.original_url]
-            unlocked = r.status == MatchStatusEnum.confirmed
+            cp_is_card = is_card_post_context(
+                cp_post.title, cp_post.description, cp_cat.name if cp_cat else None
+            )
+            img_urls = [
+                u
+                for u in (resolve_public_image_url(img, is_card_post=cp_is_card) for img in cp_imgs)
+                if u
+            ]
+            unlocked = (
+                r.status == MatchStatusEnum.confirmed
+                and my_post.status != PostStatusEnum.closed
+                and cp_post.status != PostStatusEnum.closed
+            )
             is_handover_resolved = unlocked and (
                 my_post.status == PostStatusEnum.resolved
                 or cp_post.status == PostStatusEnum.resolved

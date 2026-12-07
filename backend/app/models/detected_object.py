@@ -9,8 +9,10 @@ class DetectedObject(Base):
     __tablename__ = "detected_objects"
 
     id = Column(UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()"))
-    post_id = Column(UUID(as_uuid=True), ForeignKey("posts.id", ondelete="CASCADE"))
-    image_id = Column(UUID(as_uuid=True), ForeignKey("post_images.id", ondelete="CASCADE"))
+    post_id = Column(UUID(as_uuid=True), ForeignKey("posts.id", ondelete="CASCADE"), index=True)
+    image_id = Column(
+        UUID(as_uuid=True), ForeignKey("post_images.id", ondelete="CASCADE"), index=True
+    )
     category_id = Column(UUID(as_uuid=True), ForeignKey("categories.id", ondelete="SET NULL"))
     label = Column(String)
     confidence = Column(Float)

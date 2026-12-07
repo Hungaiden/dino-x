@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import {
   confirmMatch,
+  extractApiErrorMessage,
   getPostDetail,
   getPostMatches,
   rejectMatch,
@@ -31,8 +32,12 @@ import {
   triggerPostDetection,
   triggerPostMatching,
 } from '../api/client';
-import { useAuth } from '../context/AuthContext';
+import Modal from '../components/Modal';
+import SafeImage from '../components/SafeImage';
+import { useAuth } from '../context/useAuth';
+import { copyTextToClipboard } from '../utils/clipboard';
 import {
+  CARD_TYPE_LABELS,
   OCR_STATUS_LABELS,
   POST_STATUS_LABELS,
   REPORT_REASON_LABELS,
@@ -45,14 +50,26 @@ import { setupVietnamMapLayers } from '../utils/leafletVietnamMap';
 
 const MiniRouteMap = ({ post }) => {
   const mapRef = useRef(null);
+  const postId = post?.id;
+  const postType = post?.post_type;
+  const lat = post?.latitude ?? null;
+  const lng = post?.longitude ?? null;
+  const radius = Number(post?.radius_meters || 300);
+  const routePointsKey = JSON.stringify(Array.isArray(post?.route_points) ? post.route_points : []);
 
   useEffect(() => {
-    if (!mapRef.current || !post) return undefined;
+    if (!mapRef.current || !postId) return undefined;
+    let parsedRoute = [];
+    try {
+      parsedRoute = JSON.parse(routePointsKey);
+    } catch {
+      parsedRoute = [];
+    }
     const pts =
-      Array.isArray(post.route_points) && post.route_points.length > 0
-        ? post.route_points
-        : post.latitude != null && post.longitude != null
-          ? [{ order: 1, latitude: post.latitude, longitude: post.longitude }]
+      Array.isArray(parsedRoute) && parsedRoute.length > 0
+        ? parsedRoute
+        : lat != null && lng != null
+          ? [{ order: 1, latitude: lat, longitude: lng }]
           : [];
     if (pts.length === 0) return undefined;
 
@@ -63,17 +80,19 @@ const MiniRouteMap = ({ post }) => {
     });
     setupVietnamMapLayers(map);
 
-    const color = post.post_type === 'found' ? '#0f766e' : '#dc2626';
+    const color = postType === 'found' ? '#0f766e' : '#dc2626';
     const latlngs = pts.map((p) => [p.latitude, p.longitude]);
 
     if (latlngs.length === 1) {
-      L.circle(latlngs[0], {
-        radius: Number(post.radius_meters || 300),
-        color,
-        fillColor: color,
-        fillOpacity: 0.14,
-        weight: 2,
-      }).addTo(map);
+      if (postType === 'lost') {
+        L.circle(latlngs[0], {
+          radius,
+          color,
+          fillColor: color,
+          fillOpacity: 0.14,
+          weight: 2,
+        }).addTo(map);
+      }
     } else {
       L.polyline(latlngs, { color, weight: 4, dashArray: '8, 6' }).addTo(map);
     }
@@ -98,7 +117,7 @@ const MiniRouteMap = ({ post }) => {
     return () => {
       map.remove();
     };
-  }, [post]);
+  }, [postId, postType, lat, lng, radius, routePointsKey]);
 
   return <div ref={mapRef} className="w-full h-64 rounded-2xl overflow-hidden border border-slate-200" />;
 };
@@ -133,15 +152,19 @@ const PostDetailPage = () => {
   const [activeImage, setActiveImage] = useState(0);
   const [matches, setMatches] = useState([]);
   const [showAllMatches, setShowAllMatches] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loadedKey, setLoadedKey] = useState('');
+  const [reloadTick, setReloadTick] = useState(0);
   const [matchingBusy, setMatchingBusy] = useState(false);
   const [retryingAi, setRetryingAi] = useState(false);
+  const [pollTimedOut, setPollTimedOut] = useState(false);
+  const [copiedKey, setCopiedKey] = useState(null);
   const [error, setError] = useState('');
   const pollAttemptsRef = useRef(0);
 
   // Confirmation modal/note state
   const [confirmTarget, setConfirmTarget] = useState(null);
   const [verificationNote, setVerificationNote] = useState('');
+  const [confirmModalError, setConfirmModalError] = useState('');
   const [actionBusyId, setActionBusyId] = useState(null);
   const [feedback, setFeedback] = useState('');
 
@@ -149,6 +172,7 @@ const PostDetailPage = () => {
   const [reportOpen, setReportOpen] = useState(false);
   const [reportReason, setReportReason] = useState('pii_exposure');
   const [reportDetails, setReportDetails] = useState('');
+  const [reportModalError, setReportModalError] = useState('');
   const [reportBusy, setReportBusy] = useState(false);
 
   const fetchMatchesForPost = useCallback(
@@ -165,30 +189,52 @@ const PostDetailPage = () => {
           min_score: isPostLost ? UI_MIN_MATCH_SCORE : 0,
           limit: MAX_VISIBLE_MATCHES,
         }).catch(() => ({ items: [] }));
-        setMatches(matchData.items || []);
-      } else {
-        setMatches([]);
+        return matchData.items || [];
       }
+      return [];
     },
     [postId, isAuthenticated, user, isAdmin]
   );
 
-  const loadAll = useCallback(async () => {
-    if (authLoading) return;
-    setLoading(true);
-    setError('');
-    setShowAllMatches(false);
+  const requestKey = `${postId}|${user?.id || ''}|${isAdmin ? '1' : '0'}|${reloadTick}`;
+
+  useEffect(() => {
+    if (authLoading) return undefined;
+    let cancelled = false;
     pollAttemptsRef.current = 0;
-    try {
-      const detailData = await getPostDetail(postId);
-      setPost(detailData);
-      await fetchMatchesForPost(detailData);
-    } catch {
-      setError('Không tìm thấy bài đăng hoặc bài đăng đã bị xóa.');
-    } finally {
-      setLoading(false);
-    }
-  }, [postId, authLoading, fetchMatchesForPost]);
+
+    getPostDetail(postId)
+      .then(async (detailData) => {
+        if (cancelled) return;
+        setPost(detailData);
+        setActiveImage(0);
+        setShowAllMatches(false);
+        setConfirmTarget(null);
+        setVerificationNote('');
+        setReportOpen(false);
+        setReportDetails('');
+        setPollTimedOut(false);
+        setError('');
+        const matchItems = await fetchMatchesForPost(detailData);
+        if (cancelled) return;
+        setMatches(matchItems);
+        setLoadedKey(requestKey);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setPost(null);
+        setMatches([]);
+        setError('Không tìm thấy bài đăng hoặc bài đăng đã bị xóa.');
+        setLoadedKey(requestKey);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [postId, authLoading, fetchMatchesForPost, requestKey]);
+
+  const loading = authLoading || loadedKey !== requestKey;
+  const reloadDetail = useCallback(() => setReloadTick((t) => t + 1), []);
 
   const refreshSilently = useCallback(async () => {
     try {
@@ -196,16 +242,24 @@ const PostDetailPage = () => {
       setPost(detailData);
       const aiStatus = detailData?.ai_processing_status || 'completed';
       if (aiStatus === 'completed') {
-        await fetchMatchesForPost(detailData);
+        setPollTimedOut(false);
+        const matchItems = await fetchMatchesForPost(detailData);
+        setMatches(matchItems);
       }
     } catch {
       // Ignore transient background polling errors
     }
   }, [postId, fetchMatchesForPost]);
 
-  useEffect(() => {
-    loadAll();
-  }, [loadAll]);
+  const handleCopyPhone = async (matchId, phone) => {
+    const ok = await copyTextToClipboard(phone);
+    if (ok) {
+      setCopiedKey(matchId);
+      window.setTimeout(() => {
+        setCopiedKey((prev) => (prev === matchId ? null : prev));
+      }, 2000);
+    }
+  };
 
   const aiProcessingStatus = post?.ai_processing_status || 'completed';
   const isAiRunning = aiProcessingStatus === 'pending' || aiProcessingStatus === 'processing';
@@ -216,17 +270,39 @@ const PostDetailPage = () => {
       return undefined;
     }
 
-    const timer = window.setInterval(() => {
-      pollAttemptsRef.current += 1;
-      if (pollAttemptsRef.current > 60) {
-        window.clearInterval(timer);
-        return;
-      }
-      refreshSilently();
-    }, 2500);
+    let cancelled = false;
+    let timerId = null;
 
-    return () => window.clearInterval(timer);
+    const scheduleNext = () => {
+      timerId = window.setTimeout(async () => {
+        if (cancelled) return;
+        pollAttemptsRef.current += 1;
+        if (pollAttemptsRef.current > 60) {
+          setPollTimedOut(true);
+          return;
+        }
+        await refreshSilently();
+        if (!cancelled) {
+          scheduleNext();
+        }
+      }, 2500);
+    };
+
+    scheduleNext();
+
+    return () => {
+      cancelled = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
   }, [isAiRunning, refreshSilently]);
+
+  const handleManualPollCheck = async () => {
+    pollAttemptsRef.current = 0;
+    setPollTimedOut(false);
+    await refreshSilently();
+  };
 
   const handleRetryAiPipeline = async () => {
     setRetryingAi(true);
@@ -237,7 +313,7 @@ const PostDetailPage = () => {
       setPost((prev) => (prev ? { ...prev, ai_processing_status: 'pending' } : prev));
       setFeedback('Đã đưa bài đăng vào hàng đợi xử lý AI lại.');
     } catch (err) {
-      setFeedback(err?.response?.data?.detail || 'Không thể khởi động lại phân tích AI.');
+      setFeedback(extractApiErrorMessage(err, 'Không thể khởi động lại phân tích AI.'));
     } finally {
       setRetryingAi(false);
     }
@@ -255,7 +331,7 @@ const PostDetailPage = () => {
       setMatches(matchData.items || []);
       setFeedback('Đã cập nhật danh sách gợi ý khớp bằng AI.');
     } catch (err) {
-      setFeedback(err?.response?.data?.detail || 'Không thể chạy quét khớp lúc này.');
+      setFeedback(extractApiErrorMessage(err, 'Không thể chạy quét khớp lúc này.'));
     } finally {
       setMatchingBusy(false);
     }
@@ -270,9 +346,9 @@ const PostDetailPage = () => {
           ? 'Đã xác nhận đúng chủ! Thông tin liên hệ đã được mở khóa cho hai bên.'
           : 'Đã xác nhận từ phía bạn.'
       );
-      await loadAll();
+      reloadDetail();
     } catch (err) {
-      setFeedback(err?.response?.data?.detail || 'Không thể xác nhận yêu cầu nhận đồ.');
+      setFeedback(extractApiErrorMessage(err, 'Không thể xác nhận yêu cầu nhận đồ.'));
     } finally {
       setActionBusyId(null);
     }
@@ -282,18 +358,20 @@ const PostDetailPage = () => {
     e.preventDefault();
     if (!confirmTarget) return;
     setActionBusyId(confirmTarget.match_id);
+    setConfirmModalError('');
     try {
       const res = await confirmMatch(confirmTarget.match_id, verificationNote.trim() || null);
       setConfirmTarget(null);
       setVerificationNote('');
+      setConfirmModalError('');
       setFeedback(
         res.contact_unlocked
           ? 'Cả hai bên đã xác nhận khớp! Thông tin liên hệ đã được mở khóa.'
           : 'Đã gửi xác nhận & đặc điểm đối soát. Chờ phía còn lại xác nhận để mở khóa SĐT/Email.'
       );
-      await loadAll();
+      reloadDetail();
     } catch (err) {
-      setFeedback(err?.response?.data?.detail || 'Không thể gửi xác nhận khớp.');
+      setConfirmModalError(extractApiErrorMessage(err, 'Không thể gửi xác nhận khớp.'));
     } finally {
       setActionBusyId(null);
     }
@@ -304,9 +382,9 @@ const PostDetailPage = () => {
     try {
       await rejectMatch(matchId);
       setFeedback('Đã từ chối gợi ý ghép cặp này.');
-      await loadAll();
+      reloadDetail();
     } catch (err) {
-      setFeedback(err?.response?.data?.detail || 'Không thể từ chối gợi ý.');
+      setFeedback(extractApiErrorMessage(err, 'Không thể từ chối gợi ý.'));
     } finally {
       setActionBusyId(null);
     }
@@ -317,9 +395,9 @@ const PostDetailPage = () => {
     try {
       await resolveMatch(matchId);
       setFeedback('Chúc mừng! Đã hoàn tất bàn giao đồ và đóng cả hai bài đăng sang trạng thái Đã trao trả.');
-      await loadAll();
+      reloadDetail();
     } catch (err) {
-      setFeedback(err?.response?.data?.detail || 'Không thể hoàn tất bàn giao.');
+      setFeedback(extractApiErrorMessage(err, 'Không thể hoàn tất bàn giao.'));
     } finally {
       setActionBusyId(null);
     }
@@ -332,13 +410,15 @@ const PostDetailPage = () => {
       return;
     }
     setReportBusy(true);
+    setReportModalError('');
     try {
       await reportPost(postId, { reason: reportReason, details: reportDetails.trim() || null });
       setReportOpen(false);
       setReportDetails('');
+      setReportModalError('');
       setFeedback('Đã gửi báo cáo vi phạm cho Quản trị viên kiểm duyệt. Cảm ơn bạn!');
     } catch (err) {
-      setFeedback(err?.response?.data?.detail || 'Không thể gửi báo cáo vi phạm.');
+      setReportModalError(extractApiErrorMessage(err, 'Không thể gửi báo cáo vi phạm.'));
     } finally {
       setReportBusy(false);
     }
@@ -378,16 +458,22 @@ const PostDetailPage = () => {
     canViewAiMatches && !showAllMatches ? matches.slice(0, DEFAULT_VISIBLE_MATCHES) : matches;
   const hasMoreMatches = canViewAiMatches && matches.length > DEFAULT_VISIBLE_MATCHES;
   const images = post.images || [];
-  const currentImgUrl = images[activeImage]?.original_url || images[0]?.original_url || null;
+  const currentImage = images[activeImage] || images[0] || null;
+  const currentImgUrl = currentImage?.original_url || null;
   const hasGeo =
     (post.route_points && post.route_points.length > 0) ||
     (post.latitude != null && post.longitude != null);
-  const canActOnMatch = (item) => {
+  const canConfirmMatch = (item) => {
     if (!isAuthenticated || !user) return false;
-    if (isAdmin) return true;
     const myId = String(user.id);
     return myId === String(post.user_id) || myId === String(item.candidate_post?.author?.id);
   };
+  const canActOnMatch = (item) => {
+    if (!isAuthenticated || !user) return false;
+    if (isAdmin) return true;
+    return canConfirmMatch(item);
+  };
+  const cardOcrResults = Array.isArray(post.card_ocr_results) ? post.card_ocr_results : [];
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
@@ -401,13 +487,22 @@ const PostDetailPage = () => {
         </Link>
         <div className="flex items-center gap-2">
           <span className="text-xs font-bold text-[#64748b]">{formatShortCode(post.id)}</span>
-          <button
-            type="button"
-            onClick={() => setReportOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:border-red-300 hover:text-[#dc2626] text-xs font-bold text-[#475569] transition-colors cursor-pointer"
-          >
-            <Flag size={13} /> Báo cáo vi phạm
-          </button>
+          {!isOwner && post.status !== 'closed' && (
+            <button
+              type="button"
+              onClick={() => {
+                if (!isAuthenticated) {
+                  navigate('/login', { state: { from: `/posts/${postId}` } });
+                  return;
+                }
+                setReportModalError('');
+                setReportOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:border-red-300 hover:text-[#dc2626] text-xs font-bold text-[#475569] transition-colors cursor-pointer"
+            >
+              <Flag size={13} /> Báo cáo vi phạm
+            </button>
+          )}
         </div>
       </div>
 
@@ -420,25 +515,43 @@ const PostDetailPage = () => {
         </div>
       )}
 
-      {isAiRunning && (
-        <div className="px-4 py-3.5 rounded-2xl bg-sky-50 border border-sky-200 text-sm text-sky-900 flex flex-wrap items-center justify-between gap-3">
+      {isAiRunning && isOwner && (
+        <div
+          className={`px-4 py-3.5 rounded-2xl border text-sm flex flex-wrap items-center justify-between gap-3 ${
+            pollTimedOut
+              ? 'bg-amber-50 border-amber-200 text-amber-900'
+              : 'bg-sky-50 border-sky-200 text-sky-900'
+          }`}
+        >
           <div className="flex items-center gap-2.5">
-            <Loader2 size={18} className="animate-spin text-sky-600 shrink-0" />
+            {pollTimedOut ? (
+              <AlertTriangle size={18} className="text-amber-600 shrink-0" />
+            ) : (
+              <Loader2 size={18} className="animate-spin text-sky-600 shrink-0" />
+            )}
             <div>
               <div className="font-bold">
-                {aiProcessingStatus === 'pending'
-                  ? 'Bài đăng đang trong hàng đợi xử lý AI...'
-                  : 'AI Worker đang nhận diện vật thể, trích xuất OCR và tìm gợi ý khớp...'}
+                {pollTimedOut
+                  ? 'AI đang mất thời gian xử lý lâu hơn bình thường.'
+                  : aiProcessingStatus === 'pending'
+                    ? 'Bài đăng đang trong hàng đợi xử lý AI...'
+                    : 'AI Worker đang nhận diện vật thể, trích xuất OCR và tìm gợi ý khớp...'}
               </div>
-              <div className="text-xs text-sky-700">
-                Kết quả sẽ tự động cập nhật sau vài giây, bạn không cần tải lại trang.
+              <div className={`text-xs ${pollTimedOut ? 'text-amber-800' : 'text-sky-700'}`}>
+                {pollTimedOut
+                  ? 'Hệ thống đã tạm dừng tự động kiểm tra. Bạn có thể bấm "Kiểm tra ngay" để cập nhật trạng thái.'
+                  : 'Kết quả sẽ tự động cập nhật sau vài giây, bạn không cần tải lại trang.'}
               </div>
             </div>
           </div>
           <button
             type="button"
-            onClick={refreshSilently}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-sky-200 text-xs font-bold text-sky-800 hover:bg-sky-100 cursor-pointer"
+            onClick={handleManualPollCheck}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border text-xs font-bold cursor-pointer ${
+              pollTimedOut
+                ? 'border-amber-300 text-amber-900 hover:bg-amber-100'
+                : 'border-sky-200 text-sky-800 hover:bg-sky-100'
+            }`}
           >
             <RefreshCw size={13} /> Kiểm tra ngay
           </button>
@@ -471,14 +584,21 @@ const PostDetailPage = () => {
           <div className="bg-white rounded-3xl border border-slate-200 p-4 space-y-3">
             <div className="relative aspect-[16/10] bg-slate-100 rounded-2xl overflow-hidden">
               {currentImgUrl ? (
-                <img
+                <SafeImage
                   src={currentImgUrl}
                   alt={post.title}
                   className="w-full h-full object-contain bg-slate-900/5"
                 />
               ) : (
-                <div className="w-full h-full flex items-center justify-center text-slate-400 text-sm">
-                  Không có ảnh
+                <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 px-4 text-center text-slate-400 text-sm">
+                  <ShieldCheck size={24} className="text-[#0f766e]/70" />
+                  <span>
+                    {images.length > 0
+                      ? isAiRunning
+                        ? 'Ảnh đang được AI kiểm tra & che thông tin bảo mật...'
+                        : 'Ảnh đang được giữ kín trong kho riêng tư để bảo vệ thông tin nhạy cảm.'
+                      : 'Không có ảnh'}
+                  </span>
                 </div>
               )}
               <span
@@ -488,7 +608,7 @@ const PostDetailPage = () => {
               >
                 {isLost ? 'Báo mất' : 'Nhặt được'}
               </span>
-              {images[activeImage]?.is_blurred && (
+              {currentImage?.is_blurred && (
                 <span className="absolute top-3 right-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-[#0d1c2e]/75 text-white backdrop-blur-sm shadow">
                   <ShieldCheck size={13} className="text-[#5eead4]" />
                   Đã làm mờ mã bảo mật
@@ -507,12 +627,84 @@ const PostDetailPage = () => {
                       activeImage === idx ? 'border-[#0f766e]' : 'border-transparent opacity-70'
                     }`}
                   >
-                    <img src={img.original_url} alt="" className="w-full h-full object-cover" />
+                    {img.original_url ? (
+                      <SafeImage
+                        src={img.original_url}
+                        alt=""
+                        className="w-full h-full object-cover"
+                        fallbackText=""
+                        iconSize={14}
+                      />
+                    ) : (
+                      <div className="w-full h-full bg-slate-100 flex items-center justify-center text-slate-400">
+                        <ShieldCheck size={16} />
+                      </div>
+                    )}
                   </button>
                 ))}
               </div>
             )}
           </div>
+
+          {/* Card OCR Summary: Only owner & admin see extracted fields; others see privacy protection notice */}
+          {cardOcrResults.length > 0 ? (
+            <div className="bg-white rounded-3xl border border-slate-200 p-6 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-base font-extrabold text-[#0d1c2e] flex items-center gap-2">
+                  <ShieldCheck size={18} className="text-[#0f766e]" />
+                  Thông tin giấy tờ / thẻ đã trích xuất (AI OCR)
+                </h2>
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#f0fdfa] border border-[#99f6e4] text-[11px] font-bold text-[#0f766e]">
+                  <Lock size={11} /> Chỉ chủ bài đăng &amp; Admin thấy
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {cardOcrResults.map((ocr, idx) => (
+                  <div
+                    key={ocr.id || idx}
+                    className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-1.5 text-xs"
+                  >
+                    <div className="font-extrabold text-[#0f766e]">
+                      {CARD_TYPE_LABELS[ocr.card_type] || ocr.card_type || 'Thẻ / Giấy tờ'}
+                    </div>
+                    {ocr.holder_name && (
+                      <div className="text-[#0d1c2e]">
+                        <span className="text-[#64748b] font-semibold">Chủ thẻ: </span>
+                        <span className="font-bold">{ocr.holder_name}</span>
+                      </div>
+                    )}
+                    {ocr.card_number_masked && (
+                      <div className="text-[#0d1c2e]">
+                        <span className="text-[#64748b] font-semibold">Mã / Số thẻ: </span>
+                        <span className="font-mono font-bold">{ocr.card_number_masked}</span>
+                      </div>
+                    )}
+                    {ocr.issuer_org && (
+                      <div className="text-[#0d1c2e]">
+                        <span className="text-[#64748b] font-semibold">Đơn vị cấp: </span>
+                        <span className="font-semibold">{ocr.issuer_org}</span>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            post.has_card_ocr && (
+              <div className="bg-white rounded-3xl border border-slate-200 px-6 py-4 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 text-[#0d1c2e] font-semibold">
+                  <ShieldCheck size={17} className="text-[#0f766e] shrink-0" />
+                  <span>
+                    Thông tin giấy tờ / thẻ (AI OCR) đang được bảo mật — chỉ chủ bài đăng mới xem
+                    được để chống mạo nhận.
+                  </span>
+                </div>
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#f0fdfa] border border-[#99f6e4] text-[11px] font-bold text-[#0f766e]">
+                  <Lock size={11} /> Đã ẩn dữ liệu định danh
+                </span>
+              </div>
+            )
+          )}
 
           {/* Interactive Route Map */}
           {hasGeo && (
@@ -520,8 +712,8 @@ const PostDetailPage = () => {
               <div className="flex items-center justify-between">
                 <h2 className="text-base font-extrabold text-[#0d1c2e] flex items-center gap-2">
                   <Route size={18} className="text-[#0f766e]" />
-                  Vị trí &amp; Lộ trình ({post.route_points?.length || 1} điểm • Bán kính{' '}
-                  {Math.round(post.radius_meters || 300)}m)
+                  Vị trí &amp; Lộ trình ({post.route_points?.length || 1} điểm
+                  {isLost ? ` • Bán kính ${Math.round(post.radius_meters || 300)}m` : ''})
                 </h2>
                 <Link
                   to={`/map?postId=${post.id}`}
@@ -663,7 +855,7 @@ const PostDetailPage = () => {
                     SĐT và Email của bạn đang được <strong>ẩn với người lạ</strong> để chống nhận
                     vơ. Yêu cầu nhận đồ từ chủ nhân (kèm đặc điểm xác minh) sẽ hiển thị ngay{' '}
                     <strong>bên dưới bài viết này</strong> và tại mục{' '}
-                    <Link to="/my-posts" className="font-bold text-[#0f766e] underline">
+                    <Link to="/my-posts?tab=matches" className="font-bold text-[#0f766e] underline">
                       Yêu cầu nhận / trả
                     </Link>{' '}
                     để bạn đối chiếu và duyệt.
@@ -723,15 +915,20 @@ const PostDetailPage = () => {
                 : 'Chỉ hiển thị khi chủ đồ đã bấm xác minh đúng món đồ này kèm đặc điểm bí mật để bạn đối chiếu và mở khóa liên hệ.'}
             </p>
           </div>
-          {canViewAiMatches && (
+          {canViewAiMatches && post.status === 'active' && (
             <button
               type="button"
               onClick={handleRunMatching}
-              disabled={matchingBusy}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#f0fdfa] hover:bg-[#ccfbf1] border border-[#99f6e4] text-[#0f766e] text-xs font-bold transition-colors cursor-pointer"
+              disabled={matchingBusy || isAiRunning}
+              title={isAiRunning ? 'Đang chờ AI xử lý ảnh xong...' : undefined}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#f0fdfa] hover:bg-[#ccfbf1] disabled:opacity-50 disabled:cursor-not-allowed border border-[#99f6e4] text-[#0f766e] text-xs font-bold transition-colors cursor-pointer"
             >
-              <RefreshCw size={14} className={matchingBusy ? 'animate-spin' : ''} />
-              {matchingBusy ? 'Đang quét AI...' : 'Quét lại gợi ý khớp'}
+              <RefreshCw size={14} className={matchingBusy || isAiRunning ? 'animate-spin' : ''} />
+              {isAiRunning
+                ? 'AI đang phân tích...'
+                : matchingBusy
+                  ? 'Đang quét AI...'
+                  : 'Quét lại gợi ý khớp'}
             </button>
           )}
         </div>
@@ -747,7 +944,7 @@ const PostDetailPage = () => {
               <>
                 Chưa có chủ đồ nào gửi yêu cầu xác minh nhận món đồ này. Khi có người mất gửi đặc
                 điểm đối soát, yêu cầu sẽ xuất hiện tại đây và ở tab{' '}
-                <Link to="/my-posts" className="font-bold text-[#0f766e] underline">
+                <Link to="/my-posts?tab=matches" className="font-bold text-[#0f766e] underline">
                   Yêu cầu nhận / trả
                 </Link>
                 .
@@ -792,10 +989,12 @@ const PostDetailPage = () => {
                       className="w-24 h-24 rounded-xl overflow-hidden bg-slate-100 shrink-0 border border-slate-200"
                     >
                       {cp.primary_image_url ? (
-                        <img
+                        <SafeImage
                           src={cp.primary_image_url}
                           alt={cp.title}
                           className="w-full h-full object-cover"
+                          fallbackText="Không ảnh"
+                          iconSize={14}
                         />
                       ) : (
                         <div className="w-full h-full flex items-center justify-center text-[11px] text-slate-400">
@@ -888,10 +1087,17 @@ const PostDetailPage = () => {
                         {item.counterpart_contact.phone && (
                           <button
                             type="button"
-                            onClick={() => navigator.clipboard?.writeText(item.counterpart_contact.phone)}
+                            onClick={() =>
+                              handleCopyPhone(item.match_id, item.counterpart_contact.phone)
+                            }
                             className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-emerald-300 font-bold cursor-pointer"
                           >
-                            <Phone size={12} /> {item.counterpart_contact.phone} <Copy size={11} />
+                            <Phone size={12} /> {item.counterpart_contact.phone}{' '}
+                            {copiedKey === item.match_id ? (
+                              <span className="text-emerald-700">✓ Đã sao chép</span>
+                            ) : (
+                              <Copy size={11} />
+                            )}
                           </button>
                         )}
                         {item.counterpart_contact.email && (
@@ -914,6 +1120,11 @@ const PostDetailPage = () => {
                         <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
                         Đã hoàn tất bàn giao đồ thành công.
                       </div>
+                    ) : post.status !== 'active' || cp.status !== 'active' ? (
+                      <div className="pt-2 border-t border-slate-100 flex items-center gap-1.5 text-xs font-semibold text-[#64748b]">
+                        <Lock size={13} className="shrink-0" />
+                        Một trong hai bài đăng không còn hoạt động nên không thể tiếp tục xác nhận.
+                      </div>
                     ) : (
                       <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
                         {!isConfirmed ? (
@@ -921,15 +1132,18 @@ const PostDetailPage = () => {
                             <span className="flex-1 py-2 px-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-bold text-center">
                               Bạn đã xác nhận • Đang chờ đối phương xác nhận
                             </span>
-                          ) : (
+                          ) : canConfirmMatch(item) ? (
                             <button
                               type="button"
                               disabled={actionBusyId === item.match_id}
-                              onClick={() =>
-                                canViewFoundClaims
-                                  ? handleDirectApproveClaim(item.match_id)
-                                  : setConfirmTarget(item)
-                              }
+                              onClick={() => {
+                                if (canViewFoundClaims) {
+                                  handleDirectApproveClaim(item.match_id);
+                                } else {
+                                  setConfirmModalError('');
+                                  setConfirmTarget(item);
+                                }
+                              }}
                               className="flex-1 py-2 px-3 rounded-xl bg-[#0f766e] hover:bg-[#005c55] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
                             >
                               <CheckCircle2 size={14} />{' '}
@@ -937,6 +1151,10 @@ const PostDetailPage = () => {
                                 ? 'Xác nhận đúng chủ — Mở khóa liên hệ'
                                 : 'Đây là đồ của tôi — Gửi xác minh'}
                             </button>
+                          ) : (
+                            <span className="flex-1 py-2 px-3 rounded-xl bg-slate-100 text-slate-600 text-xs font-semibold text-center">
+                              Chờ chủ bài xác nhận 2 chiều
+                            </span>
                           )
                         ) : (
                           <button
@@ -991,119 +1209,113 @@ const PostDetailPage = () => {
       )}
 
       {/* Confirm Match with Verification Note Modal */}
-      {confirmTarget && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <h3 className="text-lg font-extrabold text-[#0d1c2e]">
-                Xác minh quyền sở hữu để mở khóa liên hệ
-              </h3>
-              <button
-                type="button"
-                onClick={() => setConfirmTarget(null)}
-                className="text-slate-400 hover:text-slate-700 cursor-pointer"
-              >
-                <X size={20} />
-              </button>
-            </div>
-            <p className="text-xs text-[#64748b] leading-relaxed">
-              Cung cấp 1–2 đặc điểm bí mật chỉ chủ nhân mới biết (VD: vật bên trong ví, hình nền
-              điện thoại, 4 số cuối thẻ) để đối phương kiểm chứng và đồng ý mở khóa SĐT 2 chiều.
-            </p>
-            <form onSubmit={handleConfirmMatch} className="space-y-4">
-              <textarea
-                rows={3}
-                value={verificationNote}
-                onChange={(e) => setVerificationNote(e.target.value)}
-                placeholder="VD: Bên trong có thẻ sinh viên Bách Khoa, móc khóa hình mèo..."
-                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#0f766e]"
-              />
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setConfirmTarget(null)}
-                  className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-[#475569] cursor-pointer"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="submit"
-                  disabled={actionBusyId === confirmTarget.match_id}
-                  className="px-5 py-2 rounded-xl bg-[#0f766e] hover:bg-[#005c55] text-white text-xs font-bold cursor-pointer"
-                >
-                  Gửi xác nhận khớp
-                </button>
-              </div>
-            </form>
+      <Modal
+        open={Boolean(confirmTarget)}
+        onClose={() => {
+          setConfirmTarget(null);
+          setConfirmModalError('');
+        }}
+        title="Xác minh quyền sở hữu để mở khóa liên hệ"
+      >
+        <p className="text-xs text-[#64748b] leading-relaxed">
+          Cung cấp 1–2 đặc điểm bí mật chỉ chủ nhân mới biết (VD: vật bên trong ví, hình nền điện
+          thoại, 4 số cuối thẻ) để đối phương kiểm chứng và đồng ý mở khóa SĐT 2 chiều.
+        </p>
+        {confirmModalError && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-[#dc2626]">
+            {confirmModalError}
           </div>
-        </div>
-      )}
+        )}
+        <form onSubmit={handleConfirmMatch} className="space-y-4">
+          <textarea
+            rows={3}
+            maxLength={1000}
+            value={verificationNote}
+            onChange={(e) => setVerificationNote(e.target.value)}
+            placeholder="VD: Bên trong có thẻ sinh viên Bách Khoa, móc khóa hình mèo..."
+            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#0f766e]"
+          />
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmTarget(null);
+                setConfirmModalError('');
+              }}
+              className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-[#475569] cursor-pointer"
+            >
+              Hủy
+            </button>
+            <button
+              type="submit"
+              disabled={actionBusyId === confirmTarget?.match_id}
+              className="px-5 py-2 rounded-xl bg-[#0f766e] hover:bg-[#005c55] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+            >
+              Gửi xác nhận khớp
+            </button>
+          </div>
+        </form>
+      </Modal>
 
       {/* Report Violation Modal */}
-      {reportOpen && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <h3 className="text-lg font-extrabold text-[#0d1c2e] flex items-center gap-2">
-                <AlertTriangle size={18} className="text-[#dc2626]" /> Báo cáo vi phạm bài đăng
-              </h3>
-              <button
-                type="button"
-                onClick={() => setReportOpen(false)}
-                className="text-slate-400 hover:text-slate-700 cursor-pointer"
-              >
-                <X size={20} />
-              </button>
-            </div>
-            <form onSubmit={handleSubmitReport} className="space-y-4">
-              <div>
-                <label className="block text-xs font-bold text-[#3e4947] mb-1.5">
-                  Lý do báo cáo
-                </label>
-                <select
-                  value={reportReason}
-                  onChange={(e) => setReportReason(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white"
-                >
-                  {Object.entries(REPORT_REASON_LABELS).map(([key, label]) => (
-                    <option key={key} value={key}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-[#3e4947] mb-1.5">
-                  Mô tả chi tiết
-                </label>
-                <textarea
-                  rows={3}
-                  value={reportDetails}
-                  onChange={(e) => setReportDetails(e.target.value)}
-                  placeholder="VD: Ảnh chụp làm lộ rõ số CCCD và ngày sinh..."
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
-                />
-              </div>
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setReportOpen(false)}
-                  className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-[#475569] cursor-pointer"
-                >
-                  Hủy
-                </button>
-                <button
-                  type="submit"
-                  disabled={reportBusy}
-                  className="px-5 py-2 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-white text-xs font-bold cursor-pointer"
-                >
-                  {reportBusy ? 'Đang gửi...' : 'Gửi báo cáo'}
-                </button>
-              </div>
-            </form>
+      <Modal
+        open={reportOpen}
+        onClose={() => {
+          setReportOpen(false);
+          setReportModalError('');
+        }}
+        title="Báo cáo vi phạm bài đăng"
+        titleIcon={<AlertTriangle size={18} className="text-[#dc2626]" />}
+      >
+        {reportModalError && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-[#dc2626]">
+            {reportModalError}
           </div>
-        </div>
-      )}
+        )}
+        <form onSubmit={handleSubmitReport} className="space-y-4">
+          <div>
+            <label className="block text-xs font-bold text-[#3e4947] mb-1.5">Lý do báo cáo</label>
+            <select
+              value={reportReason}
+              onChange={(e) => setReportReason(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white"
+            >
+              {Object.entries(REPORT_REASON_LABELS).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-bold text-[#3e4947] mb-1.5">Mô tả chi tiết</label>
+            <textarea
+              rows={3}
+              maxLength={1000}
+              value={reportDetails}
+              onChange={(e) => setReportDetails(e.target.value)}
+              placeholder="VD: Ảnh chụp làm lộ rõ số CCCD và ngày sinh..."
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setReportOpen(false)}
+              className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-[#475569] cursor-pointer"
+            >
+              Hủy
+            </button>
+            <button
+              type="submit"
+              disabled={reportBusy}
+              className="px-5 py-2 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+            >
+              {reportBusy ? 'Đang gửi...' : 'Gửi báo cáo'}
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 };

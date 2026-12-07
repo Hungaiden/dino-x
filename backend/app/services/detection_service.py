@@ -1,23 +1,35 @@
 import base64
 import logging
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import or_
+from sqlalchemy import and_, exists, or_
 from sqlalchemy.orm import Session
 
 from app.ai.crop.cropper import crop_image_bbox
 from app.ai.detection.dino_client import dino_client
 from app.ai.detection.prompt_builder import build_detection_prompt
-from app.ai.privacy.card_redactor import resolve_public_crop_url, resolve_public_image_url
+from app.ai.privacy.card_redactor import (
+    is_card_post_context,
+    resolve_public_crop_url,
+    resolve_public_image_url,
+    sanitize_public_image_bytes,
+)
+from app.core.config import settings
 from app.core.database import SessionLocal
-from app.infrastructure.storage.s3 import storage_client
+from app.infrastructure.storage.s3 import (
+    is_private_storage_ref,
+    make_private_storage_ref,
+    storage_client,
+)
 from app.models.category import Category
 from app.models.detected_object import DetectedObject
-from app.models.enums import ProcessingStatusEnum
+from app.models.enums import PostStatusEnum, ProcessingStatusEnum
 from app.models.object_embedding import ObjectEmbedding
 from app.models.post import Post
 from app.models.post_image import PostImage
+from app.models.user import User
 from app.repositories.detected_object_repo import detected_object_repo
 from app.services.embedding_service import embedding_service
 from app.services.matching_service import matching_service
@@ -39,19 +51,26 @@ class DetectionService:
         1. Checks status (skips if already completed and force_reprocess is False).
         2. Retrieves post and category to build targeted English prompt.
         3. Updates status to 'processing'.
-        4. Calls DINO-X / Grounding DINO API (converts local MinIO bytes to Base64 URI).
+        4. Calls DINO-X / Grounding DINO API (passes image bytes as Base64 data URI).
         5. Handles 0, 1, or multiple objects according to system rules.
         6. Crops detected bounding box and uploads cropped image to Storage.
         7. Saves records in detected_objects table.
         8. Generates 512D CLIP vector in object_embeddings table (stops here unless run_matching=True).
         """
-        # Avoid duplicate work if already completed
+        # Avoid duplicate work if already completed or currently processing
         if image.processing_status == ProcessingStatusEnum.completed and not force_reprocess:
             logger.info("Image %s already completed detection. Skipping.", image.id)
             return {
                 "image_id": str(image.id),
                 "status": "skipped",
                 "message": "Already completed",
+            }
+        if image.processing_status == ProcessingStatusEnum.processing and not force_reprocess:
+            logger.info("Image %s is currently processing. Skipping duplicate run.", image.id)
+            return {
+                "image_id": str(image.id),
+                "status": "skipped",
+                "message": "Already processing",
             }
 
         post = db.query(Post).filter(Post.id == image.post_id).first()
@@ -82,17 +101,22 @@ class DetectionService:
         image.processing_status = ProcessingStatusEnum.processing
         db.commit()
 
-        # If re-processing, clear previous detected_objects for this image to prevent duplicates
-        detected_object_repo.delete_by_image_id(db, image.id)
-        db.commit()
+        # Lưu danh sách crop cũ để chỉ xóa khỏi Storage SAU KHI commit bản ghi mới thành công
+        old_crop_urls = [
+            o.crop_image_url
+            for o in db.query(DetectedObject).filter(DetectedObject.image_id == image.id).all()
+            if getattr(o, "crop_image_url", None) and o.crop_image_url != image.original_url
+        ]
+        uploaded_crop_refs: list[str] = []
 
         try:
+            # If re-processing, clear previous detected_objects in the same transaction as the new ones
+            detected_object_repo.delete_by_image_id(db, image.id)
+
             # 3. Download original image bytes from storage
             original_bytes = storage_client.get_file_bytes(image.original_url)
             image_input = image.original_url
-            if original_bytes and any(
-                host in (image.original_url or "") for host in ("localhost", "127.0.0.1")
-            ):
+            if original_bytes:
                 b64_str = base64.b64encode(original_bytes).decode("ascii")
                 image_input = f"data:image/jpeg;base64,{b64_str}"
 
@@ -164,6 +188,9 @@ class DetectionService:
                     objects_to_save = [(obj, is_single) for obj in detection_results]
 
                 # 6. Crop and save selected objects
+                use_private_crop = (
+                    is_private_storage_ref(image.original_url) or storage_client.has_private_bucket
+                )
                 for idx, (obj, is_primary_val) in enumerate(objects_to_save):
                     crop_url = None
                     try:
@@ -172,8 +199,14 @@ class DetectionService:
                             cropped_bytes,
                             f"crop_{image.id}_{idx}.jpg",
                             content_type="image/jpeg",
+                            private=use_private_crop,
                         )
-                        crop_url = storage_client.get_file_url(crop_filename)
+                        crop_url = (
+                            make_private_storage_ref(crop_filename)
+                            if use_private_crop
+                            else storage_client.get_file_url(crop_filename)
+                        )
+                        uploaded_crop_refs.append(crop_url)
                     except Exception as crop_err:
                         logger.warning(
                             "Failed to crop/upload object %d for image %s: %s",
@@ -195,9 +228,17 @@ class DetectionService:
                     )
                     created_objects.append(saved_obj)
 
-            # 7. Update status to completed
-            image.processing_status = ProcessingStatusEnum.completed
+            # 7. Commit detected_objects nhưng GIỮ NGUYÊN `processing_status = processing`
+            # xuyên suốt CLIP + OCR + Privacy Blur / Public Publishing để tuyệt đối không lộ ảnh thẻ gốc sớm.
             db.commit()
+
+            # Chỉ xóa các crop cũ SAU KHI bản ghi mới đã được commit an toàn trong DB
+            for old_crop in old_crop_urls:
+                if old_crop not in uploaded_crop_refs:
+                    try:
+                        storage_client.delete_file(old_crop)
+                    except Exception as del_err:
+                        logger.debug("Failed to delete stale crop %s: %s", old_crop, del_err)
 
             # 8. [Step 3 - Image Embedding] Generate CLIP vectors for the new objects.
             # Runs after detection is committed; embed_objects_safely never raises,
@@ -220,33 +261,134 @@ class DetectionService:
                 original_bytes=original_bytes,
             )
 
-            # 8C. [Step 3C - Card Privacy Blur] Redact sensitive card numbers/CVV/expiry/MRZ/QR/Barcode
-            # on a separate public display copy (`image.blurred_url`), keeping `original_url` untouched for AI & Admin.
+            # 8C. [Step 3C - Card Privacy Blur / Public Publishing]
+            # - Nếu là thẻ/giấy tờ (kể cả khi OCR fail): chạy che/blur lên bucket công khai (`blurred_url`).
+            #   Nếu chưa che được thì ảnh `private://...` vẫn giữ kín trong Private Bucket (Bước 2c).
+            # - Nếu là đồ vật thường ở Private Bucket: xoay EXIF + xóa GPS/EXIF và xuất bản sang Public Bucket (`thumbnail_url`, Bước 2a).
+            is_card_post = is_card_post_context(
+                post.title, post.description, category.name if category else None
+            )
+            has_card_ocr_activity = (
+                ocr_summary.get("processed", 0)
+                + ocr_summary.get("skipped", 0)
+                + ocr_summary.get("empty_skipped", 0)
+                + ocr_summary.get("failed", 0)
+            ) > 0
+            is_card_image = is_card_post or has_card_ocr_activity
+
             blur_summary: dict[str, Any] = {
                 "status": "no_card",
                 "blurred_url": image.blurred_url,
                 "redacted_regions": 0,
             }
-            if (
-                ocr_summary.get("processed", 0)
-                + ocr_summary.get("skipped", 0)
-                + ocr_summary.get("empty_skipped", 0)
-            ) > 0:
+            if is_card_image:
                 blur_summary = ocr_service.redact_image_safely(
                     db,
                     image,
                     original_bytes=original_bytes,
                     force_recompute=force_reprocess,
                 )
+            elif is_private_storage_ref(image.original_url) and original_bytes:
+                existing_thumb = (
+                    image.thumbnail_url
+                    if isinstance(image.thumbnail_url, str) and image.thumbnail_url
+                    else None
+                )
+                if not existing_thumb or force_reprocess:
+                    try:
+                        public_bytes = sanitize_public_image_bytes(original_bytes)
+                        public_key = storage_client.upload_bytes(
+                            public_bytes,
+                            f"public_{image.id}.jpg",
+                            content_type="image/jpeg",
+                            private=False,
+                        )
+                        new_thumb_url = storage_client.get_file_url(public_key)
+                        image.thumbnail_url = new_thumb_url
+                        db.commit()
+                        if force_reprocess and existing_thumb and existing_thumb != new_thumb_url:
+                            try:
+                                storage_client.delete_file(existing_thumb)
+                            except Exception:
+                                pass
+                        blur_summary = {
+                            "status": "published_normal",
+                            "blurred_url": image.blurred_url,
+                            "thumbnail_url": new_thumb_url,
+                            "redacted_regions": 0,
+                        }
+                    except Exception as pub_err:
+                        db.rollback()
+                        logger.warning(
+                            "Failed to publish public copy for normal private image %s: %s",
+                            image.id,
+                            pub_err,
+                        )
+                        blur_summary = {
+                            "status": "failed",
+                            "blurred_url": image.blurred_url,
+                            "thumbnail_url": image.thumbnail_url,
+                            "redacted_regions": 0,
+                            "error": str(pub_err),
+                        }
+
+            # 8D. Chỉ đánh dấu `completed` SAU KHI hoàn tất Detection + CLIP + OCR + Blur / Public Copy.
+            # - Nếu là ảnh thẻ mà OCR lỗi (kể cả 1 trong nhiều thẻ cùng ảnh) hoặc Blur lỗi -> đánh `failed`
+            #   và gỡ bỏ `blurred_url` bán phần (nếu có) để không lộ thẻ còn lại và để RQ tự động retry.
+            # - Ở chế độ 1-bucket (không có `private://`), nếu OCR đọc rỗng (`empty_skipped > 0`) và chưa che được
+            #   (`not has_blurred_copy`), đánh `failed` để không fallback công khai ảnh gốc chưa che.
+            # - Nếu là ảnh đồ thường ở Private Bucket mà xuất bản `thumbnail_url` thất bại -> đánh `failed`.
+            has_blurred_copy = isinstance(image.blurred_url, str) and bool(image.blurred_url)
+            has_public_thumb = isinstance(image.thumbnail_url, str) and bool(image.thumbnail_url)
+            ocr_failed = int(ocr_summary.get("failed", 0) or 0) > 0
+            ocr_empty = int(ocr_summary.get("empty_skipped", 0) or 0) > 0
+            is_private_orig = is_private_storage_ref(image.original_url)
+            card_redaction_failed = is_card_image and (
+                ocr_failed
+                or (blur_summary.get("status") == "failed" and not has_blurred_copy)
+                or (not is_private_orig and ocr_empty and not has_blurred_copy)
+            )
+            normal_publish_failed = (
+                not is_card_image
+                and is_private_orig
+                and (blur_summary.get("status") == "failed" or not has_public_thumb)
+            )
+            partial_blurred_to_delete: str | None = None
+            if card_redaction_failed or normal_publish_failed:
+                if is_card_image and ocr_failed and has_blurred_copy:
+                    partial_blurred_to_delete = image.blurred_url
+                    image.blurred_url = None
+                image.processing_status = ProcessingStatusEnum.failed
+            else:
+                image.processing_status = ProcessingStatusEnum.completed
+            db.commit()
+
+            if partial_blurred_to_delete:
+                try:
+                    if not storage_client.delete_file(partial_blurred_to_delete):
+                        logger.warning(
+                            "Storage delete_file returned False for partial blurred image %s (image %s)",
+                            partial_blurred_to_delete,
+                            image.id,
+                        )
+                except Exception as del_err:
+                    logger.warning(
+                        "Failed to delete partial blurred image %s (image %s): %s",
+                        partial_blurred_to_delete,
+                        image.id,
+                        del_err,
+                    )
 
             # 9. [Optional Step 4 - Object Matching] Only run if explicitly requested.
             matching_summary = {"matches_created": 0, "matches_updated": 0}
             if run_matching:
                 matching_summary = matching_service.match_post_safely(db, post.id)
 
+            final_status = str(getattr(image.processing_status, "value", image.processing_status))
             logger.info(
-                "Image %s successfully processed. %d object(s) saved (specific_mode=%s, embedded=%d, ocr=%d, blur=%s).",
+                "Image %s finished with status=%s. %d object(s) saved (specific_mode=%s, embedded=%d, ocr=%d, blur=%s).",
                 image.id,
+                final_status,
                 len(created_objects),
                 is_specific_extracted,
                 embedding_summary.get("embedded", 0),
@@ -254,9 +396,9 @@ class DetectionService:
                 blur_summary.get("status"),
             )
 
-            return {
+            result_payload: dict[str, Any] = {
                 "image_id": str(image.id),
-                "status": "completed",
+                "status": final_status,
                 "fallback_mode": fallback_mode,
                 "blurred_url": image.blurred_url,
                 "detected_count": len(created_objects),
@@ -266,7 +408,9 @@ class DetectionService:
                         "label": o.label,
                         "confidence": o.confidence,
                         "bbox": o.bbox,
-                        "crop_image_url": resolve_public_crop_url(o, image),
+                        "crop_image_url": resolve_public_crop_url(
+                            o, image, is_card_post=is_card_image
+                        ),
                         "auto_description": o.auto_description,
                         "is_primary": o.is_primary,
                         "has_embedding": has_emb,
@@ -293,10 +437,29 @@ class DetectionService:
                     "matches_updated": matching_summary.get("matches_updated", 0),
                 },
             }
+            if final_status == ProcessingStatusEnum.failed.value:
+                ocr_errors = ocr_summary.get("errors") or []
+                first_ocr_err = (
+                    ocr_errors[0].get("error")
+                    if ocr_errors and isinstance(ocr_errors[0], dict)
+                    else None
+                )
+                result_payload["error"] = (
+                    blur_summary.get("error")
+                    or first_ocr_err
+                    or "Image privacy redaction or public publishing failed"
+                )
+            return result_payload
 
         except Exception as err:
             logger.exception("Detection error for image %s", image.id)
             db.rollback()
+            # Dọn sạch các crop mới đã tải lên nếu DB commit thất bại để tránh rác trên Storage
+            for ref in uploaded_crop_refs:
+                try:
+                    storage_client.delete_file(ref)
+                except Exception as cleanup_err:
+                    logger.debug("Failed to cleanup uploaded crop %s: %s", ref, cleanup_err)
             # Set status to failed without losing the post or images
             image.processing_status = ProcessingStatusEnum.failed
             db.commit()
@@ -366,9 +529,16 @@ class DetectionService:
 
         query = db.query(PostImage)
         if not force_reprocess:
+            stale_cutoff = datetime.now(timezone.utc) - timedelta(
+                seconds=max(60, int(settings.AI_JOB_TIMEOUT_SECONDS))
+            )
             query = query.filter(
                 (PostImage.processing_status == ProcessingStatusEnum.pending)
                 | (PostImage.processing_status == ProcessingStatusEnum.failed)
+                | and_(
+                    PostImage.processing_status == ProcessingStatusEnum.processing,
+                    PostImage.created_at < stale_cutoff,
+                )
             )
 
         images_to_process = query.order_by(PostImage.created_at.desc()).limit(safe_limit).all()
@@ -387,7 +557,10 @@ class DetectionService:
         details = []
 
         for img in images_to_process:
-            res = self.process_single_image(db, img, force_reprocess=force_reprocess)
+            reclaim_force = force_reprocess or (
+                img.processing_status == ProcessingStatusEnum.processing
+            )
+            res = self.process_single_image(db, img, force_reprocess=reclaim_force)
             processed += 1
             if res.get("status") == "completed":
                 successful += 1
@@ -409,6 +582,20 @@ class DetectionService:
             raise LookupError(f"Post {post_id} not found.")
         return post
 
+    def assert_can_access_post_detection(
+        self,
+        db: Session,
+        post_id: uuid.UUID,
+        current_user: User,
+    ) -> Post:
+        """Chỉ chủ bài đăng hoặc Admin mới có quyền kích hoạt / xem trạng thái detection của bài."""
+        post = self.assert_post_exists(db, post_id)
+        if getattr(current_user, "role", "user") == "admin":
+            return post
+        if post.user_id is None or post.user_id != current_user.id:
+            raise PermissionError("Bạn không có quyền truy cập xử lý AI của bài đăng này.")
+        return post
+
     def process_image_by_id(
         self,
         db: Session,
@@ -423,6 +610,12 @@ class DetectionService:
 
     def get_post_detection_status(self, db: Session, post_id: uuid.UUID) -> dict[str, Any]:
         post = self.assert_post_exists(db, post_id)
+        cat = (
+            db.query(Category).filter(Category.id == post.category_id).first()
+            if post.category_id
+            else None
+        )
+        is_card = is_card_post_context(post.title, post.description, cat.name if cat else None)
         images = db.query(PostImage).filter(PostImage.post_id == post_id).all()
         detected_objects = detected_object_repo.get_by_post_id(db, post_id)
 
@@ -444,7 +637,7 @@ class DetectionService:
             "images": [
                 {
                     "id": str(img.id),
-                    "original_url": resolve_public_image_url(img),
+                    "original_url": resolve_public_image_url(img, is_card_post=is_card),
                     "is_blurred": bool(img.blurred_url),
                     "processing_status": img.processing_status,
                     "is_primary": img.is_primary,
@@ -458,7 +651,9 @@ class DetectionService:
                     "label": obj.label,
                     "confidence": obj.confidence,
                     "bbox": obj.bbox,
-                    "crop_image_url": resolve_public_crop_url(obj, images_by_id.get(obj.image_id)),
+                    "crop_image_url": resolve_public_crop_url(
+                        obj, images_by_id.get(obj.image_id), is_card_post=is_card
+                    ),
                     "auto_description": obj.auto_description,
                     "is_primary": obj.is_primary,
                     "has_embedding": obj.id in embedded_ids,
@@ -514,8 +709,8 @@ class DetectionService:
         skip: int = 0,
         limit: int = 30,
     ) -> list[dict[str, Any]]:
-        """Lấy feed bài đăng kèm ảnh & vật thể AI bằng batch queries (không N+1)."""
-        query = db.query(Post)
+        """Lấy feed bài đăng đang hoạt động kèm ảnh & vật thể AI bằng batch queries (không N+1)."""
+        query = db.query(Post).filter(Post.status == PostStatusEnum.active)
         if category_id:
             query = query.filter(Post.category_id == category_id)
         if search and search.strip():
@@ -525,6 +720,27 @@ class DetectionService:
                     Post.title.ilike(search_term),
                     Post.description.ilike(search_term),
                     Post.location_name.ilike(search_term),
+                )
+            )
+
+        if status_filter == "detected_only":
+            query = query.filter(exists().where(DetectedObject.post_id == Post.id))
+        elif status_filter == "pending_only":
+            query = query.filter(
+                exists().where(
+                    and_(
+                        PostImage.post_id == Post.id,
+                        PostImage.processing_status == ProcessingStatusEnum.pending,
+                    )
+                )
+            )
+        elif status_filter == "failed_only":
+            query = query.filter(
+                exists().where(
+                    and_(
+                        PostImage.post_id == Post.id,
+                        PostImage.processing_status == ProcessingStatusEnum.failed,
+                    )
                 )
             )
 
@@ -620,7 +836,12 @@ class DetectionService:
                     "images": [
                         {
                             "id": str(img.id),
-                            "original_url": resolve_public_image_url(img),
+                            "original_url": resolve_public_image_url(
+                                img,
+                                is_card_post=is_card_post_context(
+                                    p.title, p.description, cat.name if cat else None
+                                ),
+                            ),
                             "is_blurred": bool(img.blurred_url),
                             "processing_status": img.processing_status,
                             "is_primary": img.is_primary,
@@ -635,7 +856,11 @@ class DetectionService:
                             "confidence": o.confidence,
                             "bbox": o.bbox,
                             "crop_image_url": resolve_public_crop_url(
-                                o, images_by_id.get(o.image_id)
+                                o,
+                                images_by_id.get(o.image_id),
+                                is_card_post=is_card_post_context(
+                                    p.title, p.description, cat.name if cat else None
+                                ),
                             ),
                             "auto_description": o.auto_description,
                             "is_primary": o.is_primary,

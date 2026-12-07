@@ -5,6 +5,7 @@ from redis import Redis
 from rq import Queue, SimpleWorker, Worker
 
 from app.core.config import settings
+from app.infrastructure.queue import tasks as _preload_tasks  # noqa: F401
 
 logging.basicConfig(
     level=logging.INFO,
@@ -17,7 +18,8 @@ def main() -> None:
     conn = Redis.from_url(settings.REDIS_URL)
     conn.ping()
     queue = Queue(name=settings.AI_QUEUE_NAME, connection=conn)
-    worker_cls = Worker if hasattr(os, "fork") else SimpleWorker
+    use_simple = bool(getattr(settings, "AI_WORKER_SIMPLE", True)) or not hasattr(os, "fork")
+    worker_cls = SimpleWorker if use_simple else Worker
 
     logger.info(
         "Starting %s listening on queue '%s' (%s)...",

@@ -515,9 +515,17 @@ def test_matching_post_http_endpoints_enforce_403_and_401():
 
     client = TestClient(app)
 
-    # 1. GET returns 403 when service raises PermissionError
+    # 1a. GET without auth -> 401
     app.dependency_overrides[dependencies.get_db] = lambda: mock_db
-    app.dependency_overrides[dependencies.get_optional_current_user] = lambda: None
+    try:
+        resp_get_unauth = client.get(f"/api/matching/post/{lost_post.id}")
+        assert resp_get_unauth.status_code == 401
+    finally:
+        app.dependency_overrides.clear()
+
+    # 1b. GET returns 403 when authenticated user lacks permission
+    app.dependency_overrides[dependencies.get_db] = lambda: mock_db
+    app.dependency_overrides[dependencies.get_current_user] = lambda: stranger
     try:
         with patch(
             "app.api.routes.matching.matching_service.get_post_matches",

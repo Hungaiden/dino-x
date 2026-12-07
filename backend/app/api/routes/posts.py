@@ -1,3 +1,4 @@
+import logging
 import uuid
 from datetime import datetime
 from typing import Any
@@ -17,6 +18,8 @@ from fastapi.params import Form as FormParam
 from sqlalchemy.orm import Session
 
 from app.api import dependencies
+from app.core.database import SessionLocal
+from app.core.upload_validation import MAX_IMAGES_PER_POST
 from app.infrastructure.queue import ai_job_queue
 from app.models.enums import PostStatusEnum, PostTypeEnum
 from app.models.user import User
@@ -32,9 +35,24 @@ from app.schemas.post import (
 )
 from app.services.admin_service import admin_service
 from app.services.detection_service import detection_service
+from app.services.matching_service import matching_service
+from app.services.ocr_service import (
+    CardImageValidationError,
+    CardValidationServiceUnavailableError,
+)
 from app.services.post_service import post_service
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+
+
+def _rematch_post_in_background(post_id: uuid.UUID) -> None:
+    """Chạy cập nhật gợi ý khớp nền sau khi chủ bài sửa nội dung/vị trí."""
+    session = SessionLocal()
+    try:
+        matching_service.match_post_safely(session, post_id)
+    finally:
+        session.close()
 
 
 def _unwrap_form(val: Any, default: Any = None) -> Any:
@@ -56,9 +74,17 @@ def list_posts(
     search: str | None = Query(None, description="Từ khóa tìm kiếm tiêu đề / mô tả / địa điểm"),
     skip: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=100),
+    current_user: User | None = Depends(dependencies.get_optional_current_user),
     db: Session = Depends(dependencies.get_db),
 ):
     """Lấy danh sách bài đăng có phân trang và bộ lọc."""
+    if post_status == PostStatusEnum.closed and (
+        current_user is None or getattr(current_user, "role", "user") != "admin"
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Chỉ quản trị viên mới có quyền xem danh sách bài đăng đã đóng/ẩn.",
+        )
     return post_service.list_posts(
         db,
         post_type=post_type,
@@ -136,6 +162,11 @@ def create_post(
     """
     if not files:
         raise HTTPException(status_code=400, detail="Vui lòng tải lên ít nhất 1 ảnh.")
+    if len(files) > MAX_IMAGES_PER_POST:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Mỗi bài đăng chỉ được tải lên tối đa {MAX_IMAGES_PER_POST} ảnh.",
+        )
 
     clean_location = _unwrap_form(location_name) or _unwrap_form(address_text)
     clean_lat = _unwrap_form(latitude)
@@ -164,13 +195,22 @@ def create_post(
         ai_job_id = None
         ai_queue_backend = None
         if run_async:
-            enqueue_info = ai_job_queue.enqueue_post_pipeline(
-                new_post.id,
-                background_tasks=background_tasks,
-                run_matching=run_matching,
-            )
-            ai_job_id = enqueue_info.get("job_id")
-            ai_queue_backend = enqueue_info.get("backend")
+            try:
+                enqueue_info = ai_job_queue.enqueue_post_pipeline(
+                    new_post.id,
+                    background_tasks=background_tasks,
+                    run_matching=run_matching,
+                )
+                ai_job_id = enqueue_info.get("job_id")
+                ai_queue_backend = enqueue_info.get("backend")
+            except Exception as queue_err:
+                logger.warning(
+                    "AI queue unavailable while creating post %s; leaving images pending for backfill: %s",
+                    new_post.id,
+                    queue_err,
+                )
+                ai_job_id = None
+                ai_queue_backend = "deferred_pending"
         else:
             pipeline_results = detection_service.process_post_images(
                 new_post.id,
@@ -198,6 +238,12 @@ def create_post(
             "ai_job_id": ai_job_id,
             "ai_queue_backend": ai_queue_backend,
         }
+    except CardImageValidationError as err:
+        raise HTTPException(status_code=422, detail=str(err)) from err
+    except CardValidationServiceUnavailableError as err:
+        raise HTTPException(status_code=503, detail=str(err)) from err
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Lỗi khi lưu dữ liệu: {e!s}") from e
 
@@ -210,6 +256,7 @@ def get_posts_for_map(
     include_without_coords: bool = Query(
         False, description="Bao gồm cả bài đăng cũ chưa gắn tọa độ GPS"
     ),
+    limit: int = Query(300, ge=1, le=500, description="Số bài đăng tối đa hiển thị trên bản đồ"),
     db: Session = Depends(dependencies.get_db),
 ):
     """Lấy danh sách các bài đăng đang hoạt động kèm tọa độ chính (latitude, longitude) để vẽ lên Bản đồ tổng."""
@@ -219,6 +266,7 @@ def get_posts_for_map(
         category_id=category_id,
         search=search,
         include_without_coords=include_without_coords,
+        limit=limit,
     )
     return {
         "total": len(items),
@@ -229,11 +277,12 @@ def get_posts_for_map(
 @router.get("/{post_id}", response_model=PostDetailResponse)
 def get_post_detail(
     post_id: uuid.UUID,
+    current_user: User | None = Depends(dependencies.get_optional_current_user),
     db: Session = Depends(dependencies.get_db),
 ):
     """Lấy chi tiết đầy đủ của 1 bài đăng kèm ảnh, vật thể AI và kết quả OCR thẻ (đã che PII)."""
     try:
-        return post_service.get_post_detail(db, post_id)
+        return post_service.get_post_detail(db, post_id, current_user=current_user)
     except LookupError as err:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
 
@@ -242,10 +291,14 @@ def get_post_detail(
 def update_post(
     post_id: uuid.UUID,
     payload: PostUpdateRequest,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(dependencies.get_current_user),
     db: Session = Depends(dependencies.get_db),
 ):
     """Chỉnh sửa nội dung bài đăng (chỉ chủ bài đăng hoặc admin)."""
+    resolved_location = (
+        payload.location_name if payload.location_name is not None else payload.address_text
+    )
     try:
         updated = post_service.update_post(
             db,
@@ -254,9 +307,11 @@ def update_post(
             title=payload.title,
             description=payload.description,
             category_id=payload.category_id,
-            location_name=payload.location_name or payload.address_text,
+            location_name=resolved_location,
             event_time=payload.event_time,
         )
+        if updated.status == PostStatusEnum.active:
+            background_tasks.add_task(_rematch_post_in_background, updated.id)
         return {
             "id": updated.id,
             "user_id": updated.user_id,
@@ -278,6 +333,8 @@ def update_post(
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
     except PermissionError as err:
         raise HTTPException(status_code=403, detail=str(err)) from err
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
 
 
 @router.patch("/{post_id}/status")
@@ -297,27 +354,35 @@ def update_post_status(
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
     except PermissionError as err:
         raise HTTPException(status_code=403, detail=str(err)) from err
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
 
 
 @router.put("/{post_id}/location")
 def update_post_location(
     post_id: uuid.UUID,
     payload: PostLocationUpdateRequest,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(dependencies.get_current_user),
     db: Session = Depends(dependencies.get_db),
 ):
     """Cập nhật tọa độ chính, địa chỉ chữ, bán kính và danh sách điểm lộ trình (route_points) của bài đăng."""
+    resolved_location = (
+        payload.location_name if payload.location_name is not None else payload.address_text
+    )
     try:
         updated = post_service.update_post_location(
             db,
             post_id,
             current_user=current_user,
-            location_name=payload.location_name or payload.address_text,
+            location_name=resolved_location,
             latitude=payload.latitude,
             longitude=payload.longitude,
             radius_meters=payload.radius_meters,
             route_points=payload.route_points,
         )
+        if updated.status == PostStatusEnum.active:
+            background_tasks.add_task(_rematch_post_in_background, updated.id)
         return {
             "id": str(updated.id),
             "location_name": updated.location_name,
@@ -331,6 +396,8 @@ def update_post_location(
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
     except PermissionError as err:
         raise HTTPException(status_code=403, detail=str(err)) from err
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
 
 
 @router.delete("/{post_id}", response_model=PostDeleteResponse)
@@ -346,6 +413,8 @@ def delete_post(
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
     except PermissionError as err:
         raise HTTPException(status_code=403, detail=str(err)) from err
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
 
 
 @router.get("/{post_id}/route-matches")
@@ -360,6 +429,7 @@ def get_post_route_matches(
     include_out_of_radius: bool = Query(
         False, description="Trả về cả các bài nằm ngoài bán kính để đối sánh khoảng cách"
     ),
+    current_user: User | None = Depends(dependencies.get_optional_current_user),
     db: Session = Depends(dependencies.get_db),
 ):
     """
@@ -373,6 +443,7 @@ def get_post_route_matches(
             radius_meters=radius_meters,
             same_category_only=same_category_only,
             include_out_of_radius=include_out_of_radius,
+            current_user=current_user,
         )
     except LookupError as err:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
@@ -400,3 +471,7 @@ def report_post(
         )
     except LookupError as err:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+    except FileExistsError as err:
+        raise HTTPException(status_code=409, detail=str(err)) from err

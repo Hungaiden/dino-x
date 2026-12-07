@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -12,19 +12,38 @@ import {
   Search,
   ShieldCheck,
 } from 'lucide-react';
-import { useAuth } from '../context/AuthContext';
+import { extractApiErrorMessage } from '../api/client';
+import { useAuth } from '../context/useAuth';
+
+const getSafeRedirect = (raw) => {
+  if (typeof raw !== 'string') return '/';
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return '/';
+  return trimmed;
+};
 
 const LoginPage = () => {
-  const { login } = useAuth();
+  const { user: currentUser, isAuthenticated, loading: authLoading, login } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
-  const redirectTo = location.state?.from || '/';
+  const redirectTo = getSafeRedirect(location.state?.from);
+  const redirectNotice = typeof location.state?.notice === 'string' ? location.state.notice : '';
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (!authLoading && isAuthenticated) {
+      if (currentUser?.role === 'admin' && redirectTo === '/') {
+        navigate('/admin', { replace: true });
+      } else {
+        navigate(redirectTo, { replace: true });
+      }
+    }
+  }, [authLoading, isAuthenticated, currentUser, redirectTo, navigate]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -38,7 +57,7 @@ const LoginPage = () => {
         navigate(redirectTo);
       }
     } catch (err) {
-      setError(err?.response?.data?.detail || 'Email hoặc mật khẩu không chính xác.');
+      setError(extractApiErrorMessage(err, 'Email hoặc mật khẩu không chính xác.'));
     } finally {
       setSubmitting(false);
     }
@@ -131,6 +150,12 @@ const LoginPage = () => {
             </p>
           </div>
 
+          {redirectNotice && !error && (
+            <div className="mb-4 px-4 py-3 rounded-xl bg-[#f0fdfa] border border-[#99f6e4] text-xs font-semibold text-[#0f766e]">
+              {redirectNotice}
+            </div>
+          )}
+
           {error && (
             <div className="mb-4 px-4 py-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-[#dc2626]">
               {error}
@@ -193,7 +218,11 @@ const LoginPage = () => {
 
           <div className="mt-6 pt-5 border-t border-slate-100 text-center text-sm text-[#475569]">
             Chưa có tài khoản?{' '}
-            <Link to="/register" className="font-bold text-[#0f766e] hover:underline">
+            <Link
+              to="/register"
+              state={{ from: redirectTo }}
+              className="font-bold text-[#0f766e] hover:underline"
+            >
               Đăng ký tài khoản mới
             </Link>
           </div>

@@ -2,6 +2,56 @@ import axios from 'axios';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000/api';
 export const AUTH_TOKEN_KEY = 'timlai_access_token';
+export const AUTH_UNAUTHORIZED_EVENT = 'timlai:auth-unauthorized';
+
+const FIELD_LABELS_VI = {
+  title: 'Tiêu đề',
+  description: 'Mô tả',
+  full_name: 'Họ và tên',
+  email: 'Email',
+  phone: 'Số điện thoại',
+  password: 'Mật khẩu',
+  current_password: 'Mật khẩu hiện tại',
+  new_password: 'Mật khẩu mới',
+  category_id: 'Danh mục',
+  location_name: 'Địa điểm',
+  details: 'Chi tiết',
+  verification_note: 'Ghi chú xác minh',
+  files: 'Ảnh tải lên',
+};
+
+export const extractApiErrorMessage = (err, fallback = 'Đã có lỗi xảy ra. Vui lòng thử lại.') => {
+  if (!err) return fallback;
+  if (typeof err === 'string' && err.trim()) return err.trim();
+  if (!err.response) {
+    return 'Không thể kết nối máy chủ. Vui lòng kiểm tra kết nối mạng và thử lại.';
+  }
+  const detail = err.response?.data?.detail;
+  if (typeof detail === 'string' && detail.trim()) {
+    return detail.trim();
+  }
+  if (Array.isArray(detail) && detail.length > 0) {
+    const parts = detail
+      .map((item) => {
+        if (typeof item === 'string') return item.trim();
+        if (!item || typeof item !== 'object') return '';
+        const msg = typeof item.msg === 'string' ? item.msg.trim() : '';
+        const loc = Array.isArray(item.loc)
+          ? item.loc.filter((seg) => seg !== 'body' && seg !== 'query' && seg !== 'path')
+          : [];
+        const rawField = loc.length > 0 ? String(loc[loc.length - 1]) : '';
+        const fieldLabel = FIELD_LABELS_VI[rawField] || rawField;
+        if (fieldLabel && msg) return `${fieldLabel}: ${msg}`;
+        return msg || fieldLabel;
+      })
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join(' • ');
+  }
+  if (detail && typeof detail === 'object' && typeof detail.message === 'string') {
+    return detail.message.trim() || fallback;
+  }
+  return fallback;
+};
 
 const api = axios.create({
   baseURL: API_BASE_URL,
@@ -9,11 +59,28 @@ const api = axios.create({
 
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem(AUTH_TOKEN_KEY);
+  config._sentAuthToken = token || null;
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   }
   return config;
 });
+
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    const status = error?.response?.status;
+    const sentToken = error?.config?._sentAuthToken || null;
+    const currentToken = localStorage.getItem(AUTH_TOKEN_KEY);
+    if (status === 401 && sentToken && currentToken && sentToken === currentToken) {
+      localStorage.removeItem(AUTH_TOKEN_KEY);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event(AUTH_UNAUTHORIZED_EVENT));
+      }
+    }
+    return Promise.reject(error);
+  }
+);
 
 // ============================================================================
 // Authentication & User Profile APIs
@@ -346,6 +413,39 @@ export const reverseGeocode = async (latitude, longitude, signal = undefined) =>
       isFallback: true,
     };
   }
+};
+
+// ============================================================================
+// Notifications APIs
+// ============================================================================
+export const NOTIFICATIONS_UPDATED_EVENT = 'timlai:notifications-updated';
+
+export const emitNotificationsUpdated = () => {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(NOTIFICATIONS_UPDATED_EVENT));
+  }
+};
+
+export const listNotifications = async (params = {}) => {
+  const { data } = await api.get('/notifications/', { params });
+  return data;
+};
+
+export const getUnreadNotificationsCount = async () => {
+  const { data } = await api.get('/notifications/unread-count');
+  return data;
+};
+
+export const markNotificationRead = async (notificationId) => {
+  const { data } = await api.patch(`/notifications/${notificationId}/read`);
+  emitNotificationsUpdated();
+  return data;
+};
+
+export const markAllNotificationsRead = async () => {
+  const { data } = await api.post('/notifications/read-all');
+  emitNotificationsUpdated();
+  return data;
 };
 
 export default api;

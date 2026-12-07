@@ -13,22 +13,28 @@ from app.ai.ocr.card_parser import (
     ParsedCardInfo,
     _is_valid_student_code_token,
     _repair_alnum_student_code,
+    is_card_candidate,
     normalize_vn_text,
 )
+from app.infrastructure.storage.s3 import is_private_storage_ref, storage_client
 
 logger = logging.getLogger(__name__)
 
-# 1. Mẫu số thẻ ngân hàng PAN (16 số chuẩn 4-4-4-4, 13-19 số liền, hoặc bản đã che dấu '*' trong DB)
+# 1. Mẫu số thẻ ngân hàng PAN (13-19 số liền/tách nhóm, hoặc bản đã che dấu '*' trong DB)
 _BANK_PAN_RE = re.compile(
-    r"(?<!\d)(?:(?:\d{4}[\s\-]?){3}\d{4}|\d{13,19}|\d{4}\s+\*{4,10}(?:\s+\*{4})?\s+\d{4})(?!\d)"
+    r"(?<!\d)(?:(?:\d{4}[\s\-]?){3}\d{4}|\d(?:[\s\-]?\d){12,18}|(?:\d{4}|\*{4})\s+\*{4,10}(?:\s+\*{4})?\s+\d{4})(?!\d)"
 )
 # 2. Mẫu số CCCD / CMND / GPLX (12 số, 9 số, hoặc bản đã che dấu '*' trong DB như 0311****9876 / 025***789)
-_ID_NUMBER_12_RE = re.compile(r"(?<!\d)(?:\d{12}|\d{2,4}\*{3,6}\d{3,4})(?!\d)")
-_ID_NUMBER_9_RE = re.compile(r"(?<!\d)\d{9}(?!\d)")
+_ID_NUMBER_12_RE = re.compile(r"(?<!\d)(?:\d(?:[\s.\-]?\d){11}|\d{2,4}\*{3,6}\d{3,4})(?!\d)")
+_ID_NUMBER_9_RE = re.compile(r"(?<!\d)(?:\d(?:[\s.\-]?\d){8}|\d{3}\*{3}\d{3})(?!\d)")
 
-# 3. Mẫu mã bảo mật CVV/CVC và Hạn thẻ ngân hàng MM/YY (không bắt nhầm ngày sinh DD/MM/YYYY)
-_CVV_INLINE_RE = re.compile(r"\b(?:cvv2?|cvc2?|csc)\s*[:\-]?\s*(\d{3,4})\b", re.IGNORECASE)
-_BANK_EXPIRY_MMYY_RE = re.compile(r"(?<![/\-\d])((?:0[1-9]|1[0-2])\s*[/\-]\s*\d{2})(?![/\-\d])")
+# 3. Mẫu mã bảo mật CVV/CVC/CSC/CID và Hạn thẻ ngân hàng MM/YY (cả dạng gốc lẫn dạng đã sanitize `***` / `**/**`)
+_CVV_INLINE_RE = re.compile(
+    r"\b(?:cvv2?|cvc2?|csc|cid|4dbc)\s*[:\-]?\s*(?:\d{3,4}\b|\*{3,4}(?!\*))", re.IGNORECASE
+)
+_BANK_EXPIRY_MMYY_RE = re.compile(
+    r"(?<![/\-\d])(?:(?:0[1-9]|1[0-2])\s*[/\-]\s*(?:20\d{2}|\d{2})|\*{2}\s*[/\-]\s*\*{2})(?![/\-\d])"
+)
 
 # 4. Nhãn ngày sinh & niên khóa (ĐƯỢC GIỮ NGUYÊN, TUYỆT ĐỐI KHÔNG LÀM MỜ)
 _FULL_DATE_RE = re.compile(r"\b\d{1,2}\s*[/\-.]\s*\d{1,2}\s*[/\-.]\s*\d{4}\b")
@@ -47,37 +53,128 @@ _MSSV_EXPLICIT_LABELS = (
 )
 
 
-def resolve_public_image_url(img: Any, *, include_raw: bool = False) -> str | None:
+_BLOCKED_UNREDACTED_CARD_STATUSES = {"pending", "processing", "failed"}
+
+
+def is_card_post_context(
+    title: str | None = None,
+    description: str | None = None,
+    category_name: str | None = None,
+) -> bool:
+    """Xác định bài đăng có thuộc ngữ cảnh giấy tờ / thẻ nhạy cảm hay không."""
+    return is_card_candidate(
+        label=None,
+        title=title,
+        description=description,
+        category_name=category_name,
+    )
+
+
+def _extract_processing_status_value(img: Any) -> str | None:
+    raw = getattr(img, "processing_status", None)
+    if raw is None:
+        return None
+    val = getattr(raw, "value", raw)
+    return str(val).strip().lower() if isinstance(val, str) else None
+
+
+def sanitize_public_image_bytes(
+    original_bytes: bytes,
+    *,
+    jpeg_quality: int = 92,
+) -> bytes:
     """
-    Trả về URL ảnh an toàn cho các API công khai:
-    - Mặc định ưu tiên `blurred_url` (nếu ảnh chứa thẻ đã làm mờ), fallback về `original_url`.
-    - Chỉ khi `include_raw=True` (dành riêng cho Admin kiểm duyệt vi phạm) mới trả về `original_url`.
+    Chuẩn hóa bản ảnh công khai cho đồ vật thông thường (Bước 2a):
+    - Xoay đúng chiều hiển thị theo EXIF Orientation (`ImageOps.exif_transpose`).
+    - Lưu lại JPEG sạch, loại bỏ hoàn toàn EXIF / GPS / IFD1 thumbnail.
+    """
+    with Image.open(io.BytesIO(original_bytes)) as raw_pil:
+        clean_pil = ImageOps.exif_transpose(raw_pil).convert("RGB")
+    out_buf = io.BytesIO()
+    clean_pil.save(out_buf, format="JPEG", quality=jpeg_quality)
+    return out_buf.getvalue()
+
+
+def resolve_public_image_url(
+    img: Any,
+    *,
+    include_raw: bool = False,
+    is_card_post: bool = False,
+) -> str | None:
+    """
+    Trả về URL ảnh an toàn cho các API công khai (hỗ trợ cả kiến trúc 2 bucket lẫn bài cũ):
+    - Nếu `include_raw=True` (Admin kiểm duyệt): trả Presigned URL nếu là `private://...`, ngược lại trả `original_url`.
+    - Bước 2b: Ưu tiên `blurred_url` (bản thẻ đã che trong bucket công khai).
+    - Bước 2a: Tiếp theo dùng `thumbnail_url` (bản đồ thường đã strip EXIF trong bucket công khai).
+    - Bước 2c: Nếu `original_url` là `private://...` (chưa xuất bản ra bucket công khai) -> trả `None`.
+    - Chế độ 1-bucket fallback: nếu `is_card_post=True` và ảnh đang `pending`/`processing`/`failed` -> trả `None`.
+    - Bài cũ trên Supabase (`https://...`): giữ nguyên hiển thị `original_url`.
     """
     if img is None:
         return None
     orig = getattr(img, "original_url", None)
     orig_str = orig if isinstance(orig, str) and orig else None
     if include_raw:
+        if orig_str and is_private_storage_ref(orig_str):
+            return storage_client.get_presigned_url(orig_str)
         return orig_str
+
     blurred = getattr(img, "blurred_url", None)
-    blurred_str = blurred if isinstance(blurred, str) and blurred else None
-    return blurred_str or orig_str
+    if isinstance(blurred, str) and blurred and not is_private_storage_ref(blurred):
+        return blurred
+
+    if not is_card_post:
+        thumb = getattr(img, "thumbnail_url", None)
+        if isinstance(thumb, str) and thumb and not is_private_storage_ref(thumb):
+            return thumb
+
+    if orig_str and is_private_storage_ref(orig_str):
+        return None
+
+    if is_card_post:
+        status_val = _extract_processing_status_value(img)
+        if status_val in _BLOCKED_UNREDACTED_CARD_STATUSES:
+            return None
+
+    return orig_str
 
 
-def resolve_public_crop_url(obj: Any, parent_image: Any | None = None) -> str | None:
+def resolve_public_crop_url(
+    obj: Any,
+    parent_image: Any | None = None,
+    *,
+    is_card_post: bool = False,
+) -> str | None:
     """
     Trả về URL ảnh cắt vật thể an toàn cho API công khai:
-    Nếu ảnh cha (`PostImage`) đã được gắn `blurred_url` (tức ảnh thẻ nhạy cảm), thay thế URL ảnh cắt gốc
-    bằng `blurred_url` để tuyệt đối không lộ số thẻ gốc qua JSON Network tab.
+    - Nếu ảnh cha đã có `blurred_url` -> thay thế bằng `blurred_url`.
+    - Nếu ảnh cha nằm trong Private Bucket (`private://...`) -> chỉ trả `thumbnail_url` nếu đã xuất bản,
+      tuyệt đối không lộ crop gốc.
+    - Nếu chế độ 1-bucket và bài thẻ đang `pending`/`processing`/`failed` -> trả `None`.
+    - Tuyệt đối không trả URL dạng `private://...` ra API công khai.
     """
     if obj is None:
         return None
     if parent_image is not None:
         blurred = getattr(parent_image, "blurred_url", None)
-        if isinstance(blurred, str) and blurred:
+        if isinstance(blurred, str) and blurred and not is_private_storage_ref(blurred):
             return blurred
+        parent_orig = getattr(parent_image, "original_url", None)
+        if isinstance(parent_orig, str) and is_private_storage_ref(parent_orig):
+            if not is_card_post:
+                thumb = getattr(parent_image, "thumbnail_url", None)
+                if isinstance(thumb, str) and thumb and not is_private_storage_ref(thumb):
+                    return thumb
+            return None
+        if is_card_post:
+            status_val = _extract_processing_status_value(parent_image)
+            if status_val in _BLOCKED_UNREDACTED_CARD_STATUSES:
+                return None
+
     crop_url = getattr(obj, "crop_image_url", None)
-    return crop_url if isinstance(crop_url, str) and crop_url else None
+    if not isinstance(crop_url, str) or not crop_url or is_private_storage_ref(crop_url):
+        return None
+    return crop_url
 
 
 def ocr_lines_from_metadata(extracted_metadata: dict[str, Any] | None) -> list[OCRLine]:
@@ -119,16 +216,30 @@ def _slice_box_for_token_span(
     line_h = max(1.0, y2 - y1)
 
     text_len = max(1, len(full_text))
-    if keep_label_prefix and span_start >= 4 and any(ch.isalpha() for ch in full_text[:span_start]):
+    is_horizontal = line_w >= line_h * 1.2
+    if (
+        keep_label_prefix
+        and is_horizontal
+        and span_start >= 4
+        and any(ch.isalpha() for ch in full_text[:span_start])
+    ):
         # Trên CCCD/GPLX, chữ số định danh thường in đậm & cỡ chữ lớn hơn phần nhãn 'ID number:' ở đầu dòng,
         # nên lùi về trái (hệ số 0.80) để che kín tuyệt đối chữ số đầu tiên (số '0') mà vẫn giữ đầu nhãn.
+        # Chỉ cắt theo trục X khi bbox nằm ngang (`line_w >= line_h * 1.2`); với thẻ dọc bị xoay 90° (`line_h >> line_w`)
+        # thì che trọn toàn bộ dòng để không cắt hụt phần số.
         frac_start = max(0.0, ((float(span_start) - 2.2) / float(text_len)) * 0.80)
         eff_x1 = x1 + line_w * frac_start
     else:
         eff_x1 = x1
 
-    pad_x = max(6, int(round(line_h * 0.28)))
-    pad_y = max(3, int(round(line_h * 0.12)))
+    if is_horizontal or line_h <= line_w * 1.5:
+        pad_x = max(6, int(round(line_h * 0.28)))
+        pad_y = max(3, int(round(line_h * 0.12)))
+    else:
+        # Với dòng dọc (xoay 90°): độ dày chữ nằm theo chiều ngang (`line_w`),
+        # tránh lấy `line_h` làm pad_x khiến hộp che tràn sang các dòng họ tên/ngày sinh bên cạnh.
+        pad_x = max(3, int(round(line_w * 0.12)))
+        pad_y = max(6, int(round(line_w * 0.28)))
 
     return (
         int(round(eff_x1)) - pad_x,
@@ -156,6 +267,83 @@ def classify_sensitive_ocr_boxes(
 
     boxes: list[tuple[int, int, int, int]] = []
 
+    # Quy tắc 0: Gộp các OCR box toàn số nằm cùng hàng ngang khi số PAN ngân hàng (13–19 chữ số)
+    # bị tách thành nhiều box riêng lẻ (VD: '4111', '2222', '3333', '4444').
+    pan_consumed_indices: set[int] = set()
+    digit_chunks: list[tuple[int, float, float, float, float, float, float, str]] = []
+    for idx_ln, ln in enumerate(ocr_lines):
+        raw_t = (ln.text or "").strip()
+        if not raw_t or not ln.bbox or len(ln.bbox) < 4:
+            continue
+        if _FULL_DATE_RE.search(raw_t):
+            continue
+        compact_digits = re.sub(r"[\s\-]", "", raw_t)
+        if re.fullmatch(r"[\d\*]{3,8}", compact_digits):
+            xs_d = [float(pt[0]) for pt in ln.bbox]
+            ys_d = [float(pt[1]) for pt in ln.bbox]
+            dx1, dy1, dx2, dy2 = min(xs_d), min(ys_d), max(xs_d), max(ys_d)
+            dh = max(1.0, dy2 - dy1)
+            digit_chunks.append((idx_ln, dx1, dy1, dx2, dy2, (dy1 + dy2) * 0.5, dh, compact_digits))
+
+    if len(digit_chunks) >= 2:
+        digit_chunks.sort(key=lambda c: c[5])
+        rows: list[list[tuple[int, float, float, float, float, float, float, str]]] = []
+        for chunk in digit_chunks:
+            placed = False
+            for row in rows:
+                avg_y = sum(c[5] for c in row) / len(row)
+                avg_h = sum(c[6] for c in row) / len(row)
+                if abs(chunk[5] - avg_y) <= max(chunk[6], avg_h) * 0.65:
+                    row.append(chunk)
+                    placed = True
+                    break
+            if not placed:
+                rows.append([chunk])
+
+        for row in rows:
+            if len(row) < 2:
+                continue
+            row.sort(key=lambda c: c[1])
+            n_row = len(row)
+            start_i = 0
+            while start_i < n_row:
+                best_end: int | None = None
+                total_len = len(row[start_i][7])
+                for end_j in range(start_i + 1, min(n_row, start_i + 6)):
+                    prev_c = row[end_j - 1]
+                    curr_c = row[end_j]
+                    gap = curr_c[1] - prev_c[3]
+                    max_gap = max(prev_c[6], curr_c[6]) * 3.5
+                    if gap < -max(prev_c[6], curr_c[6]) * 0.5 or gap > max_gap:
+                        break
+                    total_len += len(curr_c[7])
+                    if 13 <= total_len <= 19:
+                        best_end = end_j
+                    elif total_len > 19:
+                        break
+                if best_end is not None:
+                    group = row[start_i : best_end + 1]
+                    gx1 = min(c[1] for c in group)
+                    gy1 = min(c[2] for c in group)
+                    gx2 = max(c[3] for c in group)
+                    gy2 = max(c[4] for c in group)
+                    gh = max(1.0, gy2 - gy1)
+                    pad_x = max(6, int(round(gh * 0.28)))
+                    pad_y = max(3, int(round(gh * 0.12)))
+                    boxes.append(
+                        (
+                            int(round(gx1)) - pad_x,
+                            int(round(gy1)) - pad_y,
+                            int(round(gx2)) + pad_x,
+                            int(round(gy2)) + pad_y,
+                        )
+                    )
+                    for c in group:
+                        pan_consumed_indices.add(c[0])
+                    start_i = best_end + 1
+                else:
+                    start_i += 1
+
     # Thu thập hộp tọa độ của các nhãn tiêu đề 'Mã SV' / 'MSSV' đứng độc lập (VD: trên thẻ PTIT 'Mã SV' ở dòng trên,
     # mã 'B18DCKT128' nằm ngay bên dưới -> giúp bắt chuẩn 100% kể cả khi vỏ nhựa bóng làm OCR đọc nhòe số thành chữ 'BIBDCKTIEN')
     mssv_header_boxes: list[tuple[float, float, float, float]] = []
@@ -169,15 +357,22 @@ def classify_sensitive_ocr_boxes(
             ys_h = [float(pt[1]) for pt in ln.bbox]
             mssv_header_boxes.append((min(xs_h), min(ys_h), max(xs_h), max(ys_h)))
 
-    for ln in ocr_lines:
+    for idx_ln, ln in enumerate(ocr_lines):
+        if idx_ln in pan_consumed_indices:
+            continue
         text = (ln.text or "").strip()
         if not text or not ln.bbox or len(ln.bbox) < 4:
             continue
 
         norm = normalize_vn_text(text)
 
-        # Quy tắc 1: Dòng mã máy đọc mặt sau MRZ ('<<<' hoặc bắt đầu bằng 'IDVNM')
-        if "<<<" in text or re.search(r"<{2,}", text) or norm.startswith("idvnm"):
+        # Quy tắc 1: Dòng mã máy đọc mặt sau MRZ ('<<<', bắt đầu bằng 'IDVNM', hoặc đã sanitize '[MRZ REDACTED]')
+        if (
+            "[MRZ REDACTED]" in text
+            or "<<<" in text
+            or re.search(r"<{2,}", text)
+            or norm.startswith("idvnm")
+        ):
             boxes.append(_slice_box_for_token_span(ln.bbox, text, 0, keep_label_prefix=False))
             continue
 
@@ -206,7 +401,7 @@ def classify_sensitive_ocr_boxes(
             )
             continue
 
-        if card_type == "bank_card" and re.fullmatch(r"\d{3}", text):
+        if card_type == "bank_card" and re.fullmatch(r"(?:\d{3,4}|\*{3,4})", text):
             boxes.append(_slice_box_for_token_span(ln.bbox, text, 0, keep_label_prefix=False))
             continue
 
@@ -271,12 +466,15 @@ def classify_sensitive_ocr_boxes(
 
             sub_text = text[search_start_offset:]
             matched_mssv_start: int | None = None
-            for tok_match in re.finditer(r"\b([A-Za-z0-9]{6,14})\b", sub_text):
+            for tok_match in re.finditer(r"\b([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)\b", sub_text):
                 tok = tok_match.group(1)
-                repaired_tok = _repair_alnum_student_code(tok)
+                tok_compact = tok.replace("-", "")
+                if not (6 <= len(tok_compact) <= 14):
+                    continue
+                repaired_tok = _repair_alnum_student_code(tok_compact)
                 if (
                     repaired_known_mssv and repaired_tok == repaired_known_mssv
-                ) or _is_valid_student_code_token(tok):
+                ) or _is_valid_student_code_token(tok_compact):
                     matched_mssv_start = search_start_offset + tok_match.start(1)
                     break
 
@@ -320,6 +518,53 @@ def _deduplicate_boxes(boxes: list[tuple[int, int, int, int]]) -> list[tuple[int
     return merged
 
 
+def _candidate_overlaps_keep_text(
+    cand_box: tuple[int, int, int, int],
+    keep_text_boxes: list[tuple[int, int, int, int]] | None,
+    *,
+    single_threshold: float = 0.25,
+    union_threshold: float = 0.18,
+) -> bool:
+    """
+    Kiểm tra một vùng ứng viên (QR / Barcode) có đè lên văn bản thông thường cần giữ nguyên hay không:
+    1. Bất kỳ dòng chữ nào giao nhau >= `single_threshold` (theo `min_area`).
+    2. Tổng diện tích giao hội (union) của TẤT CẢ dòng chữ bên trong `cand_box` >= `union_threshold`
+       diện tích `cand_box` (chặn trường hợp thẻ dọc xoay 90° có nhiều cột chữ cắt vuông góc qua
+       vùng ứng viên, mỗi cột chỉ chiếm ~10-15% nhưng cộng dồn che kín > 60% hộp!).
+    """
+    if not keep_text_boxes:
+        return False
+    if any(_boxes_overlap_ratio(cand_box, tb) >= single_threshold for tb in keep_text_boxes):
+        return True
+
+    cx1, cy1, cx2, cy2 = cand_box
+    cw = cx2 - cx1
+    ch = cy2 - cy1
+    if cw <= 0 or ch <= 0:
+        return False
+
+    grid_size = 32
+    grid = np.zeros((grid_size, grid_size), dtype=bool)
+    has_any = False
+    for tx1, ty1, tx2, ty2 in keep_text_boxes:
+        ix1 = max(cx1, tx1)
+        iy1 = max(cy1, ty1)
+        ix2 = min(cx2, tx2)
+        iy2 = min(cy2, ty2)
+        if ix2 <= ix1 or iy2 <= iy1:
+            continue
+        has_any = True
+        gx1 = max(0, min(grid_size - 1, int(((ix1 - cx1) / float(cw)) * grid_size)))
+        gy1 = max(0, min(grid_size - 1, int(((iy1 - cy1) / float(ch)) * grid_size)))
+        gx2 = max(gx1 + 1, min(grid_size, int(np.ceil(((ix2 - cx1) / float(cw)) * grid_size))))
+        gy2 = max(gy1 + 1, min(grid_size, int(np.ceil(((iy2 - cy1) / float(ch)) * grid_size))))
+        grid[gy1:gy2, gx1:gx2] = True
+
+    if not has_any:
+        return False
+    return float(grid.mean()) >= union_threshold
+
+
 def _detect_qr_boxes(
     gray: np.ndarray,
     card_type: str,
@@ -330,9 +575,7 @@ def _detect_qr_boxes(
     detector = cv2.QRCodeDetector()
 
     def _overlaps_keep_text(cand: tuple[int, int, int, int]) -> bool:
-        if not keep_text_boxes:
-            return False
-        return any(_boxes_overlap_ratio(cand, tb) >= 0.25 for tb in keep_text_boxes)
+        return _candidate_overlaps_keep_text(cand, keep_text_boxes, single_threshold=0.25)
 
     def _collect_decoded_quad(
         quad: np.ndarray,
@@ -659,9 +902,7 @@ def _detect_1d_barcode_boxes(
             min(w, bx + bw + pad_x),
             min(h, by + bh + pad_y),
         )
-        if keep_text_boxes and any(
-            _boxes_overlap_ratio(cand_box, tb) >= 0.30 for tb in keep_text_boxes
-        ):
+        if _candidate_overlaps_keep_text(cand_box, keep_text_boxes, single_threshold=0.30):
             continue
 
         barcode_boxes.append(cand_box)
@@ -789,17 +1030,10 @@ def redact_card_on_full_image(
     if not original_bytes or not card_items:
         return None, 0
 
-    has_any_explicit_bbox = any(item.get("bbox") for item in card_items)
     with Image.open(io.BytesIO(original_bytes)) as raw_pil:
-        orig_exif = raw_pil.info.get("exif")
-        if has_any_explicit_bbox:
-            # Khi có bbox từ DINO-X, `crop_image_bbox` cắt trực tiếp trên ma trận pixel chưa transpose EXIF
-            base_pil = raw_pil.convert("RGB")
-            preserve_exif = orig_exif
-        else:
-            # Khi full-frame fallback (bbox=None), `preprocess_card_image` đã gọi exif_transpose
-            base_pil = ImageOps.exif_transpose(raw_pil).convert("RGB")
-            preserve_exif = None
+        # Luôn xoay ảnh theo EXIF Orientation trước khi tính bbox & cắt vùng thẻ để đồng bộ
+        # với `crop_image_bbox` và Grounding DINO, đồng thời KHÔNG giữ lại EXIF/GPS/thumbnail.
+        base_pil = ImageOps.exif_transpose(raw_pil).convert("RGB")
         full_bgr = cv2.cvtColor(np.array(base_pil), cv2.COLOR_RGB2BGR)
 
     img_h, img_w = full_bgr.shape[:2]
@@ -869,8 +1103,6 @@ def redact_card_on_full_image(
 
     out_pil = Image.fromarray(cv2.cvtColor(full_bgr, cv2.COLOR_BGR2RGB))
     out_buf = io.BytesIO()
-    save_kwargs: dict[str, Any] = {"format": "JPEG", "quality": jpeg_quality}
-    if preserve_exif:
-        save_kwargs["exif"] = preserve_exif
-    out_pil.save(out_buf, **save_kwargs)
+    # Tuyệt đối không copy EXIF vào ảnh công khai (chống lộ GPS và EXIF IFD1 thumbnail chưa che)
+    out_pil.save(out_buf, format="JPEG", quality=jpeg_quality)
     return out_buf.getvalue(), total_redacted

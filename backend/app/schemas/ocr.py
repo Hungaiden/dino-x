@@ -1,7 +1,13 @@
 from datetime import datetime
 from typing import Any
 
-from pydantic import UUID4, BaseModel, ConfigDict
+from pydantic import UUID4, BaseModel, ConfigDict, model_validator
+
+from app.ai.ocr.card_parser import (
+    sanitize_auto_description,
+    sanitize_extracted_metadata,
+    sanitize_raw_ocr_text,
+)
 
 
 class CardOCRExtractResponse(BaseModel):
@@ -17,6 +23,25 @@ class CardOCRExtractResponse(BaseModel):
     ocr_confidence: float = 0.0
     auto_description: str = ""
     extracted_metadata: dict[str, Any] | None = None
+    is_quality_valid: bool = True
+    quality_reason_code: str | None = None
+    quality_message: str | None = None
+
+    @model_validator(mode="after")
+    def _sanitize_public_pii(self) -> "CardOCRExtractResponse":
+        if self.card_type == "bank_card":
+            self.birth_or_expiry = None
+        if self.raw_ocr_text:
+            self.raw_ocr_text = sanitize_raw_ocr_text(self.raw_ocr_text, self.card_type)
+        if self.auto_description:
+            self.auto_description = (
+                sanitize_auto_description(self.auto_description, self.card_type) or ""
+            )
+        if self.extracted_metadata is not None:
+            self.extracted_metadata = sanitize_extracted_metadata(
+                self.extracted_metadata, self.card_type
+            )
+        return self
 
 
 class CardOCRRecordResponse(BaseModel):
@@ -37,6 +62,18 @@ class CardOCRRecordResponse(BaseModel):
     ocr_confidence: float = 0.0
     extracted_metadata: dict[str, Any] | None = None
     created_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def _sanitize_public_pii(self) -> "CardOCRRecordResponse":
+        if self.card_type == "bank_card":
+            self.birth_or_expiry = None
+        if self.raw_ocr_text:
+            self.raw_ocr_text = sanitize_raw_ocr_text(self.raw_ocr_text, self.card_type)
+        if self.extracted_metadata is not None:
+            self.extracted_metadata = sanitize_extracted_metadata(
+                self.extracted_metadata, self.card_type
+            )
+        return self
 
 
 class PostCardOCRListResponse(BaseModel):

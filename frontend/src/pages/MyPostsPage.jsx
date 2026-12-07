@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   Bell,
+  CheckCheck,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   Edit3,
   FolderHeart,
@@ -12,6 +15,7 @@ import {
   Lock,
   Mail,
   Phone,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -20,83 +24,284 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  NOTIFICATIONS_UPDATED_EVENT,
   changePassword,
   confirmMatch,
   deletePost,
+  extractApiErrorMessage,
   getMyMatches,
+  getUnreadNotificationsCount,
   listMyPosts,
+  listNotifications,
+  markAllNotificationsRead,
+  markNotificationRead,
   rejectMatch,
   resolveMatch,
   updatePost,
   updatePostStatus,
 } from '../api/client';
-import { useAuth } from '../context/AuthContext';
+import Modal from '../components/Modal';
+import SafeImage from '../components/SafeImage';
+import { useAuth } from '../context/useAuth';
+import { copyTextToClipboard } from '../utils/clipboard';
 import {
   POST_STATUS_LABELS,
   formatPercent,
   formatRelativeTime,
   formatShortCode,
 } from '../utils/formatters';
+import { getNotificationMeta } from '../utils/notifications';
+
+const VALID_SECTIONS = new Set(['posts', 'matches', 'notifications', 'profile']);
+const POSTS_PAGE_SIZE = 20;
+const NOTIFS_PAGE_SIZE = 20;
 
 const MyPostsPage = () => {
-  const { user, isAuthenticated, loading: authLoading, updateProfile } = useAuth();
+  const { user, isAuthenticated, loading: authLoading, updateProfile, logout } = useAuth();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  const [activeSection, setActiveSection] = useState('posts'); // 'posts' | 'matches' | 'profile'
+  const tabParam = searchParams.get('tab');
+  const targetMatchId = searchParams.get('match') || '';
+  const activeSection = VALID_SECTIONS.has(tabParam) ? tabParam : 'posts';
+  const setActiveSection = useCallback(
+    (nextTab) => {
+      const safeTab = VALID_SECTIONS.has(nextTab) ? nextTab : 'posts';
+      setSearchParams({ tab: safeTab }, { replace: true });
+    },
+    [setSearchParams]
+  );
+
   const [myPosts, setMyPosts] = useState([]);
+  const [postsTotal, setPostsTotal] = useState(0);
+  const [postsPage, setPostsPage] = useState(0);
   const [myMatches, setMyMatches] = useState([]);
-  const [claimRoleTab, setClaimRoleTab] = useState('found'); // 'found' (người mất xin nhận) | 'lost' (đồ tôi đã gửi xác minh)
-  const [matchStatusFilter, setMatchStatusFilter] = useState('all');
-  const [loading, setLoading] = useState(true);
+  const [claimRoleChoice, setClaimRoleChoice] = useState({ matchId: '', tab: 'found' });
+  const [matchFilterChoice, setMatchFilterChoice] = useState({ matchId: '', filter: 'all' });
+  const matchStatusFilter =
+    matchFilterChoice.matchId === targetMatchId ? matchFilterChoice.filter : 'all';
+  const setMatchStatusFilter = (nextFilter) =>
+    setMatchFilterChoice({ matchId: targetMatchId, filter: nextFilter });
+  const [loadedKey, setLoadedKey] = useState('');
+  const [reloadTick, setReloadTick] = useState(0);
+  const [loadError, setLoadError] = useState('');
   const [notice, setNotice] = useState('');
+  const [copiedKey, setCopiedKey] = useState(null);
+
+  // Notifications state
+  const [notifications, setNotifications] = useState([]);
+  const [notifTotal, setNotifTotal] = useState(0);
+  const [notifUnreadCount, setNotifUnreadCount] = useState(0);
+  const [notifFilter, setNotifFilter] = useState('all'); // 'all' | 'unread'
+  const [notifPage, setNotifPage] = useState(0);
+  const [notifLoadedKey, setNotifLoadedKey] = useState('');
+  const [notifReloadTick, setNotifReloadTick] = useState(0);
+  const [notifBusyAll, setNotifBusyAll] = useState(false);
 
   // Edit post modal
   const [editingPost, setEditingPost] = useState(null);
   const [editTitle, setEditTitle] = useState('');
   const [editDesc, setEditDesc] = useState('');
   const [editLocation, setEditLocation] = useState('');
+  const [editModalError, setEditModalError] = useState('');
 
-  // Profile & password forms
-  const [profileName, setProfileName] = useState('');
-  const [profilePhone, setProfilePhone] = useState('');
+  // Profile & password forms (derive defaults from user without sync setState in effect)
+  const [profileDraft, setProfileDraft] = useState({ userId: null, name: null, phone: null });
+  const profileName =
+    profileDraft.userId === user?.id && profileDraft.name !== null
+      ? profileDraft.name
+      : user?.full_name || '';
+  const profilePhone =
+    profileDraft.userId === user?.id && profileDraft.phone !== null
+      ? profileDraft.phone
+      : user?.phone || '';
   const [currPw, setCurrPw] = useState('');
   const [newPw, setNewPw] = useState('');
   const [busy, setBusy] = useState(false);
+  const [actionBusyId, setActionBusyId] = useState(null);
 
   // Confirm match modal with verification_note
   const [confirmingMatch, setConfirmingMatch] = useState(null);
   const [verifyNote, setVerifyNote] = useState('');
+  const [confirmModalError, setConfirmModalError] = useState('');
+
+  const requestKey = isAuthenticated
+    ? `${user?.id || ''}|${postsPage}|${targetMatchId}|${reloadTick}`
+    : '';
 
   useEffect(() => {
-    if (user) {
-      setProfileName(user.full_name || '');
-      setProfilePhone(user.phone || '');
-    }
-  }, [user]);
+    if (!isAuthenticated) return undefined;
+    let cancelled = false;
 
-  const loadWorkspace = useCallback(async () => {
-    if (!isAuthenticated) return;
-    setLoading(true);
+    Promise.all([
+      listMyPosts({ skip: postsPage * POSTS_PAGE_SIZE, limit: POSTS_PAGE_SIZE }),
+      getMyMatches({ limit: 100 }),
+    ])
+      .then(([postsRes, matchesRes]) => {
+        if (cancelled) return;
+        const postItems = postsRes.items || [];
+        const totalPosts = Number(postsRes.total ?? postItems.length);
+        if (postsPage > 0 && postItems.length === 0 && totalPosts > 0) {
+          setPostsPage(Math.max(0, Math.ceil(totalPosts / POSTS_PAGE_SIZE) - 1));
+          return;
+        }
+        setMyPosts(postItems);
+        setPostsTotal(totalPosts);
+        setMyMatches(matchesRes.items || []);
+        setLoadError('');
+        setLoadedKey(requestKey);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setLoadError(
+          extractApiErrorMessage(err, 'Không thể tải dữ liệu tài khoản. Vui lòng thử lại.')
+        );
+        setLoadedKey(requestKey);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated, postsPage, requestKey]);
+
+  const loading = Boolean(isAuthenticated) && loadedKey !== requestKey;
+  const loadWorkspace = () => setReloadTick((t) => t + 1);
+
+  const notifRequestKey =
+    isAuthenticated && activeSection === 'notifications'
+      ? `${user?.id || ''}|${notifFilter}|${notifPage}|${notifReloadTick}`
+      : '';
+
+  // Tải số thông báo chưa đọc cho badge sidebar & đồng bộ với Navbar bell
+  useEffect(() => {
+    if (!isAuthenticated) return undefined;
+    let cancelled = false;
+    const syncUnread = () => {
+      getUnreadNotificationsCount()
+        .then((res) => {
+          if (!cancelled) {
+            setNotifUnreadCount(Number(res?.unread_count || 0));
+          }
+        })
+        .catch(() => {});
+    };
+    syncUnread();
+    const handleSynced = () => {
+      syncUnread();
+      setNotifReloadTick((t) => t + 1);
+    };
+    window.addEventListener(NOTIFICATIONS_UPDATED_EVENT, handleSynced);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(NOTIFICATIONS_UPDATED_EVENT, handleSynced);
+    };
+  }, [isAuthenticated, user?.id]);
+
+  // Tải danh sách thông báo khi đang mở tab Thông báo
+  useEffect(() => {
+    if (!notifRequestKey) return undefined;
+    let cancelled = false;
+
+    listNotifications({
+      unread_only: notifFilter === 'unread',
+      skip: notifPage * NOTIFS_PAGE_SIZE,
+      limit: NOTIFS_PAGE_SIZE,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        const notifItems = res?.items || [];
+        const totalNotifs = Number(res?.total ?? notifItems.length);
+        if (notifPage > 0 && notifItems.length === 0 && totalNotifs > 0) {
+          setNotifPage(Math.max(0, Math.ceil(totalNotifs / NOTIFS_PAGE_SIZE) - 1));
+          return;
+        }
+        setNotifications(notifItems);
+        setNotifTotal(totalNotifs);
+        setNotifUnreadCount(Number(res?.unread_count || 0));
+        setNotifLoadedKey(notifRequestKey);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setNotifLoadedKey(notifRequestKey);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [notifRequestKey, notifFilter, notifPage]);
+
+  const notifLoading =
+    Boolean(isAuthenticated) &&
+    activeSection === 'notifications' &&
+    notifLoadedKey !== notifRequestKey;
+
+  // Cuộn mượt tới đúng thẻ yêu cầu khi điều hướng từ thông báo (?tab=matches&match=...)
+  useEffect(() => {
+    if (activeSection !== 'matches' || !targetMatchId || loading) return undefined;
+    const timer = window.setTimeout(() => {
+      const el = document.getElementById(`match-card-${targetMatchId}`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [activeSection, targetMatchId, loading, myMatches]);
+
+  const handleNotificationClick = async (item) => {
+    if (!item.is_read) {
+      setNotifications((prev) => prev.map((x) => (x.id === item.id ? { ...x, is_read: true } : x)));
+      setNotifUnreadCount((prev) => Math.max(0, prev - 1));
+      try {
+        await markNotificationRead(item.id);
+      } catch {
+        // ignore
+      }
+    }
+    if (item.link && item.link.startsWith('/')) {
+      navigate(item.link);
+    }
+  };
+
+  const handleMarkAllNotifsRead = async () => {
+    if (notifUnreadCount <= 0 || notifBusyAll) return;
+    setNotifBusyAll(true);
     try {
-      const [postsRes, matchesRes] = await Promise.all([
-        listMyPosts({ limit: 50 }),
-        getMyMatches({ limit: 50 }),
-      ]);
-      setMyPosts(postsRes.items || []);
-      setMyMatches(matchesRes.items || []);
-    } catch {
-      setMyPosts([]);
-      setMyMatches([]);
+      await markAllNotificationsRead();
+      setNotifications((prev) => prev.map((x) => ({ ...x, is_read: true })));
+      setNotifUnreadCount(0);
+      if (notifFilter === 'unread') {
+        setNotifications([]);
+        setNotifTotal(0);
+      }
+      setNotice('Đã đánh dấu tất cả thông báo là đã đọc.');
+    } catch (err) {
+      setNotice(extractApiErrorMessage(err, 'Không thể cập nhật trạng thái thông báo.'));
     } finally {
-      setLoading(false);
+      setNotifBusyAll(false);
     }
-  }, [isAuthenticated]);
+  };
 
-  useEffect(() => {
-    if (isAuthenticated) loadWorkspace();
-  }, [isAuthenticated, loadWorkspace]);
+  const handleCopyPhone = async (matchId, phone) => {
+    const ok = await copyTextToClipboard(phone);
+    if (ok) {
+      setCopiedKey(matchId);
+      window.setTimeout(() => {
+        setCopiedKey((prev) => (prev === matchId ? null : prev));
+      }, 2000);
+    }
+  };
 
-  if (!authLoading && !isAuthenticated) {
+  if (authLoading) {
+    return (
+      <div className="py-24 flex flex-col items-center justify-center gap-3 text-[#64748b]">
+        <Loader2 size={28} className="animate-spin text-[#0f766e]" />
+        <span className="text-sm font-medium">Đang kiểm tra phiên đăng nhập...</span>
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
     return (
       <div className="max-w-lg mx-auto px-4 py-16 text-center">
         <div className="bg-white rounded-3xl border border-slate-200 p-8 shadow-sm space-y-4">
@@ -109,7 +314,11 @@ const MyPostsPage = () => {
           </p>
           <button
             type="button"
-            onClick={() => navigate('/login', { state: { from: '/my-posts' } })}
+            onClick={() =>
+              navigate('/login', {
+                state: { from: `/my-posts${activeSection !== 'posts' ? `?tab=${activeSection}` : ''}` },
+              })
+            }
             className="px-6 py-2.5 rounded-xl bg-[#0f766e] text-white text-sm font-bold cursor-pointer"
           >
             Đăng nhập ngay
@@ -123,6 +332,7 @@ const MyPostsPage = () => {
     e.preventDefault();
     if (!editingPost) return;
     setBusy(true);
+    setEditModalError('');
     try {
       await updatePost(editingPost.id, {
         title: editTitle.trim(),
@@ -130,38 +340,45 @@ const MyPostsPage = () => {
         location_name: editLocation.trim(),
       });
       setEditingPost(null);
+      setEditModalError('');
       setNotice('Đã cập nhật nội dung bài đăng.');
       await loadWorkspace();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Lỗi khi cập nhật bài đăng.');
+      setEditModalError(extractApiErrorMessage(err, 'Lỗi khi cập nhật bài đăng.'));
     } finally {
       setBusy(false);
     }
   };
 
   const handleChangePostStatus = async (postId, status) => {
+    setActionBusyId(postId);
     try {
       await updatePostStatus(postId, status);
       setNotice(`Đã đổi trạng thái bài đăng sang: ${POST_STATUS_LABELS[status]}`);
       await loadWorkspace();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể cập nhật trạng thái.');
+      setNotice(extractApiErrorMessage(err, 'Không thể cập nhật trạng thái.'));
+    } finally {
+      setActionBusyId(null);
     }
   };
 
   const handleDeletePost = async (postId) => {
     if (!window.confirm('Bạn chắc chắn muốn xóa bài đăng này và toàn bộ ảnh liên quan?')) return;
+    setActionBusyId(postId);
     try {
       await deletePost(postId);
       setNotice('Đã xóa bài đăng thành công.');
       await loadWorkspace();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể xóa bài đăng.');
+      setNotice(extractApiErrorMessage(err, 'Không thể xóa bài đăng.'));
+    } finally {
+      setActionBusyId(null);
     }
   };
 
   const handleDirectApproveClaim = async (matchId) => {
-    setBusy(true);
+    setActionBusyId(matchId);
     try {
       const res = await confirmMatch(matchId, null);
       setNotice(
@@ -171,20 +388,22 @@ const MyPostsPage = () => {
       );
       await loadWorkspace();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể xác nhận yêu cầu nhận đồ.');
+      setNotice(extractApiErrorMessage(err, 'Không thể xác nhận yêu cầu nhận đồ.'));
     } finally {
-      setBusy(false);
+      setActionBusyId(null);
     }
   };
 
   const handleConfirmMatchSubmit = async (e) => {
     e.preventDefault();
     if (!confirmingMatch) return;
-    setBusy(true);
+    setActionBusyId(confirmingMatch.match_id);
+    setConfirmModalError('');
     try {
       const res = await confirmMatch(confirmingMatch.match_id, verifyNote.trim() || null);
       setConfirmingMatch(null);
       setVerifyNote('');
+      setConfirmModalError('');
       setNotice(
         res.contact_unlocked
           ? 'Cả hai bên đã đồng thuận! SĐT & Email liên hệ đã được mở khóa.'
@@ -192,29 +411,35 @@ const MyPostsPage = () => {
       );
       await loadWorkspace();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể xác nhận.');
+      setConfirmModalError(extractApiErrorMessage(err, 'Không thể xác nhận.'));
     } finally {
-      setBusy(false);
+      setActionBusyId(null);
     }
   };
 
   const handleRejectMatch = async (matchId) => {
+    setActionBusyId(matchId);
     try {
       await rejectMatch(matchId);
       setNotice('Đã từ chối gợi ý khớp này.');
       await loadWorkspace();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể từ chối.');
+      setNotice(extractApiErrorMessage(err, 'Không thể từ chối.'));
+    } finally {
+      setActionBusyId(null);
     }
   };
 
   const handleResolveMatch = async (matchId) => {
+    setActionBusyId(matchId);
     try {
       await resolveMatch(matchId);
       setNotice('Đã xác nhận bàn giao đồ xong! Cả 2 bài đăng đã chuyển sang Đã trao trả.');
       await loadWorkspace();
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể hoàn tất bàn giao.');
+      setNotice(extractApiErrorMessage(err, 'Không thể hoàn tất bàn giao.'));
+    } finally {
+      setActionBusyId(null);
     }
   };
 
@@ -222,10 +447,11 @@ const MyPostsPage = () => {
     e.preventDefault();
     setBusy(true);
     try {
-      await updateProfile({ full_name: profileName.trim(), phone: profilePhone.trim() || null });
+      await updateProfile({ full_name: profileName.trim(), phone: profilePhone.trim() });
+      setProfileDraft({ userId: null, name: null, phone: null });
       setNotice('Đã cập nhật hồ sơ cá nhân.');
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Không thể cập nhật hồ sơ.');
+      setNotice(extractApiErrorMessage(err, 'Không thể cập nhật hồ sơ.'));
     } finally {
       setBusy(false);
     }
@@ -238,9 +464,17 @@ const MyPostsPage = () => {
       await changePassword({ current_password: currPw, new_password: newPw });
       setCurrPw('');
       setNewPw('');
-      setNotice('Đổi mật khẩu thành công.');
+      logout();
+      navigate('/login', {
+        replace: true,
+        state: {
+          from: '/my-posts?tab=profile',
+          notice:
+            'Đổi mật khẩu thành công. Các phiên đăng nhập cũ đã hết hiệu lực — vui lòng đăng nhập lại bằng mật khẩu mới.',
+        },
+      });
     } catch (err) {
-      setNotice(err?.response?.data?.detail || 'Mật khẩu hiện tại không đúng.');
+      setNotice(extractApiErrorMessage(err, 'Mật khẩu hiện tại không đúng.'));
     } finally {
       setBusy(false);
     }
@@ -252,9 +486,25 @@ const MyPostsPage = () => {
         (m.status === 'confirmed' &&
           (m.my_post_status === 'resolved' || m.counterpart_post?.status === 'resolved'))
     );
+  const handoverResolvedPostIds = new Set(
+    myMatches.filter((m) => isMatchResolved(m)).map((m) => String(m.my_post_id))
+  );
 
   const incomingClaims = myMatches.filter((m) => m.my_post_type === 'found');
   const sentClaims = myMatches.filter((m) => m.my_post_type === 'lost');
+  const targetInSent = Boolean(targetMatchId && sentClaims.some((m) => m.match_id === targetMatchId));
+  const targetInIncoming = Boolean(
+    targetMatchId && incomingClaims.some((m) => m.match_id === targetMatchId)
+  );
+  const claimRoleTab =
+    claimRoleChoice.matchId === targetMatchId
+      ? claimRoleChoice.tab
+      : targetInSent
+        ? 'lost'
+        : targetInIncoming
+          ? 'found'
+          : claimRoleChoice.tab;
+  const setClaimRoleTab = (nextTab) => setClaimRoleChoice({ matchId: targetMatchId, tab: nextTab });
   const roleMatches = claimRoleTab === 'found' ? incomingClaims : sentClaims;
   const filteredMatches = roleMatches.filter((m) => {
     if (matchStatusFilter === 'all') return true;
@@ -302,7 +552,7 @@ const MyPostsPage = () => {
                   <FolderHeart size={16} /> Tin đã đăng của tôi
                 </span>
                 <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-[11px]">
-                  {myPosts.length}
+                  {postsTotal}
                 </span>
               </button>
 
@@ -319,13 +569,38 @@ const MyPostsPage = () => {
                   <Handshake size={16} /> Yêu cầu nhận / trả
                 </span>
                 <span
+                  title="Số yêu cầu đến đang chờ bạn duyệt"
                   className={`px-2 py-0.5 rounded-full text-[11px] ${
                     pendingIncomingCount > 0
                       ? 'bg-amber-500 text-white font-extrabold'
-                      : 'bg-white border border-slate-200'
+                      : 'bg-white border border-slate-200 text-[#64748b]'
                   }`}
                 >
-                  {myMatches.length}
+                  {pendingIncomingCount}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveSection('notifications')}
+                className={`w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl text-sm font-bold cursor-pointer ${
+                  activeSection === 'notifications'
+                    ? 'bg-[#f0fdfa] text-[#0f766e]'
+                    : 'text-[#475569] hover:bg-slate-50'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Bell size={16} /> Thông báo
+                </span>
+                <span
+                  title="Số thông báo chưa đọc"
+                  className={`px-2 py-0.5 rounded-full text-[11px] ${
+                    notifUnreadCount > 0
+                      ? 'bg-[#dc2626] text-white font-extrabold'
+                      : 'bg-white border border-slate-200 text-[#64748b]'
+                  }`}
+                >
+                  {notifUnreadCount > 99 ? '99+' : notifUnreadCount}
                 </span>
               </button>
 
@@ -362,6 +637,21 @@ const MyPostsPage = () => {
               <span>{notice}</span>
               <button type="button" onClick={() => setNotice('')} className="cursor-pointer">
                 <X size={16} />
+              </button>
+            </div>
+          )}
+
+          {loadError && (
+            <div className="px-4 py-3.5 rounded-2xl bg-red-50 border border-red-200 text-sm text-[#dc2626] flex flex-wrap items-center justify-between gap-3">
+              <span className="font-semibold inline-flex items-center gap-2">
+                <AlertTriangle size={16} /> {loadError}
+              </span>
+              <button
+                type="button"
+                onClick={loadWorkspace}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-red-200 text-xs font-bold text-[#dc2626] hover:bg-red-100 cursor-pointer"
+              >
+                <RefreshCw size={13} /> Thử lại
               </button>
             </div>
           )}
@@ -537,10 +827,16 @@ const MyPostsPage = () => {
                     const isConfirmed = m.status === 'confirmed';
                     const isHandoverResolved = isMatchResolved(m);
                     const isRejected = m.status === 'rejected';
+                    const isHighlighted = Boolean(targetMatchId && m.match_id === targetMatchId);
                     return (
                       <div
                         key={m.match_id}
-                        className={`rounded-3xl border p-5 space-y-4 ${
+                        id={`match-card-${m.match_id}`}
+                        className={`rounded-3xl border p-5 space-y-4 transition-shadow ${
+                          isHighlighted
+                            ? 'ring-2 ring-[#0f766e] shadow-md'
+                            : ''
+                        } ${
                           isHandoverResolved
                             ? 'bg-emerald-50/40 border-emerald-200'
                             : 'bg-white border-slate-200'
@@ -549,11 +845,15 @@ const MyPostsPage = () => {
                         <div className="flex flex-wrap items-start justify-between gap-3">
                           <div className="flex items-start gap-3.5">
                             {cp.primary_image_url && (
-                              <img
-                                src={cp.primary_image_url}
-                                alt={cp.title}
-                                className="w-16 h-16 rounded-2xl object-cover border border-slate-200 shrink-0"
-                              />
+                              <div className="w-16 h-16 rounded-2xl overflow-hidden border border-slate-200 shrink-0">
+                                <SafeImage
+                                  src={cp.primary_image_url}
+                                  alt={cp.title}
+                                  className="w-full h-full object-cover"
+                                  fallbackText=""
+                                  iconSize={14}
+                                />
+                              </div>
                             )}
                             <div>
                               <div className="flex flex-wrap items-center gap-2 mb-1">
@@ -637,12 +937,16 @@ const MyPostsPage = () => {
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    navigator.clipboard?.writeText(m.counterpart_contact.phone)
+                                    handleCopyPhone(m.match_id, m.counterpart_contact.phone)
                                   }
                                   className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-white border border-emerald-300 text-xs font-extrabold text-emerald-900 cursor-pointer"
                                 >
                                   <Phone size={13} /> {m.counterpart_contact.phone}
-                                  <Copy size={12} />
+                                  {copiedKey === m.match_id ? (
+                                    <span className="text-emerald-700">✓ Đã sao chép</span>
+                                  ) : (
+                                    <Copy size={12} />
+                                  )}
                                 </button>
                               )}
                               {m.counterpart_contact.email && (
@@ -664,17 +968,26 @@ const MyPostsPage = () => {
                               Hai bên đã hoàn tất bàn giao đồ — cả hai bài đăng đã chuyển sang trạng
                               thái Đã trao trả.
                             </div>
+                          ) : m.my_post_status !== 'active' || cp.status !== 'active' ? (
+                            <div className="pt-2 border-t border-slate-100 flex items-center gap-2 text-xs font-semibold text-[#64748b]">
+                              <Lock size={14} className="shrink-0" />
+                              Một trong hai bài đăng không còn hoạt động nên không thể tiếp tục xác
+                              nhận hoặc bàn giao.
+                            </div>
                           ) : (
                             <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-100">
                               {!isConfirmed && !m.my_confirmed && (
                                 <button
                                   type="button"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    isMyFoundPost
-                                      ? handleDirectApproveClaim(m.match_id)
-                                      : setConfirmingMatch(m)
-                                  }
+                                  disabled={actionBusyId === m.match_id}
+                                  onClick={() => {
+                                    if (isMyFoundPost) {
+                                      handleDirectApproveClaim(m.match_id);
+                                    } else {
+                                      setConfirmModalError('');
+                                      setConfirmingMatch(m);
+                                    }
+                                  }}
                                   className="px-4 py-2 rounded-xl bg-[#0f766e] hover:bg-[#005c55] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                                 >
                                   <CheckCircle2 size={14} />{' '}
@@ -686,7 +999,7 @@ const MyPostsPage = () => {
                               {isConfirmed && (
                                 <button
                                   type="button"
-                                  disabled={busy}
+                                  disabled={actionBusyId === m.match_id}
                                   onClick={() => handleResolveMatch(m.match_id)}
                                   className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                                 >
@@ -695,7 +1008,7 @@ const MyPostsPage = () => {
                               )}
                               <button
                                 type="button"
-                                disabled={busy}
+                                disabled={actionBusyId === m.match_id}
                                 onClick={() => {
                                   if (
                                     isConfirmed &&
@@ -707,7 +1020,7 @@ const MyPostsPage = () => {
                                   }
                                   handleRejectMatch(m.match_id);
                                 }}
-                                className="px-4 py-2 rounded-xl border border-slate-200 hover:border-red-300 hover:text-[#dc2626] text-xs font-bold text-[#475569] inline-flex items-center gap-1 cursor-pointer"
+                                className="px-4 py-2 rounded-xl border border-slate-200 hover:border-red-300 hover:text-[#dc2626] disabled:opacity-60 text-xs font-bold text-[#475569] inline-flex items-center gap-1 cursor-pointer"
                               >
                                 <XCircle size={14} />{' '}
                                 {isConfirmed ? 'Hủy khớp (không đúng đồ)' : 'Từ chối'}
@@ -720,11 +1033,163 @@ const MyPostsPage = () => {
                 </div>
               )}
             </div>
+          ) : activeSection === 'notifications' ? (
+            <div className="space-y-4">
+              <div className="bg-white rounded-3xl border border-slate-200 p-5 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h1 className="text-xl font-extrabold text-[#0d1c2e]">
+                    Thông báo ({notifTotal})
+                  </h1>
+                  <p className="text-xs text-[#64748b] mt-0.5">
+                    Cập nhật gợi ý khớp AI mới, yêu cầu đối soát, đồng ý/từ chối và kiểm duyệt bài
+                    đăng.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex rounded-xl bg-slate-100 p-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNotifFilter('all');
+                        setNotifPage(0);
+                      }}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                        notifFilter === 'all'
+                          ? 'bg-white text-[#0d1c2e] shadow-xs'
+                          : 'text-[#64748b] hover:text-[#0d1c2e]'
+                      }`}
+                    >
+                      Tất cả
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNotifFilter('unread');
+                        setNotifPage(0);
+                      }}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                        notifFilter === 'unread'
+                          ? 'bg-white text-[#0f766e] shadow-xs'
+                          : 'text-[#64748b] hover:text-[#0d1c2e]'
+                      }`}
+                    >
+                      Chưa đọc ({notifUnreadCount})
+                    </button>
+                  </div>
+                  {notifUnreadCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleMarkAllNotifsRead}
+                      disabled={notifBusyAll}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#f0fdfa] border border-[#99f6e4] text-xs font-bold text-[#0f766e] hover:bg-[#ccfbf1] disabled:opacity-50 cursor-pointer"
+                    >
+                      <CheckCheck size={14} /> Đánh dấu tất cả đã đọc
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {notifLoading ? (
+                <div className="py-16 flex flex-col items-center justify-center gap-2 text-[#64748b]">
+                  <Loader2 size={24} className="animate-spin text-[#0f766e]" />
+                  <span className="text-xs font-medium">Đang tải thông báo...</span>
+                </div>
+              ) : notifications.length === 0 ? (
+                <div className="bg-white rounded-3xl border border-slate-200 p-12 text-center space-y-2">
+                  <Bell size={28} className="mx-auto text-slate-300" />
+                  <div className="text-sm font-bold text-[#334155]">
+                    {notifFilter === 'unread'
+                      ? 'Bạn đã đọc hết tất cả thông báo!'
+                      : 'Chưa có thông báo nào'}
+                  </div>
+                  <p className="text-xs text-[#64748b]">
+                    Mọi gợi ý AI mới, yêu cầu đối soát và phản hồi trao trả sẽ hiển thị tại đây.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {notifications.map((item) => {
+                    const { Icon, bg, label } = getNotificationMeta(item.type);
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => handleNotificationClick(item)}
+                        className={`w-full text-left rounded-2xl border p-4 flex items-start gap-3.5 transition-all cursor-pointer ${
+                          item.is_read
+                            ? 'bg-white border-slate-200 hover:border-slate-300'
+                            : 'bg-[#f0fdfa]/80 border-[#99f6e4] hover:bg-[#f0fdfa] shadow-xs'
+                        }`}
+                      >
+                        <div
+                          className={`w-10 h-10 rounded-xl shrink-0 flex items-center justify-center ${bg}`}
+                        >
+                          <Icon size={18} />
+                        </div>
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-[10px] font-bold text-[#475569]">
+                                {label}
+                              </span>
+                              <span
+                                className={`text-sm truncate ${
+                                  item.is_read
+                                    ? 'font-semibold text-[#334155]'
+                                    : 'font-extrabold text-[#0d1c2e]'
+                                }`}
+                              >
+                                {item.title}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="text-[11px] text-[#64748b]">
+                                {formatRelativeTime(item.created_at)}
+                              </span>
+                              {!item.is_read && (
+                                <span className="w-2.5 h-2.5 rounded-full bg-[#0f766e]" />
+                              )}
+                            </div>
+                          </div>
+                          <p className="text-xs text-[#475569] leading-relaxed">{item.message}</p>
+                        </div>
+                      </button>
+                    );
+                  })}
+
+                  {notifTotal > NOTIFS_PAGE_SIZE && (
+                    <div className="flex items-center justify-between pt-2">
+                      <span className="text-xs text-[#64748b]">
+                        Trang {notifPage + 1} / {Math.max(1, Math.ceil(notifTotal / NOTIFS_PAGE_SIZE))}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={notifPage === 0}
+                          onClick={() => setNotifPage((p) => Math.max(0, p - 1))}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-bold text-[#334155] disabled:opacity-40 cursor-pointer"
+                        >
+                          <ChevronLeft size={14} /> Trước
+                        </button>
+                        <button
+                          type="button"
+                          disabled={(notifPage + 1) * NOTIFS_PAGE_SIZE >= notifTotal}
+                          onClick={() => setNotifPage((p) => p + 1)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-bold text-[#334155] disabled:opacity-40 cursor-pointer"
+                        >
+                          Sau <ChevronRight size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           ) : activeSection === 'posts' ? (
             <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <h1 className="text-xl font-extrabold text-[#0d1c2e]">
-                  Tin đã đăng của tôi ({myPosts.length})
+                  Tin đã đăng của tôi ({postsTotal})
                 </h1>
                 <Link
                   to="/posts/new"
@@ -747,11 +1212,15 @@ const MyPostsPage = () => {
                     >
                       <div className="flex items-center gap-3.5 min-w-0">
                         {p.primary_image_url && (
-                          <img
-                            src={p.primary_image_url}
-                            alt={p.title}
-                            className="w-16 h-16 rounded-xl object-cover border border-slate-200 shrink-0"
-                          />
+                          <div className="w-16 h-16 rounded-xl overflow-hidden border border-slate-200 shrink-0">
+                            <SafeImage
+                              src={p.primary_image_url}
+                              alt={p.title}
+                              className="w-full h-full object-cover"
+                              fallbackText=""
+                              iconSize={14}
+                            />
+                          </div>
                         )}
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-2 mb-1">
@@ -803,47 +1272,91 @@ const MyPostsPage = () => {
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        {p.status === 'active' ? (
-                          <button
-                            type="button"
-                            onClick={() => handleChangePostStatus(p.id, 'resolved')}
-                            className="px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold cursor-pointer"
-                          >
-                            Đánh dấu đã trả
-                          </button>
+                        {p.status === 'closed' ? (
+                          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 text-slate-600 border border-slate-200 text-xs font-bold">
+                            <Lock size={12} /> Đã bị đóng / ẩn
+                          </span>
                         ) : (
-                          <button
-                            type="button"
-                            onClick={() => handleChangePostStatus(p.id, 'active')}
-                            className="px-3 py-1.5 rounded-xl bg-[#f0fdfa] text-[#0f766e] border border-[#99f6e4] text-xs font-bold cursor-pointer"
-                          >
-                            Mở lại tin
-                          </button>
+                          <>
+                            {p.status === 'active' ? (
+                              <button
+                                type="button"
+                                disabled={actionBusyId === p.id}
+                                onClick={() => handleChangePostStatus(p.id, 'resolved')}
+                                className="px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 disabled:opacity-50 text-xs font-bold cursor-pointer"
+                              >
+                                Đánh dấu đã trả
+                              </button>
+                            ) : p.has_confirmed_handover ||
+                              handoverResolvedPostIds.has(String(p.id)) ? (
+                              <span className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold">
+                                <CheckCircle2 size={12} /> Đã bàn giao xong
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={actionBusyId === p.id}
+                                onClick={() => handleChangePostStatus(p.id, 'active')}
+                                className="px-3 py-1.5 rounded-xl bg-[#f0fdfa] text-[#0f766e] border border-[#99f6e4] disabled:opacity-50 text-xs font-bold cursor-pointer"
+                              >
+                                Mở lại tin
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={actionBusyId === p.id}
+                              onClick={() => {
+                                setEditModalError('');
+                                setEditingPost(p);
+                                setEditTitle(p.title);
+                                setEditDesc(p.description || '');
+                                setEditLocation(p.location_name || '');
+                              }}
+                              className="p-2 rounded-xl border border-slate-200 text-[#475569] hover:text-[#0f766e] disabled:opacity-50 cursor-pointer"
+                              title="Chỉnh sửa"
+                            >
+                              <Edit3 size={15} />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={actionBusyId === p.id}
+                              onClick={() => handleDeletePost(p.id)}
+                              className="p-2 rounded-xl border border-slate-200 text-[#475569] hover:text-[#dc2626] disabled:opacity-50 cursor-pointer"
+                              title="Xóa bài"
+                            >
+                              <Trash2 size={15} />
+                            </button>
+                          </>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingPost(p);
-                            setEditTitle(p.title);
-                            setEditDesc(p.description || '');
-                            setEditLocation(p.location_name || '');
-                          }}
-                          className="p-2 rounded-xl border border-slate-200 text-[#475569] hover:text-[#0f766e] cursor-pointer"
-                          title="Chỉnh sửa"
-                        >
-                          <Edit3 size={15} />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeletePost(p.id)}
-                          className="p-2 rounded-xl border border-slate-200 text-[#475569] hover:text-[#dc2626] cursor-pointer"
-                          title="Xóa bài"
-                        >
-                          <Trash2 size={15} />
-                        </button>
                       </div>
                     </div>
                   ))}
+
+                  {postsTotal > POSTS_PAGE_SIZE && (
+                    <div className="flex items-center justify-between pt-2">
+                      <span className="text-xs text-[#64748b]">
+                        Trang {postsPage + 1} / {Math.max(1, Math.ceil(postsTotal / POSTS_PAGE_SIZE))}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={postsPage === 0 || loading}
+                          onClick={() => setPostsPage((prev) => Math.max(0, prev - 1))}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-bold text-[#3e4947] disabled:opacity-40 cursor-pointer"
+                        >
+                          <ChevronLeft size={14} /> Trước
+                        </button>
+                        <button
+                          type="button"
+                          disabled={(postsPage + 1) * POSTS_PAGE_SIZE >= postsTotal || loading}
+                          onClick={() => setPostsPage((prev) => prev + 1)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-bold text-[#3e4947] disabled:opacity-40 cursor-pointer"
+                        >
+                          Sau <ChevronRight size={14} />
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -860,8 +1373,16 @@ const MyPostsPage = () => {
                   <input
                     type="text"
                     required
+                    minLength={2}
+                    maxLength={120}
                     value={profileName}
-                    onChange={(e) => setProfileName(e.target.value)}
+                    onChange={(e) =>
+                      setProfileDraft({
+                        userId: user?.id ?? null,
+                        name: e.target.value,
+                        phone: profileDraft.userId === user?.id ? profileDraft.phone : null,
+                      })
+                    }
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
                   />
                 </div>
@@ -871,8 +1392,15 @@ const MyPostsPage = () => {
                   </label>
                   <input
                     type="tel"
+                    maxLength={30}
                     value={profilePhone}
-                    onChange={(e) => setProfilePhone(e.target.value)}
+                    onChange={(e) =>
+                      setProfileDraft({
+                        userId: user?.id ?? null,
+                        name: profileDraft.userId === user?.id ? profileDraft.name : null,
+                        phone: e.target.value,
+                      })
+                    }
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
                   />
                 </div>
@@ -911,6 +1439,7 @@ const MyPostsPage = () => {
                     type="password"
                     required
                     minLength={6}
+                    maxLength={128}
                     value={newPw}
                     onChange={(e) => setNewPw(e.target.value)}
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
@@ -930,115 +1459,121 @@ const MyPostsPage = () => {
       </div>
 
       {/* Edit Post Modal */}
-      {editingPost && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <form
-            onSubmit={handleSaveEditPost}
-            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-extrabold text-[#0d1c2e]">Chỉnh sửa bài đăng</h3>
-              <button type="button" onClick={() => setEditingPost(null)} className="cursor-pointer">
-                <X size={18} />
-              </button>
-            </div>
-            <div>
-              <label className="block text-xs font-bold mb-1">Tiêu đề</label>
-              <input
-                type="text"
-                required
-                value={editTitle}
-                onChange={(e) => setEditTitle(e.target.value)}
-                className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-bold mb-1">Địa điểm</label>
-              <input
-                type="text"
-                value={editLocation}
-                onChange={(e) => setEditLocation(e.target.value)}
-                className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-bold mb-1">Mô tả</label>
-              <textarea
-                rows={3}
-                value={editDesc}
-                onChange={(e) => setEditDesc(e.target.value)}
-                className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm"
-              />
-            </div>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setEditingPost(null)}
-                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={busy}
-                className="px-5 py-2 rounded-xl bg-[#0f766e] text-white text-xs font-bold cursor-pointer"
-              >
-                Lưu bài đăng
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* Confirm Match Note Modal */}
-      {confirmingMatch && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <form
-            onSubmit={handleConfirmMatchSubmit}
-            className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-extrabold text-[#0d1c2e]">
-                Xác nhận khớp 2 chiều
-              </h3>
-              <button
-                type="button"
-                onClick={() => setConfirmingMatch(null)}
-                className="cursor-pointer"
-              >
-                <X size={18} />
-              </button>
-            </div>
-            <p className="text-xs text-[#64748b]">
-              Nhập ghi chú hoặc đặc điểm bí mật để đối phương đối soát (có thể để trống nếu bạn đang
-              duyệt yêu cầu đã có mô tả).
-            </p>
+      <Modal
+        open={Boolean(editingPost)}
+        onClose={() => {
+          setEditingPost(null);
+          setEditModalError('');
+        }}
+        title="Chỉnh sửa bài đăng"
+      >
+        {editModalError && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-[#dc2626]">
+            {editModalError}
+          </div>
+        )}
+        <form onSubmit={handleSaveEditPost} className="space-y-4">
+          <div>
+            <label className="block text-xs font-bold mb-1">Tiêu đề</label>
+            <input
+              type="text"
+              required
+              minLength={3}
+              maxLength={255}
+              value={editTitle}
+              onChange={(e) => setEditTitle(e.target.value)}
+              className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-bold mb-1">Địa điểm</label>
+            <input
+              type="text"
+              value={editLocation}
+              onChange={(e) => setEditLocation(e.target.value)}
+              className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-bold mb-1">Mô tả</label>
             <textarea
               rows={3}
-              value={verifyNote}
-              onChange={(e) => setVerifyNote(e.target.value)}
-              placeholder="Đặc điểm bí mật đối soát..."
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
+              maxLength={1000}
+              value={editDesc}
+              onChange={(e) => setEditDesc(e.target.value)}
+              className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm"
             />
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setConfirmingMatch(null)}
-                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold"
-              >
-                Hủy
-              </button>
-              <button
-                type="submit"
-                disabled={busy}
-                className="px-5 py-2 rounded-xl bg-[#0f766e] text-white text-xs font-bold cursor-pointer"
-              >
-                Xác nhận khớp
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setEditingPost(null);
+                setEditModalError('');
+              }}
+              className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold cursor-pointer"
+            >
+              Hủy
+            </button>
+            <button
+              type="submit"
+              disabled={busy}
+              className="px-5 py-2 rounded-xl bg-[#0f766e] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+            >
+              Lưu bài đăng
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Confirm Match Note Modal */}
+      <Modal
+        open={Boolean(confirmingMatch)}
+        onClose={() => {
+          setConfirmingMatch(null);
+          setConfirmModalError('');
+        }}
+        title="Xác nhận khớp 2 chiều"
+      >
+        {confirmModalError && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-[#dc2626]">
+            {confirmModalError}
+          </div>
+        )}
+        <form onSubmit={handleConfirmMatchSubmit} className="space-y-4">
+          <p className="text-xs text-[#64748b]">
+            Nhập ghi chú hoặc đặc điểm bí mật để đối phương đối soát (có thể để trống nếu bạn đang
+            duyệt yêu cầu đã có mô tả).
+          </p>
+          <textarea
+            rows={3}
+            maxLength={1000}
+            value={verifyNote}
+            onChange={(e) => setVerifyNote(e.target.value)}
+            placeholder="Đặc điểm bí mật đối soát..."
+            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"
+          />
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmingMatch(null);
+                setConfirmModalError('');
+              }}
+              className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold cursor-pointer"
+            >
+              Hủy
+            </button>
+            <button
+              type="submit"
+              disabled={actionBusyId === confirmingMatch?.match_id}
+              className="px-5 py-2 rounded-xl bg-[#0f766e] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+            >
+              Xác nhận khớp
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 };

@@ -141,11 +141,44 @@ def test_parse_bank_card_enforces_pci_masking_and_extracts_bank_and_holder():
     assert info.card_number_masked == "9704 **** **** 5678"
     assert info.card_number_last4 == "5678"
     assert info.card_number_hash == hash_card_number("9704366812345678", "bank_card")
-    assert info.birth_or_expiry == "08/28"
-    # Tuyệt đối không lộ 16 số hay 8 số giữa trong raw_ocr_text
+    # Bảo mật PII: không trả hạn thẻ ngân hàng công khai & chỉ giữ 4 số cuối trong raw_ocr_text
+    assert info.birth_or_expiry is None
+    assert "08/28" not in info.raw_ocr_text
+    assert "08/28" not in info.auto_description
     assert "3668 1234" not in info.raw_ocr_text
     assert "9704366812345678" not in info.raw_ocr_text
-    assert "9704 **** **** 5678" in info.raw_ocr_text
+    assert "**** **** **** 5678" in info.raw_ocr_text
+
+
+def test_parse_student_card_bank_academy_alphanumeric_code_is_extracted():
+    # Mẫu mã SV Học viện Ngân hàng dạng [2 số][chữ][7 số] đứng độc lập như '27A4011836'
+    lines = [
+        OCRLine("HỌC VIỆN NGÂN HÀNG", 0.92),
+        OCRLine("THẺ SINH VIÊN", 0.94),
+        OCRLine("9704187324019109138", 0.91),
+        OCRLine("Nguyễn Minh Hiếu", 0.95),
+        OCRLine("ngày sinh:07/02/2006", 0.90),
+        OCRLine("27A4011836", 0.93),
+    ]
+    info = parse_card_ocr_lines(lines, post_title="Mất thẻ sinh viên")
+    assert info.card_type == "student_card"
+    assert info.card_number_masked == "27A4011836"
+    assert info.card_number_last4 == "1836"
+
+
+def test_parse_student_card_van_hien_3_digit_alphanumeric_mssv():
+    # Tái hiện bài 9827e23c (ĐH Văn Hiến - thẻ dọc): MSSV dạng [3 số][chữ][6 số] '151A140823'
+    lines = [
+        OCRLine("TRƯỜNG ĐẠI HỌC VĂN HIẾN", 0.90),
+        OCRLine("THẺ SINH VIÊN", 0.91),
+        OCRLine("LÊ THỊ THANH HIỀN", 0.89),
+        OCRLine("NGÀY SINH: 02/09/1997", 0.88),
+        OCRLine("MSSV: 151A140823", 0.92),
+    ]
+    info = parse_card_ocr_lines(lines, post_title="Tôi nhặt được thẻ sinh viên")
+    assert info.card_type == "student_card"
+    assert info.card_number_masked == "151A140823"
+    assert info.card_number_last4 == "0823"
 
 
 def test_extract_card_info_from_lost_post_text_without_card_image():

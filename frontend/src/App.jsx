@@ -1,5 +1,6 @@
 import React from 'react';
 import { BrowserRouter, Navigate, Outlet, Route, Routes } from 'react-router-dom';
+import ErrorBoundary from './components/ErrorBoundary';
 import Navbar from './components/Navbar';
 import { AuthProvider } from './context/AuthContext';
 import CreatePostPage from './pages/CreatePostPage';
@@ -28,33 +29,35 @@ const PublicLayout = () => (
 
 function App() {
   return (
-    <AuthProvider>
-      <BrowserRouter>
-        <Routes>
-          {/* Standalone Auth Pages */}
-          <Route path="/login" element={<LoginPage />} />
-          <Route path="/register" element={<RegisterPage />} />
+    <ErrorBoundary>
+      <AuthProvider>
+        <BrowserRouter>
+          <Routes>
+            {/* Standalone Auth Pages */}
+            <Route path="/login" element={<LoginPage />} />
+            <Route path="/register" element={<RegisterPage />} />
 
-          {/* Citizen Portal (7 User Screens) */}
-          <Route element={<PublicLayout />}>
-            <Route path="/" element={<FeedPage />} />
-            <Route path="/posts/new" element={<CreatePostPage />} />
-            <Route path="/posts/:postId" element={<PostDetailPage />} />
-            <Route path="/map" element={<MapRoutePage />} />
-            <Route path="/my-posts" element={<MyPostsPage />} />
-          </Route>
+            {/* Citizen Portal (7 User Screens) */}
+            <Route element={<PublicLayout />}>
+              <Route path="/" element={<FeedPage />} />
+              <Route path="/posts/new" element={<CreatePostPage />} />
+              <Route path="/posts/:postId" element={<PostDetailPage />} />
+              <Route path="/map" element={<MapRoutePage />} />
+              <Route path="/my-posts" element={<MyPostsPage />} />
+            </Route>
 
-          {/* Admin Portal (3 Admin Screens) */}
-          <Route path="/admin" element={<AdminLayout />}>
-            <Route index element={<AdminOverviewPage />} />
-            <Route path="posts" element={<AdminPostsReportsPage />} />
-            <Route path="users" element={<AdminUsersCategoriesPage />} />
-          </Route>
+            {/* Admin Portal (3 Admin Screens) */}
+            <Route path="/admin" element={<AdminLayout />}>
+              <Route index element={<AdminOverviewPage />} />
+              <Route path="posts" element={<AdminPostsReportsPage />} />
+              <Route path="users" element={<AdminUsersCategoriesPage />} />
+            </Route>
 
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-      </BrowserRouter>
-    </AuthProvider>
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </BrowserRouter>
+      </AuthProvider>
+    </ErrorBoundary>
   );
 }
 

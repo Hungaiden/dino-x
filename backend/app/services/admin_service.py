@@ -5,8 +5,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.ai.privacy.card_redactor import resolve_public_image_url
 from app.models.category import Category
 from app.models.enums import MatchStatusEnum, PostStatusEnum, PostTypeEnum
 from app.models.match_result import MatchResult
@@ -16,6 +18,21 @@ from app.models.post_report import PostReport
 from app.models.user import User
 from app.repositories.card_ocr_repo import card_ocr_repo
 from app.repositories.user_repo import user_repo
+from app.services.notification_service import notification_service
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _sanitize_csv_cell(value: Any) -> str:
+    """Chống CSV Formula Injection khi mở tệp CSV bằng Excel / Google Sheets."""
+    if value is None:
+        return ""
+    text = str(value)
+    if not text:
+        return ""
+    if text[0] in _CSV_FORMULA_PREFIXES or text.lstrip().startswith(_CSV_FORMULA_PREFIXES):
+        return f"'{text}"
+    return text
 
 
 class AdminService:
@@ -29,8 +46,24 @@ class AdminService:
         details: str | None = None,
     ) -> PostReport:
         post = db.query(Post).filter(Post.id == post_id).first()
-        if post is None:
+        if post is None or post.status == PostStatusEnum.closed:
             raise LookupError(f"Post {post_id} not found.")
+        if post.user_id is not None and post.user_id == reporter.id:
+            raise ValueError("Bạn không thể tự báo cáo bài đăng của chính mình.")
+
+        existing_pending = (
+            db.query(PostReport)
+            .filter(
+                PostReport.post_id == post.id,
+                PostReport.reporter_id == reporter.id,
+                PostReport.status == "pending",
+            )
+            .first()
+        )
+        if existing_pending is not None:
+            raise FileExistsError(
+                "Bạn đã gửi báo cáo cho bài đăng này và đang chờ quản trị viên duyệt."
+            )
 
         report = PostReport(
             post_id=post.id,
@@ -40,9 +73,66 @@ class AdminService:
             status="pending",
         )
         db.add(report)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError as err:
+            db.rollback()
+            raise FileExistsError(
+                "Bạn đã gửi báo cáo cho bài đăng này và đang chờ quản trị viên duyệt."
+            ) from err
         db.refresh(report)
         return report
+
+    def _cascade_close_post_moderation(
+        self,
+        db: Session,
+        post_ids: list[uuid.UUID],
+        *,
+        admin_user: User | None = None,
+        exclude_report_id: uuid.UUID | None = None,
+        reviewed_at: datetime | None = None,
+    ) -> None:
+        """
+        Khi Admin ẩn/đóng bài (`closed`):
+        1. Chuyển toàn bộ MatchResult đang `pending` liên quan sang `rejected` (reset cờ confirm).
+        2. Đóng toàn bộ các PostReport `pending` khác của cùng bài đăng.
+        """
+        if not post_ids:
+            return
+        now = reviewed_at or datetime.now(timezone.utc)
+        (
+            db.query(MatchResult)
+            .filter(
+                MatchResult.status == MatchStatusEnum.pending,
+                or_(
+                    MatchResult.lost_post_id.in_(post_ids),
+                    MatchResult.found_post_id.in_(post_ids),
+                ),
+            )
+            .update(
+                {
+                    MatchResult.status: MatchStatusEnum.rejected,
+                    MatchResult.lost_confirmed: False,
+                    MatchResult.found_confirmed: False,
+                    MatchResult.confirmed_at: None,
+                },
+                synchronize_session=False,
+            )
+        )
+        report_q = db.query(PostReport).filter(
+            PostReport.post_id.in_(post_ids),
+            PostReport.status == "pending",
+        )
+        if exclude_report_id is not None:
+            report_q = report_q.filter(PostReport.id != exclude_report_id)
+        report_q.update(
+            {
+                PostReport.status: "resolved_hidden",
+                PostReport.reviewed_by: admin_user.id if admin_user else None,
+                PostReport.reviewed_at: now,
+            },
+            synchronize_session=False,
+        )
 
     def _hydrate_reports(
         self,
@@ -98,7 +188,11 @@ class AdminService:
                 cat = categories_map.get(post.category_id) if post.category_id else None
                 author = users_map.get(post.user_id) if post.user_id else None
                 p_imgs = images_by_post.get(post.id, [])
-                raw_img_urls = [img.original_url for img in p_imgs if img.original_url]
+                raw_img_urls = [
+                    u
+                    for u in (resolve_public_image_url(img, include_raw=True) for img in p_imgs)
+                    if u
+                ]
                 blurred_img_urls = [img.blurred_url for img in p_imgs if img.blurred_url]
                 post_summary = {
                     "id": str(post.id),
@@ -294,16 +388,31 @@ class AdminService:
         if post is None:
             raise LookupError(f"Post {report.post_id} not found.")
 
+        now = datetime.now(timezone.utc)
         if action == "hide_post":
             post.status = PostStatusEnum.closed
             report.status = "resolved_hidden"
+            self._cascade_close_post_moderation(
+                db,
+                [post.id],
+                admin_user=admin_user,
+                exclude_report_id=report.id,
+                reviewed_at=now,
+            )
+            notification_service.notify_post_moderated(
+                db,
+                post=post,
+                admin_user=admin_user,
+                new_status=PostStatusEnum.closed,
+                reason=getattr(report, "reason", None),
+            )
         elif action == "dismiss":
             report.status = "dismissed"
         else:
             raise ValueError(f"Hành động không hợp lệ: {action}")
 
         report.reviewed_by = admin_user.id
-        report.reviewed_at = datetime.now(timezone.utc)
+        report.reviewed_at = now
         db.commit()
 
         return {
@@ -319,12 +428,27 @@ class AdminService:
         *,
         post_ids: list[uuid.UUID],
         status: PostStatusEnum,
+        admin_user: User | None = None,
     ) -> dict[str, Any]:
+        affected_posts = (
+            db.query(Post).filter(Post.id.in_(post_ids), Post.status != status).all()
+            if post_ids and status in (PostStatusEnum.closed, PostStatusEnum.active)
+            else []
+        )
         updated = (
             db.query(Post)
             .filter(Post.id.in_(post_ids))
             .update({Post.status: status}, synchronize_session=False)
         )
+        if status == PostStatusEnum.closed and post_ids:
+            self._cascade_close_post_moderation(db, post_ids, admin_user=admin_user)
+        for post in affected_posts:
+            notification_service.notify_post_moderated(
+                db,
+                post=post,
+                admin_user=admin_user,
+                new_status=status,
+            )
         db.commit()
         return {"updated_count": int(updated), "status": status}
 
@@ -422,6 +546,8 @@ class AdminService:
             target.role = role
         if is_active is not None:
             target.is_active = is_active
+            if is_active is False:
+                target.token_version = int(getattr(target, "token_version", 1) or 1) + 1
 
         db.commit()
         db.refresh(target)
@@ -461,16 +587,16 @@ class AdminService:
             author = users_map.get(p.user_id) if p.user_id else None
             writer.writerow(
                 [
-                    str(p.id),
-                    getattr(p.post_type, "value", str(p.post_type)),
-                    getattr(p.status, "value", str(p.status)),
-                    p.title,
-                    (cat.name_vi or cat.name) if cat else "",
-                    p.location_name or "",
-                    author.full_name if author else "",
-                    author.email if author else "",
-                    p.event_time.isoformat() if p.event_time else "",
-                    p.created_at.isoformat() if p.created_at else "",
+                    _sanitize_csv_cell(str(p.id)),
+                    _sanitize_csv_cell(getattr(p.post_type, "value", str(p.post_type))),
+                    _sanitize_csv_cell(getattr(p.status, "value", str(p.status))),
+                    _sanitize_csv_cell(p.title),
+                    _sanitize_csv_cell((cat.name_vi or cat.name) if cat else ""),
+                    _sanitize_csv_cell(p.location_name or ""),
+                    _sanitize_csv_cell(author.full_name if author else ""),
+                    _sanitize_csv_cell(author.email if author else ""),
+                    _sanitize_csv_cell(p.event_time.isoformat() if p.event_time else ""),
+                    _sanitize_csv_cell(p.created_at.isoformat() if p.created_at else ""),
                 ]
             )
         return buf.getvalue()

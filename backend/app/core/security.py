@@ -29,9 +29,10 @@ def create_access_token(
     *,
     subject: str,
     role: str = "user",
+    token_version: int = 1,
     expires_delta: timedelta | None = None,
 ) -> str:
-    """Sign a JWT access token containing user id (`sub`) and `role`."""
+    """Sign a JWT access token containing user id (`sub`), `role`, and `tv` (token_version)."""
     now = datetime.now(timezone.utc)
     expire = now + (
         expires_delta
@@ -41,6 +42,7 @@ def create_access_token(
     payload: dict[str, Any] = {
         "sub": str(subject),
         "role": role,
+        "tv": int(token_version),
         "iat": int(now.timestamp()),
         "exp": int(expire.timestamp()),
     }

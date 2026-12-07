@@ -7,6 +7,7 @@ from PIL import Image
 
 from app.ai.ocr.card_parser import OCRLine, parse_card_ocr_lines
 from app.ai.privacy.card_redactor import (
+    _extract_non_sensitive_text_boxes,
     classify_sensitive_ocr_boxes,
     detect_qr_and_barcode_boxes,
     ocr_lines_from_metadata,
@@ -258,3 +259,34 @@ def test_detect_undecodable_qr_code_by_concentric_finder_patterns_on_student_car
         bx1 <= qx + 4 and bx2 >= qx + qsize - 4 and by1 <= qy + 4 and by2 >= qy + qsize - 4
         for bx1, by1, bx2, by2 in boxes
     )
+
+
+def test_portrait_rotated_card_redacts_vertical_mssv_and_rejects_perpendicular_text_barcode():
+    # Tái hiện bài 9827e23c (thẻ dọc xoay 90° CW): chữ OCR xếp thành cột dọc (h >> w),
+    # từng cột chữ chỉ giao nhau ~14% với vệt ngang giả barcode -> phải kiểm tra giao hội (union)
+    # với keep_text_boxes để không che nhầm họ tên / ngày sinh / khoa, đồng thời che đúng dòng MSSV.
+    rotated_lines = [
+        OCRLine("MSSV: 151A140823", 0.90, _poly(46, 182, 79, 449)),
+        OCRLine("LOẠI HÌNH ĐÀO TẠO: CHÍNH QUY", 0.88, _poly(70, 102, 121, 532)),
+        OCRLine("KHÓA HỌC: 2015-2019.", 0.89, _poly(108, 163, 143, 472)),
+        OCRLine("KHOA: NN & VHNN", 0.87, _poly(139, 172, 174, 445)),
+        OCRLine("NGÀY SINH: 02/09/1997", 0.91, _poly(173, 160, 208, 470)),
+        OCRLine("LÊ THỊ THANH HIỀN", 0.90, _poly(204, 156, 250, 476)),
+    ]
+    parsed = parse_card_ocr_lines(rotated_lines, post_title="Tôi nhặt được thẻ sinh viên")
+    sensitive_boxes = classify_sensitive_ocr_boxes(rotated_lines, parsed)
+    assert len(sensitive_boxes) == 1
+    sx1, sy1, sx2, sy2 = sensitive_boxes[0]
+    # Phải phủ trọn dòng dọc MSSV nhưng không tràn quá pad sang các dòng chữ bên cạnh (x=70..250)
+    assert 35 <= sx1 <= 46 and 79 <= sx2 <= 95 and sy1 <= 182 and sy2 >= 449
+
+    # Dựng ảnh 900x569 giả lập các sọc dọc lặp đều tại vùng x=45..250 (xuyên qua các dòng chữ dọc)
+    card_bgr = np.full((569, 900, 3), 240, dtype=np.uint8)
+    for col_x in range(48, 248, 8):
+        cv2.rectangle(card_bgr, (col_x, 195), (col_x + 3, 245), (25, 25, 25), -1)
+
+    keep_boxes = _extract_non_sensitive_text_boxes(rotated_lines, sensitive_boxes)
+    vis_boxes = detect_qr_and_barcode_boxes(
+        card_bgr, card_type="student_card", keep_text_boxes=keep_boxes
+    )
+    assert vis_boxes == []

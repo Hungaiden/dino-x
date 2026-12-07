@@ -1,3 +1,6 @@
+import uuid
+from types import SimpleNamespace
+
 from app.ai.matching.scorer import (
     IDENTITY_CONFLICT_PENALTY,
     apply_card_ocr_adjustment,
@@ -9,6 +12,7 @@ from app.ai.ocr.card_parser import (
     hash_card_number,
     parse_card_ocr_lines,
 )
+from app.services.matching_service import matching_service
 
 
 def test_passport_header_is_not_mistaken_for_holder_name():
@@ -120,3 +124,140 @@ def test_compute_card_ocr_score_neutral_when_missing_ocr_keeps_base_score_untouc
     assert res["identity_status"] == "neutral"
     assert res["ocr_score"] is None
     assert apply_card_ocr_adjustment(base_score=0.77, ocr_eval=res) == 0.77
+
+
+def test_resolve_post_card_ocr_merges_blurry_image_ocr_with_post_text_exact_match():
+    post_id = uuid.uuid4()
+    blurry_rec = SimpleNamespace(
+        card_type="student_card",
+        holder_name=None,
+        holder_name_norm=None,
+        card_number_masked=None,
+        card_number_last4=None,
+        card_number_hash=None,
+        issuer_org="Học viện Công nghệ Bưu chính Viễn thông",
+        issuer_org_norm="hoc vien cong nghe buu chinh vien thong",
+        birth_or_expiry=None,
+        raw_ocr_text="HOC VIEN\nTHE SINH VIEN",
+        ocr_confidence=0.65,
+    )
+    lost_post = SimpleNamespace(
+        id=post_id,
+        title="Mất thẻ sinh viên PTIT mang tên Phạm Tiến Nghĩa",
+        description="Em làm rơi thẻ SV MSSV B22DCKH083 gần cổng trường.",
+    )
+
+    resolved = matching_service._resolve_post_card_ocr(lost_post, {post_id: [blurry_rec]})
+    assert resolved is not None
+    assert resolved.holder_name_norm == "pham tien nghia"
+    assert resolved.card_number_last4 == "H083"
+    assert resolved.card_number_hash == hash_card_number("B22DCKH083", "student_card")
+    assert resolved.ocr_confidence == 1.0
+    # Không mutate bản ghi ORM gốc
+    assert blurry_rec.holder_name_norm is None
+    assert blurry_rec.card_number_hash is None
+
+    found_clear = {
+        "card_type": "student_card",
+        "holder_name_norm": "pham tien nghia",
+        "card_number_last4": "H083",
+        "card_number_hash": hash_card_number("B22DCKH083", "student_card"),
+        "ocr_confidence": 0.9307,
+    }
+    eval_res = compute_card_ocr_score(resolved, found_clear)
+    assert eval_res["identity_status"] == "exact_match"
+    assert apply_card_ocr_adjustment(base_score=0.78, ocr_eval=eval_res) >= 0.95
+
+
+def test_resolve_post_card_ocr_merged_text_triggers_identity_conflict_against_different_owner():
+    post_id = uuid.uuid4()
+    blurry_rec = SimpleNamespace(
+        card_type="student_card",
+        holder_name=None,
+        holder_name_norm=None,
+        card_number_masked=None,
+        card_number_last4=None,
+        card_number_hash=None,
+        issuer_org="Học viện Công nghệ Bưu chính Viễn thông",
+        issuer_org_norm="hoc vien cong nghe buu chinh vien thong",
+        birth_or_expiry=None,
+        ocr_confidence=0.62,
+    )
+    lost_post = SimpleNamespace(
+        id=post_id,
+        title="Mất thẻ sinh viên tên Nguyễn Văn An",
+        description="MSSV B21DCCN999, rơi tối qua",
+    )
+
+    resolved = matching_service._resolve_post_card_ocr(lost_post, {post_id: [blurry_rec]})
+    found_other = {
+        "card_type": "student_card",
+        "holder_name_norm": "pham tien nghia",
+        "card_number_last4": "H083",
+        "card_number_hash": hash_card_number("B22DCKH083", "student_card"),
+        "ocr_confidence": 0.93,
+    }
+
+    eval_res = compute_card_ocr_score(resolved, found_other)
+    assert eval_res["identity_status"] == "identity_conflict"
+    assert eval_res["identity_conflict"] is True
+    assert apply_card_ocr_adjustment(base_score=0.86, ocr_eval=eval_res) < 0.40
+
+
+def test_resolve_post_card_ocr_prioritizes_image_fields_and_refines_other_card_type():
+    post_id = uuid.uuid4()
+    img_hash = hash_card_number("079203012345", "cccd")
+    img_rec = SimpleNamespace(
+        card_type="other_card",
+        holder_name="TRAN VAN MINH",
+        holder_name_norm="tran van minh",
+        card_number_masked="0792****2345",
+        card_number_last4="2345",
+        card_number_hash=img_hash,
+        issuer_org=None,
+        issuer_org_norm=None,
+        birth_or_expiry=None,
+        ocr_confidence=0.88,
+    )
+    post = SimpleNamespace(
+        id=post_id,
+        title="Mất CCCD mang tên Nguyen Van Gia, đuôi 9999",
+        description="Ngày sinh 15/05/1995",
+    )
+
+    resolved = matching_service._resolve_post_card_ocr(post, {post_id: [img_rec]})
+    assert resolved is not None
+    # Loại thẻ được tinh chỉnh từ other_card -> cccd
+    assert resolved.card_type == "cccd"
+    # Dữ liệu định danh từ ảnh rõ vẫn được ưu tiên giữ nguyên
+    assert resolved.holder_name_norm == "tran van minh"
+    assert resolved.card_number_hash == img_hash
+    assert resolved.card_number_last4 == "2345"
+    # Trường bổ sung còn thiếu (ngày sinh) được điền thêm
+    assert resolved.birth_or_expiry == "15/05/1995"
+    # Bản ghi gốc không bị sửa đổi
+    assert img_rec.card_type == "other_card"
+
+
+def test_resolve_post_card_ocr_does_not_merge_incompatible_specific_card_types():
+    post_id = uuid.uuid4()
+    img_rec = SimpleNamespace(
+        card_type="cccd",
+        holder_name=None,
+        holder_name_norm=None,
+        card_number_masked=None,
+        card_number_last4=None,
+        card_number_hash=None,
+        issuer_org=None,
+        issuer_org_norm=None,
+        birth_or_expiry=None,
+        ocr_confidence=0.60,
+    )
+    post = SimpleNamespace(
+        id=post_id,
+        title="Mất thẻ sinh viên mang tên Phạm Tiến Nghĩa",
+        description="MSSV B22DCKH083",
+    )
+
+    resolved = matching_service._resolve_post_card_ocr(post, {post_id: [img_rec]})
+    assert resolved is img_rec

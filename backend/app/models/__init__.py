@@ -4,6 +4,7 @@ from app.models.category import Category
 from app.models.detected_object import DetectedObject
 from app.models.ground_truth import GroundTruth
 from app.models.match_result import MatchResult
+from app.models.notification import Notification
 from app.models.object_embedding import ObjectEmbedding
 from app.models.post import Post
 from app.models.post_image import PostImage
@@ -18,6 +19,7 @@ __all__ = [
     "DetectedObject",
     "GroundTruth",
     "MatchResult",
+    "Notification",
     "ObjectEmbedding",
     "Post",
     "PostImage",

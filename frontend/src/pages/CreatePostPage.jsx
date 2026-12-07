@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
+  AlertTriangle,
   ArrowLeft,
   Calendar,
   CreditCard,
@@ -13,10 +14,18 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { createPost, extractCardOCR, getCategories } from '../api/client';
+import { createPost, extractApiErrorMessage, extractCardOCR, getCategories } from '../api/client';
 import MapPicker from '../components/MapPicker';
-import { useAuth } from '../context/AuthContext';
+import { useAuth } from '../context/useAuth';
 import { CARD_TYPE_LABELS } from '../utils/formatters';
+
+const CARD_CONTEXT_REGEX =
+  /(giấy tờ|giay to|thẻ|the\s+(sv|sinh vien|hoc sinh|ngan hang|atm)|cccd|cmnd|căn cước|can cuoc|hộ chiếu|ho chieu|passport|bằng lái|bang lai|gplx|driver|id card|student card|bank card)/i;
+
+const toLocalDateTimeInputValue = (date) => {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+};
 
 const CreatePostPage = () => {
   const { isAuthenticated, loading: authLoading } = useAuth();
@@ -34,48 +43,113 @@ const CreatePostPage = () => {
   const [routePoints, setRoutePoints] = useState([]);
   const [radiusMeters, setRadiusMeters] = useState(300);
 
-  const [files, setFiles] = useState([]);
-  const [previews, setPreviews] = useState([]);
+  // Each entry: { id: string, file: File, previewUrl: string }
+  const [fileItems, setFileItems] = useState([]);
+  const [isDragging, setIsDragging] = useState(false);
+  const fileItemsRef = useRef([]);
+  const locationManuallyEditedRef = useRef(false);
 
   const [ocrLoading, setOcrLoading] = useState(false);
   const [ocrResult, setOcrResult] = useState(null);
+  const [ocrSourceFileId, setOcrSourceFileId] = useState(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [cardValidationError, setCardValidationError] = useState('');
+  const imageSectionRef = useRef(null);
+
+  const maxDateTime = useMemo(() => toLocalDateTimeInputValue(new Date()), []);
+  const selectedCategory = useMemo(
+    () => categories.find((cat) => String(cat.id) === String(categoryId)) || null,
+    [categories, categoryId]
+  );
+  const isCardContext = useMemo(() => {
+    const combined = [selectedCategory?.name, selectedCategory?.name_vi, title]
+      .filter(Boolean)
+      .join(' ');
+    return CARD_CONTEXT_REGEX.test(combined);
+  }, [selectedCategory, title]);
 
   useEffect(() => {
+    fileItemsRef.current = fileItems;
+  }, [fileItems]);
+
+  useEffect(() => {
+    return () => {
+      fileItemsRef.current.forEach((item) => {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      });
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
     getCategories()
       .then((data) => {
+        if (cancelled) return;
         const list = Array.isArray(data) ? data : [];
         setCategories(list);
-        if (list.length > 0 && !categoryId) {
-          setCategoryId(list[0].id);
+        if (list.length > 0) {
+          setCategoryId((prev) => prev || list[0].id);
         }
       })
-      .catch(() => setCategories([]));
-  }, [categoryId]);
+      .catch(() => {
+        if (!cancelled) setCategories([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const appendSelectedFiles = (rawList) => {
+    const incoming = Array.from(rawList || []).filter((f) => f && f.type?.startsWith('image/'));
+    if (!incoming.length) return;
+    setCardValidationError('');
+    setFileItems((prev) => {
+      const remainingSlots = Math.max(0, 5 - prev.length);
+      if (remainingSlots === 0) return prev;
+      const added = incoming.slice(0, remainingSlots).map((file, idx) => ({
+        id: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        previewUrl: URL.createObjectURL(file),
+      }));
+      return [...prev, ...added];
+    });
+  };
 
   const handleSelectFiles = (e) => {
-    const selected = Array.from(e.target.files || []);
-    if (!selected.length) return;
-    const nextFiles = [...files, ...selected].slice(0, 5);
-    setFiles(nextFiles);
-    setPreviews(nextFiles.map((f) => URL.createObjectURL(f)));
+    appendSelectedFiles(e.target.files);
+    e.target.value = '';
+  };
+
+  const handleDropFiles = (e) => {
+    e.preventDefault();
+    setIsDragging(false);
+    appendSelectedFiles(e.dataTransfer?.files);
   };
 
   const handleRemoveFile = (idx) => {
-    const next = files.filter((_, i) => i !== idx);
-    setFiles(next);
-    setPreviews(next.map((f) => URL.createObjectURL(f)));
+    const target = fileItems[idx];
+    if (target?.previewUrl) {
+      URL.revokeObjectURL(target.previewUrl);
+    }
+    if (target && target.id === ocrSourceFileId) {
+      setOcrResult(null);
+      setOcrSourceFileId(null);
+    }
+    setCardValidationError('');
+    setFileItems((prev) => prev.filter((_, i) => i !== idx));
   };
 
   const handleScanCardOCR = async () => {
-    if (files.length === 0) return;
+    if (fileItems.length === 0) return;
+    const primaryItem = fileItems[0];
     setOcrLoading(true);
     setError('');
     try {
-      const res = await extractCardOCR(files[0], { title, description });
+      const res = await extractCardOCR(primaryItem.file, { title, description });
       setOcrResult(res);
+      setOcrSourceFileId(primaryItem.id);
       if (res.auto_description && !description.trim()) {
         setDescription(res.auto_description);
       }
@@ -86,10 +160,20 @@ const CreatePostPage = () => {
         setTitle(`${prefix} ${typeLbl}${namePart}`);
       }
     } catch (err) {
-      setError(err?.response?.data?.detail || 'Không thể đọc OCR ảnh thẻ. Bạn vẫn có thể nhập thủ công.');
+      setError(
+        extractApiErrorMessage(err, 'Không thể đọc OCR ảnh thẻ. Bạn vẫn có thể nhập thủ công.')
+      );
     } finally {
       setOcrLoading(false);
     }
+  };
+
+  const handleAddressResolved = (addr) => {
+    if (!addr) return;
+    if (locationManuallyEditedRef.current && locationName.trim()) {
+      return;
+    }
+    setLocationName(addr);
   };
 
   const handleSubmit = async (e) => {
@@ -98,7 +182,11 @@ const CreatePostPage = () => {
       navigate('/login', { state: { from: '/posts/new' } });
       return;
     }
-    if (files.length === 0) {
+    if (title.trim().length < 3) {
+      setError('Tiêu đề bài đăng phải có ít nhất 3 ký tự.');
+      return;
+    }
+    if (fileItems.length === 0) {
       setError('Vui lòng tải lên ít nhất 1 ảnh món đồ.');
       return;
     }
@@ -106,9 +194,14 @@ const CreatePostPage = () => {
       setError('Vui lòng chọn danh mục đồ vật.');
       return;
     }
+    if (eventTime && new Date(eventTime).getTime() > Date.now() + 60_000) {
+      setError('Thời điểm sự kiện không được nằm trong tương lai.');
+      return;
+    }
 
     setSubmitting(true);
     setError('');
+    setCardValidationError('');
     try {
       const formData = new FormData();
       formData.append('post_type', postType);
@@ -124,20 +217,35 @@ const CreatePostPage = () => {
         formData.append('radius_meters', String(radiusMeters));
         formData.append('route_points', JSON.stringify(routePoints));
       }
-      files.forEach((file) => formData.append('files', file));
+      fileItems.forEach(({ file }) => formData.append('files', file));
 
       const created = await createPost(formData, { runAsync: true, runMatching: true });
       navigate(`/posts/${created.id}`);
     } catch (err) {
-      setError(
-        err?.response?.data?.detail || 'Lỗi khi đăng tin. Vui lòng kiểm tra kết nối backend / Grounding DINO.'
+      const msg = extractApiErrorMessage(
+        err,
+        'Lỗi khi đăng tin. Vui lòng kiểm tra kết nối backend / Grounding DINO.'
       );
+      setError(msg);
+      if (err?.response?.status === 422) {
+        setCardValidationError(msg);
+        imageSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
     } finally {
       setSubmitting(false);
     }
   };
 
-  if (!authLoading && !isAuthenticated) {
+  if (authLoading) {
+    return (
+      <div className="py-24 flex flex-col items-center justify-center gap-3 text-[#64748b]">
+        <Loader2 size={28} className="animate-spin text-[#0f766e]" />
+        <span className="text-sm font-medium">Đang kiểm tra phiên đăng nhập...</span>
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
     return (
       <div className="max-w-lg mx-auto px-4 py-16 text-center">
         <div className="bg-white rounded-3xl border border-slate-200 p-8 shadow-sm space-y-4">
@@ -159,6 +267,7 @@ const CreatePostPage = () => {
             </Link>
             <Link
               to="/register"
+              state={{ from: '/posts/new' }}
               className="px-5 py-2.5 rounded-xl border border-slate-200 text-sm font-bold text-[#3e4947]"
             >
               Tạo tài khoản
@@ -193,7 +302,7 @@ const CreatePostPage = () => {
       <form onSubmit={handleSubmit} className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left Column: Post Info + Images + OCR */}
         <div className="lg:col-span-7 space-y-5">
-          {/* Post Type Selection matching Figma 1:474 */}
+          {/* Post Type Selection */}
           <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
             <h2 className="text-sm font-extrabold text-[#0d1c2e] uppercase tracking-wide">
               1. Bạn muốn đăng loại tin nào?
@@ -269,6 +378,8 @@ const CreatePostPage = () => {
               <input
                 type="text"
                 required
+                minLength={3}
+                maxLength={255}
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder="VD: Rơi ví da bò màu nâu bên trong có thẻ sinh viên"
@@ -306,6 +417,7 @@ const CreatePostPage = () => {
                   />
                   <input
                     type="datetime-local"
+                    max={maxDateTime}
                     value={eventTime}
                     onChange={(e) => setEventTime(e.target.value)}
                     className="w-full pl-9 pr-3 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#0f766e]"
@@ -334,17 +446,22 @@ const CreatePostPage = () => {
           </div>
 
           {/* Image Upload & Card OCR Assistant */}
-          <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
-            <div className="flex items-center justify-between gap-2">
+          <div
+            ref={imageSectionRef}
+            className={`bg-white rounded-2xl border p-5 space-y-4 transition-colors ${
+              cardValidationError ? 'border-red-300 ring-2 ring-red-100' : 'border-slate-200'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-extrabold text-[#0d1c2e] uppercase tracking-wide">
                   3. Hình ảnh món đồ (1–5 ảnh) <span className="text-[#dc2626]">*</span>
                 </h2>
                 <p className="text-xs text-[#64748b] mt-0.5">
-                  Đã tải lên {files.length}/5 ảnh • PNG, JPG, WEBP
+                  Đã tải lên {fileItems.length}/5 ảnh • PNG, JPG, WEBP
                 </p>
               </div>
-              {files.length > 0 && (
+              {fileItems.length > 0 && (
                 <button
                   type="button"
                   onClick={handleScanCardOCR}
@@ -361,29 +478,70 @@ const CreatePostPage = () => {
               )}
             </div>
 
-            <label className="flex flex-col items-center justify-center border-2 border-dashed border-slate-300 hover:border-[#0f766e] hover:bg-[#f0fdfa]/40 rounded-2xl p-6 cursor-pointer transition-colors">
+            {isCardContext && postType === 'found' && (
+              <div className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#f0fdfa] border border-[#99f6e4] text-xs text-[#0f766e]">
+                <ShieldCheck size={16} className="shrink-0 mt-0.5" />
+                <span>
+                  Với tin <strong>nhặt được giấy tờ/thẻ</strong>, hệ thống sẽ kiểm tra độ rõ OCR
+                  (tối thiểu 70% và đọc được số thẻ/MSSV) để tự động che mờ thông tin nhạy cảm
+                  trước khi đăng. Hãy chụp thẳng góc, đủ sáng và tránh chói bóng.
+                </span>
+              </div>
+            )}
+
+            {cardValidationError && (
+              <div className="flex items-start gap-2.5 px-3.5 py-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-[#b91c1c]">
+                <AlertTriangle size={16} className="shrink-0 mt-0.5 text-[#dc2626]" />
+                <div className="space-y-1">
+                  <div className="font-bold text-[#991b1b]">
+                    Ảnh thẻ chưa đạt độ rõ — vui lòng chụp lại ảnh khác
+                  </div>
+                  <p className="font-medium leading-relaxed">{cardValidationError}</p>
+                </div>
+              </div>
+            )}
+
+            <label
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={handleDropFiles}
+              className={`flex flex-col items-center justify-center border-2 border-dashed rounded-2xl p-6 cursor-pointer transition-colors ${
+                isDragging
+                  ? 'border-[#0f766e] bg-[#f0fdfa]'
+                  : 'border-slate-300 hover:border-[#0f766e] hover:bg-[#f0fdfa]/40'
+              }`}
+            >
               <ImagePlus size={28} className="text-[#0f766e] mb-2" />
-              <span className="text-sm font-bold text-[#0d1c2e]">Chọn hoặc kéo thả ảnh vào đây</span>
-              <span className="text-xs text-[#64748b] mt-0.5">
+              <span className="text-sm font-bold text-[#0d1c2e]">
+                {isDragging ? 'Thả ảnh vào đây để tải lên' : 'Chọn hoặc kéo thả ảnh vào đây'}
+              </span>
+              <span className="text-xs text-[#64748b] mt-0.5 text-center">
                 AI sẽ tự động nhận diện vật thể bằng Grounding DINO + trích xuất CLIP 512D
               </span>
               <input
                 type="file"
-                accept="image/*"
+                accept="image/jpeg,image/png,image/webp"
                 multiple
                 onChange={handleSelectFiles}
                 className="hidden"
               />
             </label>
 
-            {previews.length > 0 && (
+            {fileItems.length > 0 && (
               <div className="grid grid-cols-3 sm:grid-cols-5 gap-3">
-                {previews.map((src, idx) => (
+                {fileItems.map((item, idx) => (
                   <div
-                    key={src}
+                    key={item.id}
                     className="relative aspect-square rounded-xl overflow-hidden border border-slate-200 group"
                   >
-                    <img src={src} alt={`preview-${idx}`} className="w-full h-full object-cover" />
+                    <img
+                      src={item.previewUrl}
+                      alt={`preview-${idx}`}
+                      className="w-full h-full object-cover"
+                    />
                     {idx === 0 && (
                       <span className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-[#0f766e] text-white text-[9px] font-bold">
                         ẢNH CHÍNH
@@ -392,7 +550,8 @@ const CreatePostPage = () => {
                     <button
                       type="button"
                       onClick={() => handleRemoveFile(idx)}
-                      className="absolute top-1 right-1 p-1 rounded-lg bg-black/60 text-white opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+                      aria-label={`Xóa ảnh ${idx + 1}`}
+                      className="absolute top-1 right-1 p-1.5 rounded-lg bg-black/65 text-white opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
                     >
                       <Trash2 size={12} />
                     </button>
@@ -402,13 +561,42 @@ const CreatePostPage = () => {
             )}
 
             {ocrResult && (
-              <div className="p-4 rounded-xl bg-[#f0fdfa] border border-[#99f6e4] space-y-1.5 text-xs">
-                <div className="font-bold text-[#0f766e] flex items-center gap-1.5">
-                  <Sparkles size={14} /> Kết quả AI OCR thẻ (đã tự động che số nhạy cảm PII):
+              <div
+                className={`p-4 rounded-xl border space-y-2 text-xs ${
+                  ocrResult.is_quality_valid === false
+                    ? 'bg-amber-50 border-amber-200'
+                    : 'bg-[#f0fdfa] border-[#99f6e4]'
+                }`}
+              >
+                <div
+                  className={`font-bold flex items-center gap-1.5 ${
+                    ocrResult.is_quality_valid === false ? 'text-amber-800' : 'text-[#0f766e]'
+                  }`}
+                >
+                  {ocrResult.is_quality_valid === false ? (
+                    <>
+                      <AlertTriangle size={14} /> Ảnh thẻ chưa đạt chuẩn rõ nét OCR (
+                      {Math.round((ocrResult.ocr_confidence || 0) * 100)}%)
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles size={14} /> Kết quả AI OCR thẻ — Đạt chuẩn rõ nét (
+                      {Math.round((ocrResult.ocr_confidence || 0) * 100)}%):
+                    </>
+                  )}
                 </div>
+                {ocrResult.is_quality_valid === false && ocrResult.quality_message && (
+                  <p className="text-amber-900 leading-relaxed">
+                    {ocrResult.quality_message}
+                    {postType === 'lost'
+                      ? ' (Với tin bị mất, bạn vẫn có thể đăng và ghi thêm họ tên / 4 số cuối vào mô tả.)'
+                      : ''}
+                  </p>
+                )}
                 <div className="text-[#0d1c2e] grid sm:grid-cols-2 gap-1">
                   <span>
-                    <strong>Loại thẻ:</strong> {CARD_TYPE_LABELS[ocrResult.card_type] || ocrResult.card_type}
+                    <strong>Loại thẻ:</strong>{' '}
+                    {CARD_TYPE_LABELS[ocrResult.card_type] || ocrResult.card_type}
                   </span>
                   {ocrResult.holder_name && (
                     <span>
@@ -445,7 +633,11 @@ const CreatePostPage = () => {
               <input
                 type="text"
                 value={locationName}
-                onChange={(e) => setLocationName(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  locationManuallyEditedRef.current = Boolean(val.trim());
+                  setLocationName(val);
+                }}
                 placeholder="VD: Cổng Parabol, ĐH Bách Khoa, Hai Bà Trưng, Hà Nội"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:border-[#0f766e]"
               />
@@ -457,7 +649,7 @@ const CreatePostPage = () => {
               radiusMeters={radiusMeters}
               onChangeRoutePoints={setRoutePoints}
               onChangeRadiusMeters={setRadiusMeters}
-              onAddressResolved={(addr) => setLocationName(addr)}
+              onAddressResolved={handleAddressResolved}
             />
           </div>
 
@@ -477,7 +669,10 @@ const CreatePostPage = () => {
             >
               {submitting ? (
                 <>
-                  <Loader2 size={17} className="animate-spin" /> Đang tải ảnh lên...
+                  <Loader2 size={17} className="animate-spin" />{' '}
+                  {isCardContext && postType === 'found'
+                    ? 'Đang kiểm tra độ rõ ảnh thẻ & đăng tin...'
+                    : 'Đang tải ảnh lên...'}
                 </>
               ) : (
                 <>
