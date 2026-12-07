@@ -216,16 +216,30 @@ def _slice_box_for_token_span(
     line_h = max(1.0, y2 - y1)
 
     text_len = max(1, len(full_text))
-    if keep_label_prefix and span_start >= 4 and any(ch.isalpha() for ch in full_text[:span_start]):
+    is_horizontal = line_w >= line_h * 1.2
+    if (
+        keep_label_prefix
+        and is_horizontal
+        and span_start >= 4
+        and any(ch.isalpha() for ch in full_text[:span_start])
+    ):
         # Trên CCCD/GPLX, chữ số định danh thường in đậm & cỡ chữ lớn hơn phần nhãn 'ID number:' ở đầu dòng,
         # nên lùi về trái (hệ số 0.80) để che kín tuyệt đối chữ số đầu tiên (số '0') mà vẫn giữ đầu nhãn.
+        # Chỉ cắt theo trục X khi bbox nằm ngang (`line_w >= line_h * 1.2`); với thẻ dọc bị xoay 90° (`line_h >> line_w`)
+        # thì che trọn toàn bộ dòng để không cắt hụt phần số.
         frac_start = max(0.0, ((float(span_start) - 2.2) / float(text_len)) * 0.80)
         eff_x1 = x1 + line_w * frac_start
     else:
         eff_x1 = x1
 
-    pad_x = max(6, int(round(line_h * 0.28)))
-    pad_y = max(3, int(round(line_h * 0.12)))
+    if is_horizontal or line_h <= line_w * 1.5:
+        pad_x = max(6, int(round(line_h * 0.28)))
+        pad_y = max(3, int(round(line_h * 0.12)))
+    else:
+        # Với dòng dọc (xoay 90°): độ dày chữ nằm theo chiều ngang (`line_w`),
+        # tránh lấy `line_h` làm pad_x khiến hộp che tràn sang các dòng họ tên/ngày sinh bên cạnh.
+        pad_x = max(3, int(round(line_w * 0.12)))
+        pad_y = max(6, int(round(line_w * 0.28)))
 
     return (
         int(round(eff_x1)) - pad_x,
@@ -504,6 +518,53 @@ def _deduplicate_boxes(boxes: list[tuple[int, int, int, int]]) -> list[tuple[int
     return merged
 
 
+def _candidate_overlaps_keep_text(
+    cand_box: tuple[int, int, int, int],
+    keep_text_boxes: list[tuple[int, int, int, int]] | None,
+    *,
+    single_threshold: float = 0.25,
+    union_threshold: float = 0.18,
+) -> bool:
+    """
+    Kiểm tra một vùng ứng viên (QR / Barcode) có đè lên văn bản thông thường cần giữ nguyên hay không:
+    1. Bất kỳ dòng chữ nào giao nhau >= `single_threshold` (theo `min_area`).
+    2. Tổng diện tích giao hội (union) của TẤT CẢ dòng chữ bên trong `cand_box` >= `union_threshold`
+       diện tích `cand_box` (chặn trường hợp thẻ dọc xoay 90° có nhiều cột chữ cắt vuông góc qua
+       vùng ứng viên, mỗi cột chỉ chiếm ~10-15% nhưng cộng dồn che kín > 60% hộp!).
+    """
+    if not keep_text_boxes:
+        return False
+    if any(_boxes_overlap_ratio(cand_box, tb) >= single_threshold for tb in keep_text_boxes):
+        return True
+
+    cx1, cy1, cx2, cy2 = cand_box
+    cw = cx2 - cx1
+    ch = cy2 - cy1
+    if cw <= 0 or ch <= 0:
+        return False
+
+    grid_size = 32
+    grid = np.zeros((grid_size, grid_size), dtype=bool)
+    has_any = False
+    for tx1, ty1, tx2, ty2 in keep_text_boxes:
+        ix1 = max(cx1, tx1)
+        iy1 = max(cy1, ty1)
+        ix2 = min(cx2, tx2)
+        iy2 = min(cy2, ty2)
+        if ix2 <= ix1 or iy2 <= iy1:
+            continue
+        has_any = True
+        gx1 = max(0, min(grid_size - 1, int(((ix1 - cx1) / float(cw)) * grid_size)))
+        gy1 = max(0, min(grid_size - 1, int(((iy1 - cy1) / float(ch)) * grid_size)))
+        gx2 = max(gx1 + 1, min(grid_size, int(np.ceil(((ix2 - cx1) / float(cw)) * grid_size))))
+        gy2 = max(gy1 + 1, min(grid_size, int(np.ceil(((iy2 - cy1) / float(ch)) * grid_size))))
+        grid[gy1:gy2, gx1:gx2] = True
+
+    if not has_any:
+        return False
+    return float(grid.mean()) >= union_threshold
+
+
 def _detect_qr_boxes(
     gray: np.ndarray,
     card_type: str,
@@ -514,9 +575,7 @@ def _detect_qr_boxes(
     detector = cv2.QRCodeDetector()
 
     def _overlaps_keep_text(cand: tuple[int, int, int, int]) -> bool:
-        if not keep_text_boxes:
-            return False
-        return any(_boxes_overlap_ratio(cand, tb) >= 0.25 for tb in keep_text_boxes)
+        return _candidate_overlaps_keep_text(cand, keep_text_boxes, single_threshold=0.25)
 
     def _collect_decoded_quad(
         quad: np.ndarray,
@@ -843,9 +902,7 @@ def _detect_1d_barcode_boxes(
             min(w, bx + bw + pad_x),
             min(h, by + bh + pad_y),
         )
-        if keep_text_boxes and any(
-            _boxes_overlap_ratio(cand_box, tb) >= 0.30 for tb in keep_text_boxes
-        ):
+        if _candidate_overlaps_keep_text(cand_box, keep_text_boxes, single_threshold=0.30):
             continue
 
         barcode_boxes.append(cand_box)

@@ -43,6 +43,9 @@ class Settings(BaseSettings):
     OCR_HASH_SALT: str = _DEFAULT_OCR_HASH_SALT
     OCR_VIETOCR_WEIGHTS: str = "vgg_seq2seq"
     OCR_DEVICE: str = "cpu"
+    CARD_UPLOAD_VALIDATION_ENABLED: bool = True
+    CARD_UPLOAD_MIN_OCR_CONFIDENCE: float = 0.70
+    CARD_UPLOAD_VALIDATION_SCOPE: str = "found"  # "found" | "all" | "off"
 
     # Async AI Job Queue Configuration (Redis + RQ Worker)
     QUEUE_BACKEND: str = "auto"  # "redis" | "background_tasks" | "auto"

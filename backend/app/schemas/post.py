@@ -137,6 +137,7 @@ class PostDetailResponse(BaseModel):
     updated_at: datetime | None = None
     images: list[PostImageSummary] = []
     detected_objects: list[PostDetectedObjectSummary] = []
+    has_card_ocr: bool = False
     card_ocr_results: list[CardOCRRecordResponse] = []
 
 

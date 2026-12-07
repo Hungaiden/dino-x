@@ -44,6 +44,8 @@ async def extract_card_ocr(
     except Exception as err:
         raise HTTPException(status_code=422, detail=f"Không thể đọc ảnh thẻ: {err!s}") from err
 
+    quality = ocr_service.evaluate_card_ocr_quality(parsed)
+
     return CardOCRExtractResponse(
         card_type=parsed.card_type,
         holder_name=parsed.holder_name,
@@ -57,6 +59,9 @@ async def extract_card_ocr(
         ocr_confidence=parsed.ocr_confidence,
         auto_description=parsed.auto_description,
         extracted_metadata=parsed.extracted_metadata,
+        is_quality_valid=bool(quality["is_valid"]),
+        quality_reason_code=quality["reason_code"],
+        quality_message=quality["message"],
     )
 
 
@@ -66,11 +71,13 @@ def get_post_card_ocr(
     current_user: User | None = Depends(dependencies.get_optional_current_user),
     db: Session = Depends(dependencies.get_db),
 ):
-    """Lấy toàn bộ kết quả OCR thẻ (đã che PII) gắn với một bài đăng."""
+    """Lấy toàn bộ kết quả OCR thẻ (chỉ chủ bài đăng hoặc Admin)."""
     try:
         return ocr_service.get_post_ocr_results(db, post_id, current_user=current_user)
     except LookupError as err:
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
+    except PermissionError as err:
+        raise HTTPException(status_code=403, detail=str(err)) from err
 
 
 @router.post("/backfill", response_model=OCRBackfillResponse)

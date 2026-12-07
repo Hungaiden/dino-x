@@ -17,7 +17,7 @@ from app.ai.matching.scorer import (
     compute_multi_image_algorithms,
     evaluate_route_match,
 )
-from app.ai.ocr.card_parser import extract_card_info_from_post_text
+from app.ai.ocr.card_parser import ParsedCardInfo, extract_card_info_from_post_text
 from app.ai.privacy.card_redactor import (
     is_card_post_context,
     resolve_public_crop_url,
@@ -84,22 +84,114 @@ class MatchingService:
             return algorithm
         return DEFAULT_PRODUCTION_ALGORITHM
 
+    _SPECIFIC_CARD_TYPES = {"cccd", "student_card", "bank_card", "driver_license"}
+
     def _resolve_post_card_ocr(
         self,
         post: Post,
         ocr_by_post: dict[uuid.UUID, list[Any]],
     ) -> Any | None:
-        """Ưu tiên bản ghi CardOCRResult từ ảnh (độ tin cậy cao nhất); nếu chưa có thì bóc tách từ text."""
+        """
+        Ưu tiên bản ghi CardOCRResult từ ảnh (độ tin cậy cao nhất) và tự động gộp bổ sung
+        các trường định danh còn thiếu từ tiêu đề/mô tả bài đăng (phục vụ ca ảnh cũ bị mờ).
+        """
         recs = ocr_by_post.get(post.id, [])
-        if recs:
-            return max(
-                recs,
-                key=lambda r: (
-                    1 if (r.card_number_hash or r.holder_name_norm) else 0,
-                    float(r.ocr_confidence or 0.0),
-                ),
-            )
-        return extract_card_info_from_post_text(post.title, post.description)
+        text_info = extract_card_info_from_post_text(post.title, post.description)
+        if not recs:
+            return text_info
+
+        best_rec = max(
+            recs,
+            key=lambda r: (
+                1
+                if (getattr(r, "card_number_hash", None) or getattr(r, "holder_name_norm", None))
+                else 0,
+                1 if getattr(r, "card_number_last4", None) else 0,
+                float(getattr(r, "ocr_confidence", None) or 0.0),
+            ),
+        )
+        if text_info is None:
+            return best_rec
+
+        img_type = (getattr(best_rec, "card_type", None) or "").strip().lower()
+        txt_type = (getattr(text_info, "card_type", None) or "").strip().lower()
+        if (
+            img_type in self._SPECIFIC_CARD_TYPES
+            and txt_type in self._SPECIFIC_CARD_TYPES
+            and img_type != txt_type
+        ):
+            return best_rec
+
+        merged_type = (
+            txt_type
+            if (not img_type or img_type == "other_card") and txt_type in self._SPECIFIC_CARD_TYPES
+            else (img_type or txt_type or "other_card")
+        )
+        rec_name_norm = getattr(best_rec, "holder_name_norm", None)
+        rec_name = getattr(best_rec, "holder_name", None)
+        rec_last4 = getattr(best_rec, "card_number_last4", None)
+        rec_hash = getattr(best_rec, "card_number_hash", None)
+        rec_masked = getattr(best_rec, "card_number_masked", None)
+        rec_org = getattr(best_rec, "issuer_org", None)
+        rec_org_norm = getattr(best_rec, "issuer_org_norm", None)
+        rec_dob = getattr(best_rec, "birth_or_expiry", None)
+        rec_conf = float(getattr(best_rec, "ocr_confidence", None) or 0.0)
+
+        txt_name_norm = getattr(text_info, "holder_name_norm", None)
+        txt_name = getattr(text_info, "holder_name", None)
+        txt_last4 = getattr(text_info, "card_number_last4", None)
+        txt_hash = getattr(text_info, "card_number_hash", None)
+        txt_masked = getattr(text_info, "card_number_masked", None)
+        txt_org = getattr(text_info, "issuer_org", None)
+        txt_org_norm = getattr(text_info, "issuer_org_norm", None)
+        txt_dob = getattr(text_info, "birth_or_expiry", None)
+
+        can_fill_number = not rec_last4 or (
+            bool(txt_last4) and str(rec_last4).strip().upper() == str(txt_last4).strip().upper()
+        )
+        merged_name_norm = rec_name_norm or txt_name_norm
+        merged_name = rec_name or (txt_name if not rec_name_norm else None)
+        merged_last4 = rec_last4 or txt_last4
+        merged_hash = rec_hash or (txt_hash if can_fill_number else None)
+        merged_masked = rec_masked or (txt_masked if can_fill_number else None)
+        merged_org_norm = rec_org_norm or txt_org_norm
+        merged_org = rec_org or (txt_org if not rec_org_norm else None)
+        merged_dob = rec_dob or txt_dob
+
+        supplemented_identity = bool(
+            (not rec_name_norm and merged_name_norm)
+            or (not rec_last4 and merged_last4)
+            or (not rec_hash and merged_hash)
+        )
+        changed = bool(
+            supplemented_identity
+            or merged_type != (img_type or "other_card")
+            or (not rec_org_norm and merged_org_norm)
+            or (not rec_dob and merged_dob)
+        )
+        if not changed:
+            return best_rec
+
+        merged_conf = (
+            max(rec_conf, float(getattr(text_info, "ocr_confidence", None) or 1.0))
+            if supplemented_identity
+            else rec_conf
+        )
+        return ParsedCardInfo(
+            card_type=merged_type,
+            holder_name=merged_name,
+            holder_name_norm=merged_name_norm,
+            card_number_masked=merged_masked,
+            card_number_last4=merged_last4,
+            card_number_hash=merged_hash,
+            issuer_org=merged_org,
+            issuer_org_norm=merged_org_norm,
+            birth_or_expiry=merged_dob,
+            raw_ocr_text=getattr(best_rec, "raw_ocr_text", None) or "",
+            ocr_confidence=merged_conf,
+            auto_description=getattr(best_rec, "auto_description", None) or "",
+            extracted_metadata={"source": "image_and_post_text"},
+        )
 
     def _get_post_embedded_objects(
         self,

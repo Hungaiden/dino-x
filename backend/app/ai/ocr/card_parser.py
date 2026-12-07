@@ -373,6 +373,12 @@ HEADER_STOP_PHRASES = (
     "cong nghe",
     "buu chinh",
     "vien thong",
+    "loai hinh",
+    "dao tao",
+    "chinh quy",
+    "chuong trinh",
+    "chat luong",
+    "ngan hang",
 )
 
 # Từ khóa nhãn dòng không thể chứa MSSV (tránh lấy nhầm mã lớp hoặc ngày sinh bị lỗi thành MSSV)
@@ -1088,6 +1094,9 @@ def _is_valid_student_code_token(token: str) -> bool:
         return True
     # Mã FPT / các trường khác dạng [2 chữ cái][5-8 chữ số] (VD: SE171234, HE160123)
     if re.fullmatch(r"[A-Z]{2,3}\d{5,8}", cand):
+        return True
+    # Mã HV Ngân hàng / ĐH Văn Hiến dạng [2-3 chữ số khóa][1-3 chữ cái][5-8 chữ số] (VD: 27A4011836, 151A140823)
+    if re.fullmatch(r"\d{2,3}[A-Z]{1,3}\d{5,8}", cand):
         return True
     return False
 

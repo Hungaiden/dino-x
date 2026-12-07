@@ -23,6 +23,9 @@ class CardOCRExtractResponse(BaseModel):
     ocr_confidence: float = 0.0
     auto_description: str = ""
     extracted_metadata: dict[str, Any] | None = None
+    is_quality_valid: bool = True
+    quality_reason_code: str | None = None
+    quality_message: str | None = None
 
     @model_validator(mode="after")
     def _sanitize_public_pii(self) -> "CardOCRExtractResponse":

@@ -36,6 +36,10 @@ from app.schemas.post import (
 from app.services.admin_service import admin_service
 from app.services.detection_service import detection_service
 from app.services.matching_service import matching_service
+from app.services.ocr_service import (
+    CardImageValidationError,
+    CardValidationServiceUnavailableError,
+)
 from app.services.post_service import post_service
 
 router = APIRouter()
@@ -234,6 +238,10 @@ def create_post(
             "ai_job_id": ai_job_id,
             "ai_queue_backend": ai_queue_backend,
         }
+    except CardImageValidationError as err:
+        raise HTTPException(status_code=422, detail=str(err)) from err
+    except CardValidationServiceUnavailableError as err:
+        raise HTTPException(status_code=503, detail=str(err)) from err
     except ValueError as err:
         raise HTTPException(status_code=400, detail=str(err)) from err
     except Exception as e:

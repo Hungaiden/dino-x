@@ -43,9 +43,14 @@ from app.models.post_image import PostImage
 from app.models.user import User
 from app.repositories.card_ocr_repo import card_ocr_repo
 from app.repositories.detected_object_repo import detected_object_repo
-from app.repositories.post_repo import can_view_closed_post, post_repo
+from app.repositories.post_repo import (
+    can_view_closed_post,
+    can_view_post_ocr,
+    post_repo,
+)
 from app.repositories.user_repo import user_repo
 from app.services.notification_service import notification_service
+from app.services.ocr_service import ocr_service
 
 logger = logging.getLogger(__name__)
 
@@ -240,6 +245,15 @@ class PostService:
             longitude=longitude,
             radius_meters=radius_meters,
             route_points=route_points,
+        )
+
+        # Cổng kiểm tra chất lượng OCR ảnh thẻ trước khi upload lên Storage và ghi DB
+        ocr_service.validate_card_images_before_upload(
+            [v.data for v in validated_files],
+            post_type=post_type,
+            title=clean_title,
+            description=description,
+            category=category_exists,
         )
 
         clean_location_name = (
@@ -502,10 +516,13 @@ class PostService:
             embedded_ids = {r[0] for r in emb_rows}
 
         ocr_records = card_ocr_repo.get_by_post_id(db, post.id)
+        has_card_ocr = bool(ocr_records)
+        can_see_ocr = can_view_post_ocr(post, current_user)
         job_status = ai_job_queue.get_post_job_status(post.id)
         ai_processing_status = resolve_post_ai_processing_status(images, job_status=job_status)
         images_by_id = {img.id: img for img in images}
         is_card = is_card_post_context(post.title, post.description, cat.name if cat else None)
+        hide_card_auto_desc = not can_see_ocr and (is_card or has_card_ocr)
 
         return {
             "id": str(post.id),
@@ -559,14 +576,15 @@ class PostService:
                     "crop_image_url": resolve_public_crop_url(
                         o, images_by_id.get(o.image_id), is_card_post=is_card
                     ),
-                    "auto_description": o.auto_description,
+                    "auto_description": None if hide_card_auto_desc else o.auto_description,
                     "is_primary": bool(o.is_primary),
                     "has_embedding": o.id in embedded_ids,
                     "created_at": o.created_at,
                 }
                 for o in detected_objects
             ],
-            "card_ocr_results": ocr_records,
+            "has_card_ocr": has_card_ocr,
+            "card_ocr_results": ocr_records if can_see_ocr else [],
         }
 
     @staticmethod

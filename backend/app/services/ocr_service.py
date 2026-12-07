@@ -1,3 +1,4 @@
+import base64
 import logging
 import uuid
 from typing import Any
@@ -5,9 +6,12 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.ai.crop.cropper import crop_image_bbox
+from app.ai.detection.dino_client import dino_client
+from app.ai.detection.prompt_builder import build_detection_prompt
 from app.ai.ocr.card_parser import ParsedCardInfo, is_card_candidate
 from app.ai.ocr.ocr_engine import card_ocr_engine
 from app.ai.privacy.card_redactor import (
+    classify_sensitive_ocr_boxes,
     is_card_post_context,
     ocr_lines_from_metadata,
     redact_card_on_full_image,
@@ -17,14 +21,39 @@ from app.infrastructure.storage.s3 import storage_client
 from app.models.card_ocr_result import CardOCRResult
 from app.models.category import Category
 from app.models.detected_object import DetectedObject
-from app.models.enums import PostStatusEnum
+from app.models.enums import PostStatusEnum, PostTypeEnum
 from app.models.post import Post
 from app.models.post_image import PostImage
 from app.models.user import User
 from app.repositories.card_ocr_repo import card_ocr_repo
-from app.repositories.post_repo import can_view_closed_post
+from app.repositories.post_repo import can_view_closed_post, can_view_post_ocr
 
 logger = logging.getLogger(__name__)
+
+SPECIFIC_CARD_TYPES = {"cccd", "student_card", "bank_card", "driver_license"}
+_CARD_RETAKE_TIP = (
+    "Vui lòng chụp lại ảnh thẻ thẳng góc, đủ sáng, đưa máy lại gần để rõ số thẻ/MSSV "
+    "và tránh chói bóng vỏ nhựa."
+)
+
+
+class CardImageValidationError(ValueError):
+    """Lỗi khi ảnh giấy tờ/thẻ tải lên không đạt chuẩn OCR để định danh và tự động che mờ."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str = "ocr_unreadable",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.details = details or {}
+
+
+class CardValidationServiceUnavailableError(RuntimeError):
+    """Lỗi khi dịch vụ OCR tạm thời không phản hồi trong lúc xác thực ảnh thẻ trước khi đăng."""
 
 
 class OCRService:
@@ -46,6 +75,271 @@ class OCRService:
             image_bytes,
             post_title=post_title,
             post_description=post_description,
+        )
+
+    def should_validate_card_upload(
+        self,
+        post_type: PostTypeEnum | str,
+        *,
+        category_name: str | None = None,
+        title: str | None = None,
+        description: str | None = None,
+    ) -> bool:
+        """Xác định bài đăng có thuộc diện kiểm tra chất lượng OCR thẻ trước khi lưu hay không."""
+        if not settings.OCR_ENABLED or not settings.CARD_UPLOAD_VALIDATION_ENABLED:
+            return False
+
+        scope = (settings.CARD_UPLOAD_VALIDATION_SCOPE or "found").strip().lower()
+        if scope in {"off", "none", "false", "0"}:
+            return False
+
+        post_type_str = str(getattr(post_type, "value", post_type)).strip().lower()
+        if scope == "found" and post_type_str != PostTypeEnum.found.value:
+            return False
+        if scope not in {"found", "all"}:
+            return False
+
+        return is_card_post_context(
+            category_name=category_name,
+            title=title,
+            description=description,
+        )
+
+    def evaluate_card_ocr_quality(
+        self,
+        parsed: ParsedCardInfo | None,
+        *,
+        min_confidence: float | None = None,
+    ) -> dict[str, Any]:
+        """
+        Đánh giá chất lượng OCR ảnh thẻ theo Mục 4:
+        1. Phải có tín hiệu OCR (không trống).
+        2. `ocr_confidence >= min_confidence` (mặc định 0.70).
+        3. Đọc được trường định danh tối thiểu theo `card_type`:
+           - cccd / student_card / bank_card / driver_license: bắt buộc có `card_number_hash`,
+             và nếu có danh sách bbox OCR thì phải định vị được ít nhất 1 vùng nhạy cảm để che mờ.
+           - other_card: có ít nhất 1 trong 2 (`card_number_hash` hoặc `holder_name_norm`).
+        """
+        threshold = (
+            float(min_confidence)
+            if min_confidence is not None
+            else float(settings.CARD_UPLOAD_MIN_OCR_CONFIDENCE)
+        )
+        min_pct = int(round(threshold * 100))
+
+        if parsed is None:
+            return {
+                "is_valid": False,
+                "reason_code": "ocr_unreadable",
+                "message": (
+                    "Không thể nhận diện chữ trên ảnh thẻ để tự động che thông tin nhạy cảm. "
+                    f"{_CARD_RETAKE_TIP}"
+                ),
+                "ocr_confidence": 0.0,
+                "card_type": "other_card",
+                "has_card_number": False,
+                "has_holder_name": False,
+            }
+
+        card_type = (parsed.card_type or "other_card").strip().lower()
+        conf = float(parsed.ocr_confidence or 0.0)
+        conf_pct = int(round(conf * 100))
+        has_number = bool(parsed.card_number_hash)
+        has_name = bool(parsed.holder_name_norm)
+        has_signal = bool(
+            (parsed.raw_ocr_text or "").strip()
+            or parsed.holder_name
+            or parsed.card_number_masked
+            or parsed.card_number_hash
+            or parsed.issuer_org
+        )
+
+        if not has_signal:
+            return {
+                "is_valid": False,
+                "reason_code": "ocr_unreadable",
+                "message": (
+                    f"Ảnh thẻ quá mờ hoặc không đọc được thông tin chữ trên thẻ. {_CARD_RETAKE_TIP}"
+                ),
+                "ocr_confidence": round(conf, 4),
+                "card_type": card_type,
+                "has_card_number": has_number,
+                "has_holder_name": has_name,
+            }
+
+        if conf < threshold:
+            return {
+                "is_valid": False,
+                "reason_code": "low_ocr_confidence",
+                "message": (
+                    f"Ảnh thẻ chưa đủ rõ nét (độ tin cậy OCR {conf_pct}%, yêu cầu tối thiểu {min_pct}%). "
+                    f"{_CARD_RETAKE_TIP}"
+                ),
+                "ocr_confidence": round(conf, 4),
+                "card_type": card_type,
+                "has_card_number": has_number,
+                "has_holder_name": has_name,
+            }
+
+        if card_type in SPECIFIC_CARD_TYPES:
+            if not has_number:
+                return {
+                    "is_valid": False,
+                    "reason_code": "missing_card_number",
+                    "message": (
+                        "Ảnh thẻ bị mờ nên AI chưa đọc được số thẻ / MSSV để đối chiếu và tự động che mờ bảo mật. "
+                        f"{_CARD_RETAKE_TIP}"
+                    ),
+                    "ocr_confidence": round(conf, 4),
+                    "card_type": card_type,
+                    "has_card_number": has_number,
+                    "has_holder_name": has_name,
+                }
+
+            meta = parsed.extracted_metadata if isinstance(parsed.extracted_metadata, dict) else {}
+            if "lines" in meta:
+                ocr_lines = ocr_lines_from_metadata(meta)
+                sensitive_boxes = classify_sensitive_ocr_boxes(ocr_lines, parsed)
+                if not sensitive_boxes:
+                    return {
+                        "is_valid": False,
+                        "reason_code": "no_sensitive_region_to_redact",
+                        "message": (
+                            "AI chưa định vị được vùng số nhạy cảm trên ảnh để tự động che mờ an toàn. "
+                            f"{_CARD_RETAKE_TIP}"
+                        ),
+                        "ocr_confidence": round(conf, 4),
+                        "card_type": card_type,
+                        "has_card_number": has_number,
+                        "has_holder_name": has_name,
+                    }
+        else:
+            if not has_number and not has_name:
+                return {
+                    "is_valid": False,
+                    "reason_code": "missing_card_identity",
+                    "message": (
+                        f"Ảnh thẻ chưa đọc rõ số thẻ hoặc họ tên chủ thẻ. {_CARD_RETAKE_TIP}"
+                    ),
+                    "ocr_confidence": round(conf, 4),
+                    "card_type": card_type,
+                    "has_card_number": has_number,
+                    "has_holder_name": has_name,
+                }
+
+        return {
+            "is_valid": True,
+            "reason_code": None,
+            "message": None,
+            "ocr_confidence": round(conf, 4),
+            "card_type": card_type,
+            "has_card_number": has_number,
+            "has_holder_name": has_name,
+        }
+
+    def validate_card_images_before_upload(
+        self,
+        images_bytes: list[bytes],
+        *,
+        post_type: PostTypeEnum | str,
+        title: str | None = None,
+        description: str | None = None,
+        category: Category | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        Cổng kiểm tra chất lượng ảnh thẻ trước khi upload Storage & tạo Post (Cách 1).
+        - Bỏ qua ngay nếu không phải ngữ cảnh thẻ hoặc ngoài phạm vi cấu hình.
+        - Với nhiều ảnh trong cùng bài, chỉ cần ít nhất 1 ảnh đạt chuẩn OCR & che mờ.
+        - Nếu tất cả ảnh đều không đạt, ném `CardImageValidationError` (422) hoặc
+          `CardValidationServiceUnavailableError` (503) nếu dịch vụ OCR tạm lỗi.
+        """
+        cat_name = getattr(category, "name", None) if category is not None else None
+        if not self.should_validate_card_upload(
+            post_type,
+            category_name=cat_name,
+            title=title,
+            description=description,
+        ):
+            return None
+
+        prompt_text, _ = build_detection_prompt(
+            category,
+            title=title,
+            description=description,
+        )
+
+        best_failure: dict[str, Any] | None = None
+        had_service_error = False
+        had_any_ocr_result = False
+
+        for raw_bytes in images_bytes:
+            crops: list[bytes] = []
+            try:
+                b64_str = base64.b64encode(raw_bytes).decode("ascii")
+                detections = dino_client.detect_objects(
+                    image_url_or_base64=f"data:image/jpeg;base64,{b64_str}",
+                    prompt_text=prompt_text,
+                    max_retries=1,
+                )
+                if detections:
+                    card_detections = [
+                        d
+                        for d in detections
+                        if is_card_candidate(
+                            label=getattr(d, "category", None) or getattr(d, "label", None),
+                            title=title,
+                            description=description,
+                            category_name=cat_name,
+                        )
+                    ]
+                    chosen = card_detections or detections
+                    for det in chosen:
+                        if det.bbox and len(det.bbox) == 4:
+                            crops.append(crop_image_bbox(raw_bytes, det.bbox))
+            except Exception as det_err:
+                logger.warning(
+                    "Pre-upload detector unavailable while validating card image; using full frame: %s",
+                    det_err,
+                )
+
+            if not crops:
+                crops = [raw_bytes]
+
+            for crop_bytes in crops:
+                try:
+                    parsed = card_ocr_engine.extract_card(
+                        crop_bytes,
+                        post_title=title,
+                        post_description=description,
+                    )
+                    had_any_ocr_result = True
+                except Exception as ocr_err:
+                    had_service_error = True
+                    logger.warning(
+                        "Pre-upload OCR engine error during card quality validation: %s",
+                        ocr_err,
+                    )
+                    continue
+
+                quality = self.evaluate_card_ocr_quality(parsed)
+                if quality["is_valid"]:
+                    return quality
+
+                if best_failure is None or float(quality.get("ocr_confidence", 0.0)) >= float(
+                    best_failure.get("ocr_confidence", 0.0)
+                ):
+                    best_failure = quality
+
+        if had_service_error and not had_any_ocr_result:
+            raise CardValidationServiceUnavailableError(
+                "Dịch vụ kiểm tra OCR ảnh thẻ đang tạm gián đoạn. Vui lòng thử lại sau ít giây."
+            )
+
+        failure = best_failure or self.evaluate_card_ocr_quality(None)
+        raise CardImageValidationError(
+            failure["message"] or f"Ảnh thẻ chưa đạt độ rõ để đọc OCR. {_CARD_RETAKE_TIP}",
+            reason_code=str(failure.get("reason_code") or "ocr_unreadable"),
+            details=failure,
         )
 
     def _load_crop_bytes(self, db: Session, obj: DetectedObject) -> bytes:
@@ -238,6 +532,10 @@ class OCRService:
             post.status == PostStatusEnum.closed and not can_view_closed_post(post, current_user)
         ):
             raise LookupError(f"Post {post_id} not found.")
+        if not can_view_post_ocr(post, current_user):
+            raise PermissionError(
+                "Chỉ chủ bài đăng hoặc quản trị viên mới có quyền xem thông tin OCR thẻ."
+            )
         records = card_ocr_repo.get_by_post_id(db, post_id)
         return {
             "post_id": post.id,

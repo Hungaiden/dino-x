@@ -17,6 +17,11 @@ def can_view_closed_post(post: Post, current_user: User | None) -> bool:
     return post.user_id is not None and post.user_id == current_user.id
 
 
+def can_view_post_ocr(post: Post, current_user: User | None) -> bool:
+    """Chỉ chủ bài đăng hoặc quản trị viên mới được xem thông tin OCR thẻ chi tiết (chống mạo nhận)."""
+    return can_view_closed_post(post, current_user)
+
+
 class PostRepository(CRUDBase[Post]):
     def create_post_with_images(
         self, db: Session, *, post_in: dict[str, Any], images_in: list[dict[str, Any]]
