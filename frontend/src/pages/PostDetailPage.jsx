@@ -646,8 +646,8 @@ const PostDetailPage = () => {
             )}
           </div>
 
-          {/* Card OCR Public Summary (PII-sanitized) */}
-          {cardOcrResults.length > 0 && (
+          {/* Card OCR Summary: Only owner & admin see extracted fields; others see privacy protection notice */}
+          {cardOcrResults.length > 0 ? (
             <div className="bg-white rounded-3xl border border-slate-200 p-6 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-base font-extrabold text-[#0d1c2e] flex items-center gap-2">
@@ -655,7 +655,7 @@ const PostDetailPage = () => {
                   Thông tin giấy tờ / thẻ đã trích xuất (AI OCR)
                 </h2>
                 <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#f0fdfa] border border-[#99f6e4] text-[11px] font-bold text-[#0f766e]">
-                  <Lock size={11} /> Đã che dữ liệu nhạy cảm
+                  <Lock size={11} /> Chỉ chủ bài đăng &amp; Admin thấy
                 </span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -689,6 +689,21 @@ const PostDetailPage = () => {
                 ))}
               </div>
             </div>
+          ) : (
+            post.has_card_ocr && (
+              <div className="bg-white rounded-3xl border border-slate-200 px-6 py-4 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 text-[#0d1c2e] font-semibold">
+                  <ShieldCheck size={17} className="text-[#0f766e] shrink-0" />
+                  <span>
+                    Thông tin giấy tờ / thẻ (AI OCR) đang được bảo mật — chỉ chủ bài đăng mới xem
+                    được để chống mạo nhận.
+                  </span>
+                </div>
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#f0fdfa] border border-[#99f6e4] text-[11px] font-bold text-[#0f766e]">
+                  <Lock size={11} /> Đã ẩn dữ liệu định danh
+                </span>
+              </div>
+            )
           )}
 
           {/* Interactive Route Map */}

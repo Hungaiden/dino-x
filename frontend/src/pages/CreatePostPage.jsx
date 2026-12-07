@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import {
+  AlertTriangle,
   ArrowLeft,
   Calendar,
   CreditCard,
@@ -17,6 +18,9 @@ import { createPost, extractApiErrorMessage, extractCardOCR, getCategories } fro
 import MapPicker from '../components/MapPicker';
 import { useAuth } from '../context/useAuth';
 import { CARD_TYPE_LABELS } from '../utils/formatters';
+
+const CARD_CONTEXT_REGEX =
+  /(giấy tờ|giay to|thẻ|the\s+(sv|sinh vien|hoc sinh|ngan hang|atm)|cccd|cmnd|căn cước|can cuoc|hộ chiếu|ho chieu|passport|bằng lái|bang lai|gplx|driver|id card|student card|bank card)/i;
 
 const toLocalDateTimeInputValue = (date) => {
   const pad = (n) => String(n).padStart(2, '0');
@@ -51,8 +55,20 @@ const CreatePostPage = () => {
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [cardValidationError, setCardValidationError] = useState('');
+  const imageSectionRef = useRef(null);
 
   const maxDateTime = useMemo(() => toLocalDateTimeInputValue(new Date()), []);
+  const selectedCategory = useMemo(
+    () => categories.find((cat) => String(cat.id) === String(categoryId)) || null,
+    [categories, categoryId]
+  );
+  const isCardContext = useMemo(() => {
+    const combined = [selectedCategory?.name, selectedCategory?.name_vi, title]
+      .filter(Boolean)
+      .join(' ');
+    return CARD_CONTEXT_REGEX.test(combined);
+  }, [selectedCategory, title]);
 
   useEffect(() => {
     fileItemsRef.current = fileItems;
@@ -88,6 +104,7 @@ const CreatePostPage = () => {
   const appendSelectedFiles = (rawList) => {
     const incoming = Array.from(rawList || []).filter((f) => f && f.type?.startsWith('image/'));
     if (!incoming.length) return;
+    setCardValidationError('');
     setFileItems((prev) => {
       const remainingSlots = Math.max(0, 5 - prev.length);
       if (remainingSlots === 0) return prev;
@@ -120,6 +137,7 @@ const CreatePostPage = () => {
       setOcrResult(null);
       setOcrSourceFileId(null);
     }
+    setCardValidationError('');
     setFileItems((prev) => prev.filter((_, i) => i !== idx));
   };
 
@@ -183,6 +201,7 @@ const CreatePostPage = () => {
 
     setSubmitting(true);
     setError('');
+    setCardValidationError('');
     try {
       const formData = new FormData();
       formData.append('post_type', postType);
@@ -203,12 +222,15 @@ const CreatePostPage = () => {
       const created = await createPost(formData, { runAsync: true, runMatching: true });
       navigate(`/posts/${created.id}`);
     } catch (err) {
-      setError(
-        extractApiErrorMessage(
-          err,
-          'Lỗi khi đăng tin. Vui lòng kiểm tra kết nối backend / Grounding DINO.'
-        )
+      const msg = extractApiErrorMessage(
+        err,
+        'Lỗi khi đăng tin. Vui lòng kiểm tra kết nối backend / Grounding DINO.'
       );
+      setError(msg);
+      if (err?.response?.status === 422) {
+        setCardValidationError(msg);
+        imageSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
     } finally {
       setSubmitting(false);
     }
@@ -424,7 +446,12 @@ const CreatePostPage = () => {
           </div>
 
           {/* Image Upload & Card OCR Assistant */}
-          <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+          <div
+            ref={imageSectionRef}
+            className={`bg-white rounded-2xl border p-5 space-y-4 transition-colors ${
+              cardValidationError ? 'border-red-300 ring-2 ring-red-100' : 'border-slate-200'
+            }`}
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-extrabold text-[#0d1c2e] uppercase tracking-wide">
@@ -450,6 +477,29 @@ const CreatePostPage = () => {
                 </button>
               )}
             </div>
+
+            {isCardContext && postType === 'found' && (
+              <div className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#f0fdfa] border border-[#99f6e4] text-xs text-[#0f766e]">
+                <ShieldCheck size={16} className="shrink-0 mt-0.5" />
+                <span>
+                  Với tin <strong>nhặt được giấy tờ/thẻ</strong>, hệ thống sẽ kiểm tra độ rõ OCR
+                  (tối thiểu 70% và đọc được số thẻ/MSSV) để tự động che mờ thông tin nhạy cảm
+                  trước khi đăng. Hãy chụp thẳng góc, đủ sáng và tránh chói bóng.
+                </span>
+              </div>
+            )}
+
+            {cardValidationError && (
+              <div className="flex items-start gap-2.5 px-3.5 py-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-[#b91c1c]">
+                <AlertTriangle size={16} className="shrink-0 mt-0.5 text-[#dc2626]" />
+                <div className="space-y-1">
+                  <div className="font-bold text-[#991b1b]">
+                    Ảnh thẻ chưa đạt độ rõ — vui lòng chụp lại ảnh khác
+                  </div>
+                  <p className="font-medium leading-relaxed">{cardValidationError}</p>
+                </div>
+              </div>
+            )}
 
             <label
               onDragOver={(e) => {
@@ -511,10 +561,38 @@ const CreatePostPage = () => {
             )}
 
             {ocrResult && (
-              <div className="p-4 rounded-xl bg-[#f0fdfa] border border-[#99f6e4] space-y-1.5 text-xs">
-                <div className="font-bold text-[#0f766e] flex items-center gap-1.5">
-                  <Sparkles size={14} /> Kết quả AI OCR thẻ (đã tự động che số nhạy cảm PII):
+              <div
+                className={`p-4 rounded-xl border space-y-2 text-xs ${
+                  ocrResult.is_quality_valid === false
+                    ? 'bg-amber-50 border-amber-200'
+                    : 'bg-[#f0fdfa] border-[#99f6e4]'
+                }`}
+              >
+                <div
+                  className={`font-bold flex items-center gap-1.5 ${
+                    ocrResult.is_quality_valid === false ? 'text-amber-800' : 'text-[#0f766e]'
+                  }`}
+                >
+                  {ocrResult.is_quality_valid === false ? (
+                    <>
+                      <AlertTriangle size={14} /> Ảnh thẻ chưa đạt chuẩn rõ nét OCR (
+                      {Math.round((ocrResult.ocr_confidence || 0) * 100)}%)
+                    </>
+                  ) : (
+                    <>
+                      <Sparkles size={14} /> Kết quả AI OCR thẻ — Đạt chuẩn rõ nét (
+                      {Math.round((ocrResult.ocr_confidence || 0) * 100)}%):
+                    </>
+                  )}
                 </div>
+                {ocrResult.is_quality_valid === false && ocrResult.quality_message && (
+                  <p className="text-amber-900 leading-relaxed">
+                    {ocrResult.quality_message}
+                    {postType === 'lost'
+                      ? ' (Với tin bị mất, bạn vẫn có thể đăng và ghi thêm họ tên / 4 số cuối vào mô tả.)'
+                      : ''}
+                  </p>
+                )}
                 <div className="text-[#0d1c2e] grid sm:grid-cols-2 gap-1">
                   <span>
                     <strong>Loại thẻ:</strong>{' '}
@@ -591,7 +669,10 @@ const CreatePostPage = () => {
             >
               {submitting ? (
                 <>
-                  <Loader2 size={17} className="animate-spin" /> Đang tải ảnh lên...
+                  <Loader2 size={17} className="animate-spin" />{' '}
+                  {isCardContext && postType === 'found'
+                    ? 'Đang kiểm tra độ rõ ảnh thẻ & đăng tin...'
+                    : 'Đang tải ảnh lên...'}
                 </>
               ) : (
                 <>
