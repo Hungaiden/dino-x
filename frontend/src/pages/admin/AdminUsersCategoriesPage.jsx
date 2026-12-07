@@ -56,6 +56,7 @@ const AdminUsersCategoriesPage = () => {
   const [catName, setCatName] = useState('');
   const [catNameVi, setCatNameVi] = useState('');
   const [catIcon, setCatIcon] = useState('');
+  const [catModalError, setCatModalError] = useState('');
   const [creatingCat, setCreatingCat] = useState(false);
 
   useEffect(() => {
@@ -79,7 +80,13 @@ const AdminUsersCategoriesPage = () => {
             skip: page * PAGE_SIZE,
             limit: PAGE_SIZE,
           }).then((uRes) => {
-            if (!cancelled) setUsersData(uRes);
+            if (cancelled) return;
+            const total = Number(uRes?.total ?? (uRes?.items || []).length);
+            if (page > 0 && (uRes?.items || []).length === 0 && total > 0) {
+              setPage(Math.max(0, Math.ceil(total / PAGE_SIZE) - 1));
+              return;
+            }
+            setUsersData(uRes);
           })
         : getAdminCategories().then((cRes) => {
             if (!cancelled) setCategories(Array.isArray(cRes) ? cRes : []);
@@ -153,6 +160,7 @@ const AdminUsersCategoriesPage = () => {
   const handleCreateCategory = async (e) => {
     e.preventDefault();
     setCreatingCat(true);
+    setCatModalError('');
     try {
       await createCategory({
         name: catName.trim(),
@@ -163,10 +171,11 @@ const AdminUsersCategoriesPage = () => {
       setCatName('');
       setCatNameVi('');
       setCatIcon('');
+      setCatModalError('');
       setNotice('Đã thêm danh mục đồ vật mới.');
       triggerReload();
     } catch (err) {
-      setNotice(extractApiErrorMessage(err, 'Không thể thêm danh mục.'));
+      setCatModalError(extractApiErrorMessage(err, 'Không thể thêm danh mục.'));
     } finally {
       setCreatingCat(false);
     }
@@ -202,7 +211,10 @@ const AdminUsersCategoriesPage = () => {
 
         <button
           type="button"
-          onClick={() => setCatModalOpen(true)}
+          onClick={() => {
+            setCatModalError('');
+            setCatModalOpen(true);
+          }}
           className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#0f766e] hover:bg-[#005c55] text-white text-xs font-bold cursor-pointer"
         >
           <Plus size={15} /> Thêm danh mục mới
@@ -472,9 +484,17 @@ const AdminUsersCategoriesPage = () => {
       {/* Accessible Create Category Modal */}
       <Modal
         open={catModalOpen}
-        onClose={() => setCatModalOpen(false)}
+        onClose={() => {
+          setCatModalOpen(false);
+          setCatModalError('');
+        }}
         title="Thêm danh mục đồ vật mới"
       >
+        {catModalError && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-[#dc2626]">
+            {catModalError}
+          </div>
+        )}
         <form onSubmit={handleCreateCategory} className="space-y-4">
           <div>
             <label className="block text-xs font-bold mb-1">Tên tiếng Việt</label>

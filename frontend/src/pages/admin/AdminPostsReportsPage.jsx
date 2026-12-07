@@ -91,14 +91,26 @@ const AdminPostsReportsPage = () => {
       tab === 'reports'
         ? getAdminReports(params).then((repRes) => {
             if (cancelled) return;
-            setReports(repRes.items || []);
-            setReportsTotal(Number(repRes.total ?? (repRes.items || []).length));
+            const repItems = repRes.items || [];
+            const repTotal = Number(repRes.total ?? repItems.length);
+            if (page > 0 && repItems.length === 0 && repTotal > 0) {
+              setPage(Math.max(0, Math.ceil(repTotal / PAGE_SIZE) - 1));
+              return;
+            }
+            setReports(repItems);
+            setReportsTotal(repTotal);
             setPendingReportsCount(Number(repRes.pending_count ?? 0));
           })
         : listPosts({ ...params, status: tab }).then((postRes) => {
             if (cancelled) return;
-            setPosts(postRes.items || []);
-            setPostsTotal(Number(postRes.total ?? (postRes.items || []).length));
+            const postItems = postRes.items || [];
+            const postTotal = Number(postRes.total ?? postItems.length);
+            if (page > 0 && postItems.length === 0 && postTotal > 0) {
+              setPage(Math.max(0, Math.ceil(postTotal / PAGE_SIZE) - 1));
+              return;
+            }
+            setPosts(postItems);
+            setPostsTotal(postTotal);
           });
 
     fetcher

@@ -36,7 +36,10 @@ const FeedPage = () => {
   const rawPage = Number.parseInt(searchParams.get('page') || '0', 10);
   const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 0;
 
-  const [searchInput, setSearchInput] = useState(urlQuery);
+  const [searchDraft, setSearchDraft] = useState({ baseUrlQuery: urlQuery, value: urlQuery });
+  const searchInput = searchDraft.baseUrlQuery === urlQuery ? searchDraft.value : urlQuery;
+  const setSearchInput = (nextValue) =>
+    setSearchDraft({ baseUrlQuery: urlQuery, value: nextValue });
 
   const updateUrlParams = (patch) => {
     const next = new URLSearchParams(searchParams);
@@ -58,6 +61,7 @@ const FeedPage = () => {
       if (trimmed) next.set('q', trimmed);
       else next.delete('q');
       next.delete('page');
+      setSearchDraft({ baseUrlQuery: trimmed, value: trimmed });
       setSearchParams(next, { replace: true });
     }, 300);
     return () => window.clearTimeout(timer);

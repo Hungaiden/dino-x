@@ -27,6 +27,7 @@ const LoginPage = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const redirectTo = getSafeRedirect(location.state?.from);
+  const redirectNotice = typeof location.state?.notice === 'string' ? location.state.notice : '';
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -148,6 +149,12 @@ const LoginPage = () => {
               Chào mừng bạn quay lại hệ thống TìmLại.
             </p>
           </div>
+
+          {redirectNotice && !error && (
+            <div className="mb-4 px-4 py-3 rounded-xl bg-[#f0fdfa] border border-[#99f6e4] text-xs font-semibold text-[#0f766e]">
+              {redirectNotice}
+            </div>
+          )}
 
           {error && (
             <div className="mb-4 px-4 py-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-[#dc2626]">

@@ -164,6 +164,7 @@ const PostDetailPage = () => {
   // Confirmation modal/note state
   const [confirmTarget, setConfirmTarget] = useState(null);
   const [verificationNote, setVerificationNote] = useState('');
+  const [confirmModalError, setConfirmModalError] = useState('');
   const [actionBusyId, setActionBusyId] = useState(null);
   const [feedback, setFeedback] = useState('');
 
@@ -171,6 +172,7 @@ const PostDetailPage = () => {
   const [reportOpen, setReportOpen] = useState(false);
   const [reportReason, setReportReason] = useState('pii_exposure');
   const [reportDetails, setReportDetails] = useState('');
+  const [reportModalError, setReportModalError] = useState('');
   const [reportBusy, setReportBusy] = useState(false);
 
   const fetchMatchesForPost = useCallback(
@@ -356,10 +358,12 @@ const PostDetailPage = () => {
     e.preventDefault();
     if (!confirmTarget) return;
     setActionBusyId(confirmTarget.match_id);
+    setConfirmModalError('');
     try {
       const res = await confirmMatch(confirmTarget.match_id, verificationNote.trim() || null);
       setConfirmTarget(null);
       setVerificationNote('');
+      setConfirmModalError('');
       setFeedback(
         res.contact_unlocked
           ? 'Cả hai bên đã xác nhận khớp! Thông tin liên hệ đã được mở khóa.'
@@ -367,7 +371,7 @@ const PostDetailPage = () => {
       );
       reloadDetail();
     } catch (err) {
-      setFeedback(extractApiErrorMessage(err, 'Không thể gửi xác nhận khớp.'));
+      setConfirmModalError(extractApiErrorMessage(err, 'Không thể gửi xác nhận khớp.'));
     } finally {
       setActionBusyId(null);
     }
@@ -406,13 +410,15 @@ const PostDetailPage = () => {
       return;
     }
     setReportBusy(true);
+    setReportModalError('');
     try {
       await reportPost(postId, { reason: reportReason, details: reportDetails.trim() || null });
       setReportOpen(false);
       setReportDetails('');
+      setReportModalError('');
       setFeedback('Đã gửi báo cáo vi phạm cho Quản trị viên kiểm duyệt. Cảm ơn bạn!');
     } catch (err) {
-      setFeedback(extractApiErrorMessage(err, 'Không thể gửi báo cáo vi phạm.'));
+      setReportModalError(extractApiErrorMessage(err, 'Không thể gửi báo cáo vi phạm.'));
     } finally {
       setReportBusy(false);
     }
@@ -481,7 +487,7 @@ const PostDetailPage = () => {
         </Link>
         <div className="flex items-center gap-2">
           <span className="text-xs font-bold text-[#64748b]">{formatShortCode(post.id)}</span>
-          {!isOwner && (
+          {!isOwner && post.status !== 'closed' && (
             <button
               type="button"
               onClick={() => {
@@ -489,6 +495,7 @@ const PostDetailPage = () => {
                   navigate('/login', { state: { from: `/posts/${postId}` } });
                   return;
                 }
+                setReportModalError('');
                 setReportOpen(true);
               }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-white hover:border-red-300 hover:text-[#dc2626] text-xs font-bold text-[#475569] transition-colors cursor-pointer"
@@ -893,7 +900,7 @@ const PostDetailPage = () => {
                 : 'Chỉ hiển thị khi chủ đồ đã bấm xác minh đúng món đồ này kèm đặc điểm bí mật để bạn đối chiếu và mở khóa liên hệ.'}
             </p>
           </div>
-          {canViewAiMatches && (
+          {canViewAiMatches && post.status === 'active' && (
             <button
               type="button"
               onClick={handleRunMatching}
@@ -1098,6 +1105,11 @@ const PostDetailPage = () => {
                         <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
                         Đã hoàn tất bàn giao đồ thành công.
                       </div>
+                    ) : post.status !== 'active' || cp.status !== 'active' ? (
+                      <div className="pt-2 border-t border-slate-100 flex items-center gap-1.5 text-xs font-semibold text-[#64748b]">
+                        <Lock size={13} className="shrink-0" />
+                        Một trong hai bài đăng không còn hoạt động nên không thể tiếp tục xác nhận.
+                      </div>
                     ) : (
                       <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
                         {!isConfirmed ? (
@@ -1109,11 +1121,14 @@ const PostDetailPage = () => {
                             <button
                               type="button"
                               disabled={actionBusyId === item.match_id}
-                              onClick={() =>
-                                canViewFoundClaims
-                                  ? handleDirectApproveClaim(item.match_id)
-                                  : setConfirmTarget(item)
-                              }
+                              onClick={() => {
+                                if (canViewFoundClaims) {
+                                  handleDirectApproveClaim(item.match_id);
+                                } else {
+                                  setConfirmModalError('');
+                                  setConfirmTarget(item);
+                                }
+                              }}
                               className="flex-1 py-2 px-3 rounded-xl bg-[#0f766e] hover:bg-[#005c55] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
                             >
                               <CheckCircle2 size={14} />{' '}
@@ -1181,13 +1196,21 @@ const PostDetailPage = () => {
       {/* Confirm Match with Verification Note Modal */}
       <Modal
         open={Boolean(confirmTarget)}
-        onClose={() => setConfirmTarget(null)}
+        onClose={() => {
+          setConfirmTarget(null);
+          setConfirmModalError('');
+        }}
         title="Xác minh quyền sở hữu để mở khóa liên hệ"
       >
         <p className="text-xs text-[#64748b] leading-relaxed">
           Cung cấp 1–2 đặc điểm bí mật chỉ chủ nhân mới biết (VD: vật bên trong ví, hình nền điện
           thoại, 4 số cuối thẻ) để đối phương kiểm chứng và đồng ý mở khóa SĐT 2 chiều.
         </p>
+        {confirmModalError && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-[#dc2626]">
+            {confirmModalError}
+          </div>
+        )}
         <form onSubmit={handleConfirmMatch} className="space-y-4">
           <textarea
             rows={3}
@@ -1200,7 +1223,10 @@ const PostDetailPage = () => {
           <div className="flex justify-end gap-2">
             <button
               type="button"
-              onClick={() => setConfirmTarget(null)}
+              onClick={() => {
+                setConfirmTarget(null);
+                setConfirmModalError('');
+              }}
               className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold text-[#475569] cursor-pointer"
             >
               Hủy
@@ -1219,10 +1245,18 @@ const PostDetailPage = () => {
       {/* Report Violation Modal */}
       <Modal
         open={reportOpen}
-        onClose={() => setReportOpen(false)}
+        onClose={() => {
+          setReportOpen(false);
+          setReportModalError('');
+        }}
         title="Báo cáo vi phạm bài đăng"
         titleIcon={<AlertTriangle size={18} className="text-[#dc2626]" />}
       >
+        {reportModalError && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-[#dc2626]">
+            {reportModalError}
+          </div>
+        )}
         <form onSubmit={handleSubmitReport} className="space-y-4">
           <div>
             <label className="block text-xs font-bold text-[#3e4947] mb-1.5">Lý do báo cáo</label>

@@ -57,7 +57,7 @@ const POSTS_PAGE_SIZE = 20;
 const NOTIFS_PAGE_SIZE = 20;
 
 const MyPostsPage = () => {
-  const { user, isAuthenticated, loading: authLoading, updateProfile } = useAuth();
+  const { user, isAuthenticated, loading: authLoading, updateProfile, logout } = useAuth();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -77,7 +77,11 @@ const MyPostsPage = () => {
   const [postsPage, setPostsPage] = useState(0);
   const [myMatches, setMyMatches] = useState([]);
   const [claimRoleChoice, setClaimRoleChoice] = useState({ matchId: '', tab: 'found' });
-  const [matchStatusFilter, setMatchStatusFilter] = useState('all');
+  const [matchFilterChoice, setMatchFilterChoice] = useState({ matchId: '', filter: 'all' });
+  const matchStatusFilter =
+    matchFilterChoice.matchId === targetMatchId ? matchFilterChoice.filter : 'all';
+  const setMatchStatusFilter = (nextFilter) =>
+    setMatchFilterChoice({ matchId: targetMatchId, filter: nextFilter });
   const [loadedKey, setLoadedKey] = useState('');
   const [reloadTick, setReloadTick] = useState(0);
   const [loadError, setLoadError] = useState('');
@@ -99,6 +103,7 @@ const MyPostsPage = () => {
   const [editTitle, setEditTitle] = useState('');
   const [editDesc, setEditDesc] = useState('');
   const [editLocation, setEditLocation] = useState('');
+  const [editModalError, setEditModalError] = useState('');
 
   // Profile & password forms (derive defaults from user without sync setState in effect)
   const [profileDraft, setProfileDraft] = useState({ userId: null, name: null, phone: null });
@@ -118,8 +123,11 @@ const MyPostsPage = () => {
   // Confirm match modal with verification_note
   const [confirmingMatch, setConfirmingMatch] = useState(null);
   const [verifyNote, setVerifyNote] = useState('');
+  const [confirmModalError, setConfirmModalError] = useState('');
 
-  const requestKey = isAuthenticated ? `${user?.id || ''}|${postsPage}|${reloadTick}` : '';
+  const requestKey = isAuthenticated
+    ? `${user?.id || ''}|${postsPage}|${targetMatchId}|${reloadTick}`
+    : '';
 
   useEffect(() => {
     if (!isAuthenticated) return undefined;
@@ -131,8 +139,14 @@ const MyPostsPage = () => {
     ])
       .then(([postsRes, matchesRes]) => {
         if (cancelled) return;
-        setMyPosts(postsRes.items || []);
-        setPostsTotal(Number(postsRes.total ?? (postsRes.items || []).length));
+        const postItems = postsRes.items || [];
+        const totalPosts = Number(postsRes.total ?? postItems.length);
+        if (postsPage > 0 && postItems.length === 0 && totalPosts > 0) {
+          setPostsPage(Math.max(0, Math.ceil(totalPosts / POSTS_PAGE_SIZE) - 1));
+          return;
+        }
+        setMyPosts(postItems);
+        setPostsTotal(totalPosts);
         setMyMatches(matchesRes.items || []);
         setLoadError('');
         setLoadedKey(requestKey);
@@ -195,8 +209,14 @@ const MyPostsPage = () => {
     })
       .then((res) => {
         if (cancelled) return;
-        setNotifications(res?.items || []);
-        setNotifTotal(Number(res?.total ?? (res?.items || []).length));
+        const notifItems = res?.items || [];
+        const totalNotifs = Number(res?.total ?? notifItems.length);
+        if (notifPage > 0 && notifItems.length === 0 && totalNotifs > 0) {
+          setNotifPage(Math.max(0, Math.ceil(totalNotifs / NOTIFS_PAGE_SIZE) - 1));
+          return;
+        }
+        setNotifications(notifItems);
+        setNotifTotal(totalNotifs);
         setNotifUnreadCount(Number(res?.unread_count || 0));
         setNotifLoadedKey(notifRequestKey);
       })
@@ -312,6 +332,7 @@ const MyPostsPage = () => {
     e.preventDefault();
     if (!editingPost) return;
     setBusy(true);
+    setEditModalError('');
     try {
       await updatePost(editingPost.id, {
         title: editTitle.trim(),
@@ -319,10 +340,11 @@ const MyPostsPage = () => {
         location_name: editLocation.trim(),
       });
       setEditingPost(null);
+      setEditModalError('');
       setNotice('Đã cập nhật nội dung bài đăng.');
       await loadWorkspace();
     } catch (err) {
-      setNotice(extractApiErrorMessage(err, 'Lỗi khi cập nhật bài đăng.'));
+      setEditModalError(extractApiErrorMessage(err, 'Lỗi khi cập nhật bài đăng.'));
     } finally {
       setBusy(false);
     }
@@ -376,10 +398,12 @@ const MyPostsPage = () => {
     e.preventDefault();
     if (!confirmingMatch) return;
     setActionBusyId(confirmingMatch.match_id);
+    setConfirmModalError('');
     try {
       const res = await confirmMatch(confirmingMatch.match_id, verifyNote.trim() || null);
       setConfirmingMatch(null);
       setVerifyNote('');
+      setConfirmModalError('');
       setNotice(
         res.contact_unlocked
           ? 'Cả hai bên đã đồng thuận! SĐT & Email liên hệ đã được mở khóa.'
@@ -387,7 +411,7 @@ const MyPostsPage = () => {
       );
       await loadWorkspace();
     } catch (err) {
-      setNotice(extractApiErrorMessage(err, 'Không thể xác nhận.'));
+      setConfirmModalError(extractApiErrorMessage(err, 'Không thể xác nhận.'));
     } finally {
       setActionBusyId(null);
     }
@@ -440,9 +464,15 @@ const MyPostsPage = () => {
       await changePassword({ current_password: currPw, new_password: newPw });
       setCurrPw('');
       setNewPw('');
-      setNotice(
-        'Đổi mật khẩu thành công. Các phiên đăng nhập cũ đã hết hiệu lực — vui lòng đăng nhập lại bằng mật khẩu mới.'
-      );
+      logout();
+      navigate('/login', {
+        replace: true,
+        state: {
+          from: '/my-posts?tab=profile',
+          notice:
+            'Đổi mật khẩu thành công. Các phiên đăng nhập cũ đã hết hiệu lực — vui lòng đăng nhập lại bằng mật khẩu mới.',
+        },
+      });
     } catch (err) {
       setNotice(extractApiErrorMessage(err, 'Mật khẩu hiện tại không đúng.'));
     } finally {
@@ -456,6 +486,9 @@ const MyPostsPage = () => {
         (m.status === 'confirmed' &&
           (m.my_post_status === 'resolved' || m.counterpart_post?.status === 'resolved'))
     );
+  const handoverResolvedPostIds = new Set(
+    myMatches.filter((m) => isMatchResolved(m)).map((m) => String(m.my_post_id))
+  );
 
   const incomingClaims = myMatches.filter((m) => m.my_post_type === 'found');
   const sentClaims = myMatches.filter((m) => m.my_post_type === 'lost');
@@ -935,17 +968,26 @@ const MyPostsPage = () => {
                               Hai bên đã hoàn tất bàn giao đồ — cả hai bài đăng đã chuyển sang trạng
                               thái Đã trao trả.
                             </div>
+                          ) : m.my_post_status !== 'active' || cp.status !== 'active' ? (
+                            <div className="pt-2 border-t border-slate-100 flex items-center gap-2 text-xs font-semibold text-[#64748b]">
+                              <Lock size={14} className="shrink-0" />
+                              Một trong hai bài đăng không còn hoạt động nên không thể tiếp tục xác
+                              nhận hoặc bàn giao.
+                            </div>
                           ) : (
                             <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-slate-100">
                               {!isConfirmed && !m.my_confirmed && (
                                 <button
                                   type="button"
                                   disabled={actionBusyId === m.match_id}
-                                  onClick={() =>
-                                    isMyFoundPost
-                                      ? handleDirectApproveClaim(m.match_id)
-                                      : setConfirmingMatch(m)
-                                  }
+                                  onClick={() => {
+                                    if (isMyFoundPost) {
+                                      handleDirectApproveClaim(m.match_id);
+                                    } else {
+                                      setConfirmModalError('');
+                                      setConfirmingMatch(m);
+                                    }
+                                  }}
                                   className="px-4 py-2 rounded-xl bg-[#0f766e] hover:bg-[#005c55] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                                 >
                                   <CheckCircle2 size={14} />{' '}
@@ -1245,6 +1287,11 @@ const MyPostsPage = () => {
                               >
                                 Đánh dấu đã trả
                               </button>
+                            ) : p.has_confirmed_handover ||
+                              handoverResolvedPostIds.has(String(p.id)) ? (
+                              <span className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold">
+                                <CheckCircle2 size={12} /> Đã bàn giao xong
+                              </span>
                             ) : (
                               <button
                                 type="button"
@@ -1259,6 +1306,7 @@ const MyPostsPage = () => {
                               type="button"
                               disabled={actionBusyId === p.id}
                               onClick={() => {
+                                setEditModalError('');
                                 setEditingPost(p);
                                 setEditTitle(p.title);
                                 setEditDesc(p.description || '');
@@ -1413,9 +1461,17 @@ const MyPostsPage = () => {
       {/* Edit Post Modal */}
       <Modal
         open={Boolean(editingPost)}
-        onClose={() => setEditingPost(null)}
+        onClose={() => {
+          setEditingPost(null);
+          setEditModalError('');
+        }}
         title="Chỉnh sửa bài đăng"
       >
+        {editModalError && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-[#dc2626]">
+            {editModalError}
+          </div>
+        )}
         <form onSubmit={handleSaveEditPost} className="space-y-4">
           <div>
             <label className="block text-xs font-bold mb-1">Tiêu đề</label>
@@ -1451,7 +1507,10 @@ const MyPostsPage = () => {
           <div className="flex justify-end gap-2">
             <button
               type="button"
-              onClick={() => setEditingPost(null)}
+              onClick={() => {
+                setEditingPost(null);
+                setEditModalError('');
+              }}
               className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold cursor-pointer"
             >
               Hủy
@@ -1470,9 +1529,17 @@ const MyPostsPage = () => {
       {/* Confirm Match Note Modal */}
       <Modal
         open={Boolean(confirmingMatch)}
-        onClose={() => setConfirmingMatch(null)}
+        onClose={() => {
+          setConfirmingMatch(null);
+          setConfirmModalError('');
+        }}
         title="Xác nhận khớp 2 chiều"
       >
+        {confirmModalError && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-[#dc2626]">
+            {confirmModalError}
+          </div>
+        )}
         <form onSubmit={handleConfirmMatchSubmit} className="space-y-4">
           <p className="text-xs text-[#64748b]">
             Nhập ghi chú hoặc đặc điểm bí mật để đối phương đối soát (có thể để trống nếu bạn đang
@@ -1489,7 +1556,10 @@ const MyPostsPage = () => {
           <div className="flex justify-end gap-2">
             <button
               type="button"
-              onClick={() => setConfirmingMatch(null)}
+              onClick={() => {
+                setConfirmingMatch(null);
+                setConfirmModalError('');
+              }}
               className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-bold cursor-pointer"
             >
               Hủy

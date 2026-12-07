@@ -22,14 +22,21 @@ export const AuthProvider = ({ children }) => {
     }
     try {
       const me = await getCurrentUser();
+      if (localStorage.getItem(AUTH_TOKEN_KEY) !== token) {
+        return null;
+      }
       setUser(me);
       return me;
-    } catch {
-      localStorage.removeItem(AUTH_TOKEN_KEY);
-      setUser(null);
+    } catch (err) {
+      if (err?.response?.status === 401 && localStorage.getItem(AUTH_TOKEN_KEY) === token) {
+        localStorage.removeItem(AUTH_TOKEN_KEY);
+        setUser(null);
+      }
       return null;
     } finally {
-      setLoading(false);
+      if (localStorage.getItem(AUTH_TOKEN_KEY) === token || !localStorage.getItem(AUTH_TOKEN_KEY)) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -40,14 +47,20 @@ export const AuthProvider = ({ children }) => {
 
     getCurrentUser()
       .then((me) => {
-        if (active) setUser(me);
+        if (active && localStorage.getItem(AUTH_TOKEN_KEY) === token) {
+          setUser(me);
+        }
       })
-      .catch(() => {
-        localStorage.removeItem(AUTH_TOKEN_KEY);
-        if (active) setUser(null);
+      .catch((err) => {
+        if (err?.response?.status === 401 && localStorage.getItem(AUTH_TOKEN_KEY) === token) {
+          localStorage.removeItem(AUTH_TOKEN_KEY);
+          if (active) setUser(null);
+        }
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (active && localStorage.getItem(AUTH_TOKEN_KEY) === token) {
+          setLoading(false);
+        }
       });
 
     return () => {
@@ -61,6 +74,11 @@ export const AuthProvider = ({ children }) => {
       setLoading(false);
     };
     const handleStorageChange = (event) => {
+      if (event.key === null) {
+        setUser(null);
+        setLoading(false);
+        return;
+      }
       if (event.key !== AUTH_TOKEN_KEY) return;
       if (!event.newValue) {
         setUser(null);
