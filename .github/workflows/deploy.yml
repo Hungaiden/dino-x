@@ -1,0 +1,73 @@
+name: Deploy to Production VPS
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      rebuild_ai:
+        description: "Force rebuild heavy AI containers (gdino, ocr)"
+        required: false
+        type: boolean
+        default: false
+      run_migrations:
+        description: "Run alembic upgrade head after restart"
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to dinox-server (timlai.io.vn)
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Validate required SSH secrets
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          if [ -z "$VPS_HOST" ] || [ -z "$VPS_USER" ] || [ -z "$VPS_SSH_KEY" ]; then
+            echo "::error::Missing required GitHub Secrets: VPS_HOST, VPS_USER, and VPS_SSH_KEY must all be configured."
+            exit 1
+          fi
+
+      - name: Deploy via SSH to production VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_APP_DIR: ${{ secrets.VPS_APP_DIR }}
+          REBUILD_AI: ${{ inputs.rebuild_ai || 'false' }}
+          RUN_MIGRATIONS: ${{ inputs.run_migrations == false && 'false' || 'true' }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          KEY_PATH="$HOME/.ssh/deploy_key"
+          trap 'rm -f "$KEY_PATH"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+
+          SSH_PORT="${VPS_PORT:-22}"
+          ssh -i "$KEY_PATH" \
+            -p "$SSH_PORT" \
+            -o StrictHostKeyChecking=accept-new \
+            -o ConnectTimeout=15 \
+            "${VPS_USER}@${VPS_HOST}" \
+            "VPS_APP_DIR='${VPS_APP_DIR}' REBUILD_AI='${REBUILD_AI}' RUN_MIGRATIONS='${RUN_MIGRATIONS}' FRONTEND_PORT='8080' bash -s" \
+            < scripts/deploy_vps.sh
