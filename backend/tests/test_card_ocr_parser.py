@@ -400,6 +400,149 @@ def test_student_card_without_birth_date_never_falls_back_to_academic_cohort():
     assert info.extracted_metadata.get("academic_cohort") == "2021-2025"
 
 
+def test_student_card_extracts_issuer_when_lines_reversed_bottom_to_top():
+    # Bug thực tế: thẻ dọc ĐH Văn Lang / ĐH Văn Hiến khi bị đọc ngược từ dưới lên
+    # (MSSV ở dòng 0, tên trường ở dòng cuối) vẫn phải trích xuất được issuer_org
+    vlu_lines = [
+        OCRLine("MSSV: 187DH10695", 0.92),
+        OCRLine("KHÓA HỌC: 2018-2022", 0.90),
+        OCRLine("NGUYỄN TRỊNH QUỲNH NHI", 0.91),
+        OCRLine("THIẾT KẾ ĐỒ HỌA", 0.89),
+        OCRLine("THỂ SINH VIÊN", 0.88),
+        OCRLine("Đạo đức - Ý chí - Sáng tạo", 0.85),
+        OCRLine("TRƯỜNG ĐẠI HỌC VĂN LANG", 0.93),
+    ]
+    vlu_info = parse_card_ocr_lines(vlu_lines, post_title="Nhặt được thẻ sinh viên")
+    assert vlu_info.card_type == "student_card"
+    assert vlu_info.issuer_org == "Trường Đại học Văn Lang"
+    assert vlu_info.holder_name == "NGUYỄN TRỊNH QUỲNH NHI"
+    assert vlu_info.card_number_masked == "187DH10695"
+
+    vhu_lines = [
+        OCRLine("MSSV: 151A140823", 0.92),
+        OCRLine("LOẠI HÌNH ĐÀO TẠO: CHÍNH QUY", 0.90),
+        OCRLine("KHÓA HỌC: 2015-2019", 0.90),
+        OCRLine("KHOA: NN & VHNN", 0.88),
+        OCRLine("NGÀY SINH: 02/09/1997", 0.92),
+        OCRLine("LÊ THỊ THANH HIỀN", 0.91),
+        OCRLine("THỂ SINH VIÊN", 0.89),
+        OCRLine("TRƯỜNG ĐẠI HỌC VĂN HIẾN", 0.93),
+    ]
+    vhu_info = parse_card_ocr_lines(vhu_lines, post_title="Nhặt được thẻ sinh viên")
+    assert vhu_info.card_type == "student_card"
+    assert vhu_info.issuer_org == "Trường Đại học Văn Hiến"
+    assert vhu_info.holder_name == "LÊ THỊ THANH HIỀN"
+    assert vhu_info.card_number_masked == "151A140823"
+
+
+def test_upright_van_lang_card_does_not_confuse_major_with_holder_name():
+    # Thẻ dọc ĐH Văn Lang đọc đúng thứ tự từ trên xuống:
+    # 'THIẾT KẾ ĐỒ HỌA' nằm ngay dưới 'THẺ SINH VIÊN', KHÔNG được nhận nhầm thành tên sinh viên!
+    lines = [
+        OCRLine("TRƯỜNG ĐẠI HỌC VĂN LANG", 0.94),
+        OCRLine("Đạo đức - Ý chí - Sáng tạo", 0.87),
+        OCRLine("THẺ SINH VIÊN", 0.91),
+        OCRLine("THIẾT KẾ ĐỒ HỌA", 0.92),
+        OCRLine("NGUYỄN TRỊNH QUỲNH NHI", 0.93),
+        OCRLine("KHÓA HỌC: 2018-2022", 0.91),
+        OCRLine("MSSV: 187DH10695", 0.95),
+    ]
+    info = parse_card_ocr_lines(lines, post_title="Nhặt được thẻ sinh viên")
+    assert info.card_type == "student_card"
+    assert info.issuer_org == "Trường Đại học Văn Lang"
+    assert info.holder_name == "NGUYỄN TRỊNH QUỲNH NHI"
+    assert info.card_number_masked == "187DH10695"
+
+
+def test_unknown_university_khoa_hoc_va_cong_nghe_not_mapped_to_hutech_or_slogan():
+    # Bug thực tế bài 10bf6667: 'TRƯỜNG ĐẠI HỌC KHOA HỌC VÀ CÔNG NGHỆ' không có trong từ điển
+    # tuyệt đối KHÔNG được ép nhầm sang HUTECH TP.HCM và KHÔNG dính dòng khẩu hiệu!
+    lines = [
+        OCRLine("TRƯỜNG ĐẠI HỌC KHOA HỌC VÀ CÔNG NGHỆ", 0.94),
+        OCRLine("ĐẠO ĐỨC - TRI THỨC - SÁNG TẠO", 0.89),
+        OCRLine("THỂ SINH VIÊN", 0.90),
+        OCRLine("Họ và tên", 0.90),
+        OCRLine("NGUYỄN VĂN MINH", 0.93),
+        OCRLine("Mã sinh viên : 22123456", 0.92),
+        OCRLine("Lớp", 0.88),
+        OCRLine("CNTT K15A", 0.90),
+        OCRLine("Ngành", 0.88),
+        OCRLine("CÔNG NGHỆ THÔNG TIN", 0.91),
+        OCRLine("Ngày sinh", 0.89),
+        OCRLine("15/08/2004", 0.95),
+    ]
+    info = parse_card_ocr_lines(lines, post_title="Nhặt được thẻ sinh viên")
+    assert info.card_type == "student_card"
+    assert info.issuer_org == "TRƯỜNG ĐẠI HỌC KHOA HỌC VÀ CÔNG NGHỆ"
+    assert info.holder_name == "NGUYỄN VĂN MINH"
+    assert info.card_number_masked == "22123456"
+
+
+def test_dhqg_tphcm_khoa_hoc_tu_nhien_not_truncated_by_khoa_hoc_and_not_mapped_to_su_pham():
+    # Bug thực tế bài d99ddd52: 'TRƯỜNG ĐẠI HỌC KHOA HỌC TỰ NHIÊN' bị từ khóa 'khoa hoc' (khóa học)
+    # cắt mất dòng, rồi 'ĐẠI HỌC QUỐC GIA THÀNH PHỐ HỒ CHÍ MINH' bị fuzzy nhầm thành ĐH Sư phạm TP.HCM!
+    lines = [
+        OCRLine("ĐẠI HỌC QUỐC GIA THÀNH PHỐ HỒ CHÍ MINH", 0.89),
+        OCRLine("TRƯỜNG ĐẠI HỌC KHOA HỌC TỰ NHIÊN", 0.91),
+        OCRLine("ĐHOG HOM", 0.76),
+        OCRLine("THỂ SINH VIÊN", 0.88),
+        OCRLine("PHẠM VŨ NGỌC DUY", 0.90),
+        OCRLine("Ngày sinh: 15/08/2005", 0.89),
+        OCRLine("MSSV: 23127183", 0.90),
+    ]
+    info = parse_card_ocr_lines(lines, post_title="Tôi nhặt được thẻ sinh viên")
+    assert info.card_type == "student_card"
+    assert info.issuer_org == "Trường Đại học Khoa học Tự nhiên TP. Hồ Chí Minh"
+    assert info.holder_name == "PHẠM VŨ NGỌC DUY"
+    assert info.card_number_masked == "23127183"
+
+
+def test_city_named_universities_and_short_aliases_word_boundary():
+    # Trường lấy tên địa danh vẫn khớp chuẩn ở Bước 1, không bị rỗng hoặc nhầm lẫn
+    assert (
+        parse_card_ocr_lines(
+            [OCRLine("ĐẠI HỌC HUẾ", 0.94), OCRLine("THẺ SINH VIÊN", 0.92)]
+        ).issuer_org
+        == "Đại học Huế"
+    )
+    assert (
+        parse_card_ocr_lines(
+            [OCRLine("ĐẠI HỌC ĐÀ NẴNG", 0.94), OCRLine("THẺ SINH VIÊN", 0.92)]
+        ).issuer_org
+        == "Đại học Đà Nẵng"
+    )
+    assert (
+        parse_card_ocr_lines(
+            [OCRLine("ĐẠI HỌC CẦN THƠ", 0.94), OCRLine("THẺ SINH VIÊN", 0.92)]
+        ).issuer_org
+        == "Đại học Cần Thơ"
+    )
+    assert (
+        parse_card_ocr_lines(
+            [OCRLine("TRƯỜNG ĐẠI HỌC Y HÀ NỘI", 0.94), OCRLine("THẺ SINH VIÊN", 0.92)]
+        ).issuer_org
+        == "Trường Đại học Y Hà Nội"
+    )
+    assert (
+        parse_card_ocr_lines(
+            [OCRLine("TRƯỜNG ĐẠI HỌC SÀI GÒN", 0.94), OCRLine("THẺ SINH VIÊN", 0.92)]
+        ).issuer_org
+        == "Trường Đại học Sài Gòn"
+    )
+
+    # Trường chuyên ngành ở Đà Nẵng (không có trong từ điển) KHÔNG được bị gộp nhầm thành 'Đại học Đà Nẵng'
+    da_nang_unknown = parse_card_ocr_lines(
+        [OCRLine("TRƯỜNG ĐẠI HỌC DUY TÂN ĐÀ NẴNG", 0.94), OCRLine("THẺ SINH VIÊN", 0.92)]
+    )
+    assert da_nang_unknown.issuer_org == "TRƯỜNG ĐẠI HỌC DUY TÂN ĐÀ NẴNG"
+
+    # Viết tắt ngắn như 'ou' / 'hub' nằm bên trong từ tiếng Anh ('South', 'Chub') KHÔNG được khớp nhầm
+    south_uni = parse_card_ocr_lines(
+        [OCRLine("SOUTH PACIFIC UNIVERSITY", 0.94), OCRLine("STUDENT CARD", 0.92)]
+    )
+    assert south_uni.issuer_org == "SOUTH PACIFIC UNIVERSITY"
+
+
 def test_labeled_birth_date_repairs_18xx_ocr_blur_and_ignores_expiry_date():
     # Thực tế bài CCCD Trần Văn Minh: ngay sau dòng 'Ngày, tháng, năm sinh' bị mờ số 9 -> 8 ('15/05/1895')
     # Phải khôi phục đúng '15/05/1995' và tách riêng hạn thẻ '15/05/2035'

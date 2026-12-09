@@ -70,6 +70,49 @@ CARD_TEXT_KEYWORDS = (
     "bank card",
 )
 
+# Đồ vật chứa đựng (ví, túi, balo...): ảnh chụp cái ví KHÔNG phải ảnh chụp thẻ, dù mô tả nói
+# "bên trong có CCCD". Không được chạy OCR thẻ trên vùng ảnh các đồ vật này.
+CONTAINER_LABEL_TOKENS = (
+    "wallet",
+    "purse",
+    "handbag",
+    "tote bag",
+    "backpack",
+    "bag",
+    "briefcase",
+    "pouch",
+    "card holder",
+    "cardholder",
+)
+CONTAINER_CATEGORY_NAMES = {"wallet", "bags", "vi / bop", "balo & tui xach"}
+# Cụm từ cụ thể (sau khi bỏ dấu) để KHÔNG nhầm 'vi' với 'vì' / 'vị trí' hay 'cap' với 'cấp'
+CONTAINER_TITLE_KEYWORDS = (
+    "vi da",
+    "vi tien",
+    "vi nam",
+    "vi nu",
+    "vi mau",
+    "cai vi",
+    "chiec vi",
+    "mat vi",
+    "roi vi",
+    "nhat duoc vi",
+    "bop",
+    "tui xach",
+    "tui vai",
+    "tui deo",
+    "tui da",
+    "cai tui",
+    "chiec tui",
+    "balo",
+    "ba lo",
+    "cap da",
+    "cap sach",
+    "wallet",
+    "backpack",
+    "handbag",
+)
+
 # Từ khóa đồ vật phi thẻ/giấy tờ rõ ràng: nếu tiêu đề khẳng định là đồ vật này (và không nhắc tới thẻ/CCCD)
 # thì chặn ngay dù DINO-X có gán nhầm nhãn 'card' cho hộp chữ nhật (VD: ổ SSD Kingston, USB dạng thẻ mỏng)
 NON_CARD_TITLE_KEYWORDS = (
@@ -248,6 +291,7 @@ VIETNAM_UNIVERSITIES: list[tuple[tuple[str, ...], str]] = [
     (("dai hoc mo ha noi",), "Trường Đại học Mở Hà Nội"),
     (("dai hoc quoc te", "hcmiu"), "Trường Đại học Quốc tế"),
     (("dai hoc van lang", "vlu"), "Trường Đại học Văn Lang"),
+    (("dai hoc van hien", "vhu"), "Trường Đại học Văn Hiến"),
     (("dai hoc cong nghe tp", "hutech"), "Trường Đại học Công nghệ TP.HCM (HUTECH)"),
     (("dai hoc hoa sen", "hsu"), "Trường Đại học Hoa Sen"),
     (("dai hoc nguyen tat thanh", "nttu"), "Trường Đại học Nguyễn Tất Thành"),
@@ -379,6 +423,18 @@ HEADER_STOP_PHRASES = (
     "chuong trinh",
     "chat luong",
     "ngan hang",
+    "thiet ke",
+    "do hoa",
+    "quan tri",
+    "kinh doanh",
+    "ke toan",
+    "ky thuat",
+    "kien truc",
+    "xay dung",
+    "ngon ngu",
+    "truyen thong",
+    "dao duc",
+    "sang tao",
 )
 
 # Từ khóa nhãn dòng không thể chứa MSSV (tránh lấy nhầm mã lớp hoặc ngày sinh bị lỗi thành MSSV)
@@ -696,9 +752,34 @@ def is_card_candidate(
     """
     norm_title = normalize_vn_text(title)
     combined_text = normalize_vn_text(f"{title or ''} {description or ''}")
+    norm_label = normalize_vn_text(label)
+    norm_cat = normalize_vn_text(category_name)
+
+    title_mentions_card = _has_any_keyword(norm_title, CARD_TEXT_KEYWORDS)
+    title_mentions_container = _has_any_keyword(norm_title, CONTAINER_TITLE_KEYWORDS)
+    label_is_container = bool(norm_label) and _has_any_keyword(norm_label, CONTAINER_LABEL_TOKENS)
+    category_is_container = norm_cat in CONTAINER_CATEGORY_NAMES
+
+    # 0a. Vùng ảnh là đồ chứa (ví/túi/balo): KHÔNG OCR, trừ khi tiêu đề khẳng định đây là thẻ
+    #     và không hề nhắc tới đồ chứa (trường hợp detector gán nhầm nhãn 'wallet' cho tấm thẻ).
+    if label_is_container and not (title_mentions_card and not title_mentions_container):
+        return False
+
+    # 0b. Bài đăng về đồ chứa mà thẻ chỉ được nhắc trong mô tả ("bên trong có CCCD")
+    #     -> không phải ngữ cảnh ảnh thẻ (ảnh chụp cái ví, thẻ nằm bên trong).
+    if (category_is_container or title_mentions_container) and not title_mentions_card:
+        label_is_card = bool(norm_label) and (
+            norm_label in CARD_LABELS
+            or any(
+                tok in norm_label
+                for tok in ("id card", "student card", "bank card", "credit card", "driver license")
+            )
+        )
+        if not label_is_card:
+            return False
 
     # 1. Nếu tiêu đề nhắc trực tiếp tới thẻ/giấy tờ -> chắc chắn là thẻ
-    if _has_any_keyword(norm_title, CARD_TEXT_KEYWORDS):
+    if title_mentions_card:
         return True
     if _detect_bank_name(norm_title) is not None and any(
         re.search(r"(?<!\w)" + w + r"(?!\w)", norm_title)
@@ -720,7 +801,6 @@ def is_card_candidate(
         return True
 
     # 4. Kiểm tra danh mục và nhãn DINO-X
-    norm_cat = normalize_vn_text(category_name)
     if norm_cat in {
         "documents",
         "id_card",
@@ -733,7 +813,6 @@ def is_card_candidate(
     }:
         return True
 
-    norm_label = normalize_vn_text(label)
     if norm_label in CARD_LABELS or any(
         tok in norm_label
         for tok in ("id card", "student card", "bank card", "credit card", "driver license")
@@ -873,8 +952,11 @@ def _extract_holder_name_from_lines(ocr_lines: list[OCRLine], card_type: str) ->
     )
     for idx, line in enumerate(lines):
         norm = normalize_vn_text(line)
-        if any(
-            lbl in norm for lbl in ("ho va ten", "ho ten", "full name", "full naine", "sinh vien")
+        is_card_title_banner = any(
+            b in norm for b in ("the sinh vien", "thie sinh vien", "student card")
+        )
+        if any(lbl in norm for lbl in ("ho va ten", "ho ten", "full name", "full naine")) or (
+            "sinh vien" in norm and not is_card_title_banner
         ):
             m_inline = label_inline_re.search(line)
             if m_inline:
@@ -902,43 +984,202 @@ def _extract_holder_name_from_lines(ocr_lines: list[OCRLine], card_type: str) ->
                 return cleaned
 
     # Ưu tiên 3: Quét dòng chữ IN HOA hợp lệ (bắt buộc confidence >= 0.72 để tránh sinh tên rác trên ảnh mờ)
-    for ln in ocr_lines:
+    # Ưu tiên dòng bắt đầu bằng họ phổ biến Việt Nam và nằm sau tiêu đề thẻ (tránh nhiễu logo như 'ĐHOG HOM').
+    vn_common_surnames = {
+        "nguyen",
+        "tran",
+        "le",
+        "pham",
+        "hoang",
+        "huynh",
+        "phan",
+        "vu",
+        "vo",
+        "dang",
+        "bui",
+        "do",
+        "ho",
+        "ngo",
+        "duong",
+        "ly",
+        "truong",
+        "dinh",
+        "doan",
+        "lam",
+        "mai",
+        "luong",
+        "to",
+        "cao",
+        "ta",
+        "chu",
+        "la",
+        "luu",
+        "thai",
+        "ha",
+        "quach",
+        "kieu",
+        "phung",
+        "trinh",
+        "vuong",
+        "dao",
+        "ninh",
+        "bach",
+        "ton",
+    }
+    banner_idx = -1
+    for idx, line in enumerate(lines):
+        norm = normalize_vn_text(line)
+        if any(
+            b in norm
+            for b in (
+                "the sinh vien",
+                "thie sinh vien",
+                "student card",
+                "can cuoc",
+                "giay phep lai xe",
+            )
+        ):
+            banner_idx = idx
+            break
+
+    ranked_candidates: list[tuple[int, int, int, int, str]] = []
+    for idx, ln in enumerate(ocr_lines):
         if ln.confidence < 0.72:
             continue
-        if _is_valid_vn_person_name(ln.text):
-            return re.sub(r"\s+", " ", ln.text).strip()
+        if not _is_valid_vn_person_name(ln.text):
+            continue
+        cleaned_name = re.sub(r"\s+", " ", ln.text).strip()
+        toks = normalize_vn_text(cleaned_name).split()
+        has_vn_surname = 1 if toks and toks[0] in vn_common_surnames else 0
+        after_banner = 1 if (banner_idx < 0 or idx > banner_idx) else 0
+        has_3plus_words = 1 if len(toks) >= 3 else 0
+        ranked_candidates.append(
+            (has_vn_surname, after_banner, has_3plus_words, -idx, cleaned_name)
+        )
+
+    if ranked_candidates:
+        ranked_candidates.sort(reverse=True)
+        return ranked_candidates[0][4]
 
     return None
 
 
+_UNI_FRAMEWORK_PHRASE_RE = re.compile(
+    r"\b(?:truong|dai\s+hoc|hoc\s+vien|cao\s+dang|quoc\s+gia|thanh\s+pho|tp|tphcm|hcm|va)\b"
+)
+_UNI_LOCATION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("tphcm", re.compile(r"\b(?:tp\s+ho\s+chi\s+minh|ho\s+chi\s+minh|tphcm|hcm|tp)\b")),
+    ("hanoi", re.compile(r"\bha\s+noi\b")),
+    ("danang", re.compile(r"\bda\s+nang\b")),
+    ("hue", re.compile(r"\bhue\b")),
+    ("cantho", re.compile(r"\bcan\s+tho\b")),
+]
+_UNI_LOCATION_TOKENS = {"ho", "chi", "minh", "ha", "noi", "da", "nang", "hue", "can", "tho"}
+
+
+def _normalize_university_text(norm_text: str) -> str:
+    """Chuẩn hóa dấu câu và biến thể địa danh ('thanh pho ho chi minh' / 'tp.hcm' -> 'tp ho chi minh')."""
+    s = re.sub(r"[.\-/,]+", " ", norm_text)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(
+        r"\b(?:thanh\s+pho\s+ho\s+chi\s+minh|tp\s*hcm|tp\s+ho\s+chi\s+minh)\b", "tp ho chi minh", s
+    )
+    s = re.sub(r"\b(?:thanh\s+pho\s+ha\s+noi|tp\s+ha\s+noi)\b", "ha noi", s)
+    s = re.sub(r"\b(?:thanh\s+pho\s+da\s+nang|tp\s+da\s+nang)\b", "da nang", s)
+    s = re.sub(r"\b(?:thanh\s+pho\s+can\s+tho|tp\s+can\s+tho)\b", "can tho", s)
+    s = re.sub(r"\b(?:thanh\s+pho\s+hue|tp\s+hue)\b", "hue", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _extract_university_locations(norm_uni_text: str) -> set[str]:
+    return {
+        loc_key for loc_key, pat in _UNI_LOCATION_PATTERNS if pat.search(norm_uni_text) is not None
+    }
+
+
+def _extract_university_non_loc_tokens(norm_uni_text: str) -> set[str]:
+    stripped = _UNI_FRAMEWORK_PHRASE_RE.sub(" ", norm_uni_text)
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9]+", stripped)
+        if tok not in _UNI_LOCATION_TOKENS and (len(tok) >= 2 or tok == "y")
+    }
+
+
 def _canonicalize_university_name(raw_org: str) -> str:
-    """Chuẩn hóa tên trường ĐH/Học viện về chính tả chuẩn dựa trên từ điển và độ khớp token mờ."""
-    norm_raw = normalize_vn_text(raw_org)
+    """
+    Chuẩn hóa tên trường ĐH/Học viện về chính tả chuẩn theo thiết kế 2 trục (địa danh + tên chuyên ngành):
+    1. Khớp trực tiếp theo ranh giới từ (`(?<!\\w)...(?!\\w)`) sau khi chuẩn hóa biến thể địa danh.
+    2. Khớp mờ có Khóa địa danh (Location Guard) và chấm riêng trên phần tên chuyên ngành (`non_loc`),
+       tuyệt đối không ép trường ngoài từ điển sang một trường khác trong `VIETNAM_UNIVERSITIES`.
+    """
+    norm_raw = _normalize_university_text(normalize_vn_text(raw_org))
     if not norm_raw:
         return raw_org
 
-    # 1. Khớp trực tiếp chuỗi con đặc trưng
+    raw_locs = _extract_university_locations(norm_raw)
+    raw_non_loc = _extract_university_non_loc_tokens(norm_raw)
+
+    # 1. Khớp trực tiếp theo ranh giới từ (tránh viết tắt ngắn 'ou', 'hub' khớp bên trong từ khác)
     for aliases, canonical in VIETNAM_UNIVERSITIES:
         for alias in aliases:
-            if alias in norm_raw:
+            norm_alias = _normalize_university_text(alias)
+            if not norm_alias:
+                continue
+            alias_locs = _extract_university_locations(norm_alias)
+            if raw_locs and alias_locs and raw_locs.isdisjoint(alias_locs):
+                continue
+            alias_non_loc = _extract_university_non_loc_tokens(norm_alias)
+            # Trường tên thuần địa danh (VD: 'Đại học Đà Nẵng') không được nuốt trường chuyên ngành ở cùng địa danh
+            if not alias_non_loc and raw_non_loc:
+                continue
+            if re.search(rf"(?<!\w){re.escape(norm_alias)}(?!\w)", norm_raw):
                 return canonical
 
-    # 2. Khớp mờ theo hệ số Sorensen-Dice trên tập token (sửa lỗi OCR như 'nuu chi voi vien thong')
-    raw_tokens = {t for t in re.findall(r"[a-z0-9]+", norm_raw) if len(t) >= 2}
+    # 2. Khớp mờ 2 trục (chỉ cứu ảnh OCR mờ/lỗi chính tả sát nghĩa)
     best_canonical: str | None = None
     best_score = 0.0
     for aliases, canonical in VIETNAM_UNIVERSITIES:
         for alias in aliases:
-            alias_tokens = {t for t in re.findall(r"[a-z0-9]+", alias) if len(t) >= 2}
+            norm_alias = _normalize_university_text(alias)
+            alias_tokens = re.findall(r"[a-z0-9]+", norm_alias)
             if len(alias_tokens) < 3:
                 continue
-            overlap = len(raw_tokens & alias_tokens)
-            dice = (2.0 * overlap) / (len(raw_tokens) + len(alias_tokens)) if raw_tokens else 0.0
-            if dice > best_score:
-                best_score = dice
+
+            alias_locs = _extract_university_locations(norm_alias)
+            # Khóa địa danh: không khớp sang trường gắn địa danh mà chuỗi OCR không có (hoặc khác địa danh)
+            if alias_locs and not alias_locs.issubset(raw_locs):
+                continue
+            if raw_locs and alias_locs and raw_locs != alias_locs:
+                continue
+
+            alias_non_loc = _extract_university_non_loc_tokens(norm_alias)
+            if not alias_non_loc:
+                # Nhánh A: trường lấy chính địa danh làm tên (ĐH Huế, ĐH Đà Nẵng, ĐH Cần Thơ)
+                if raw_non_loc or not alias_locs or raw_locs != alias_locs:
+                    continue
+                score = 0.90
+            else:
+                # Nhánh B: trường có tên riêng/chuyên ngành -> chấm điểm riêng trên non_loc
+                if not raw_non_loc:
+                    continue
+                ov_non_loc = len(raw_non_loc & alias_non_loc)
+                non_loc_dice = (2.0 * ov_non_loc) / (len(raw_non_loc) + len(alias_non_loc))
+                if len(alias_non_loc) <= 3:
+                    # Tên ngắn: phải khớp cực sát (tránh 'Khoa học và Công nghệ' -> 'Công nghệ', 'Văn Hiến' -> 'Văn Lang')
+                    if non_loc_dice < 0.85 or ov_non_loc < len(alias_non_loc):
+                        continue
+                else:
+                    # Tên dài (>= 4 từ, VD: 'Công nghệ Bưu chính Viễn thông'): chịu được 1-2 từ OCR mờ
+                    if ov_non_loc < 3 or non_loc_dice < 0.60:
+                        continue
+                score = non_loc_dice
+
+            if score > best_score:
+                best_score = score
                 best_canonical = canonical
 
-    if best_canonical and best_score >= 0.62:
+    if best_canonical:
         return best_canonical
 
     return raw_org
@@ -976,8 +1217,21 @@ def _extract_student_issuer(
         "nganh:",
         "nganh hoc",
     )
+    org_start_keywords = (
+        "truong dai hoc",
+        "truong dh",
+        "dai hoc",
+        "hoc vien",
+        "cao dang",
+        "university",
+        "college",
+        "institute",
+    )
     for idx, line in enumerate(lines):
         norm = normalize_vn_text(line)
+        # Không bao giờ cắt ngang dòng tên trường (VD: 'TRƯỜNG ĐẠI HỌC KHOA HỌC TỰ NHIÊN' chứa 'khoa hoc' trùng không dấu với 'khóa học')
+        if any(kw in norm for kw in org_start_keywords):
+            continue
         if any(stop in norm for stop in body_stop_phrases):
             body_start = idx
             break
@@ -997,35 +1251,44 @@ def _extract_student_issuer(
         "student id",
         "bo giao duc",
         "bo thong tin",
-    )
-    org_start_keywords = (
-        "truong dai hoc",
-        "truong dh",
-        "dai hoc",
-        "hoc vien",
-        "cao dang",
-        "university",
-        "college",
-        "institute",
+        "dao duc",
+        "tri thuc",
+        "sang tao",
+        "y chi",
+        "trach nhiem",
+        "hoi nhap",
+        "phat trien",
     )
 
     umbrella_prefix = ""
     org_idx: int | None = None
-    for idx, line in enumerate(candidate_Zone):
-        norm = normalize_vn_text(line)
-        if any(b in norm for b in non_org_banner_phrases):
-            continue
-        if any(kw in norm for kw in org_start_keywords):
-            # Lưu lại dòng ĐHQG (TP.HCM / Hà Nội) nếu bên dưới có trường thành viên cụ thể (VD: ĐH Bách Khoa)
-            if "dai hoc quoc gia" in norm and any(
-                any(k in normalize_vn_text(nxt) for k in ("truong dai hoc", "dai hoc"))
-                and not any(b in normalize_vn_text(nxt) for b in non_org_banner_phrases)
-                for nxt in candidate_Zone[idx + 1 :]
-            ):
-                umbrella_prefix = line
+    active_zone = candidate_Zone
+
+    def _find_org_in_zone(zone: list[str]) -> tuple[str, int | None]:
+        found_umbrella = ""
+        for idx, line in enumerate(zone):
+            norm = normalize_vn_text(line)
+            if any(b in norm for b in non_org_banner_phrases):
                 continue
-            org_idx = idx
-            break
+            if any(kw in norm for kw in org_start_keywords):
+                # Lưu lại dòng ĐHQG (TP.HCM / Hà Nội) nếu bên dưới có trường thành viên cụ thể (VD: ĐH Bách Khoa)
+                if "dai hoc quoc gia" in norm and any(
+                    any(k in normalize_vn_text(nxt) for k in ("truong dai hoc", "dai hoc"))
+                    and not any(b in normalize_vn_text(nxt) for b in non_org_banner_phrases)
+                    for nxt in zone[idx + 1 :]
+                ):
+                    found_umbrella = line
+                    continue
+                return found_umbrella, idx
+        return found_umbrella, None
+
+    umbrella_prefix, org_idx = _find_org_in_zone(candidate_Zone)
+    if org_idx is None and len(lines) > len(candidate_Zone):
+        # Fallback cho thẻ dọc/đọc ngược hoặc mẫu thẻ in tên trường ở phần dưới (sau MSSV/Họ tên)
+        fallback_zone = lines[len(candidate_Zone) :]
+        umbrella_prefix, org_idx = _find_org_in_zone(fallback_zone)
+        if org_idx is not None:
+            active_zone = fallback_zone
 
     if org_idx is None:
         return None
@@ -1033,11 +1296,13 @@ def _extract_student_issuer(
     joined_parts: list[str] = []
     if umbrella_prefix:
         joined_parts.append(umbrella_prefix)
-    joined_parts.append(candidate_Zone[org_idx])
+    joined_parts.append(active_zone[org_idx])
 
-    for cont in candidate_Zone[org_idx + 1 :]:
+    for cont in active_zone[org_idx + 1 :]:
         norm_cont = normalize_vn_text(cont)
         if any(b in norm_cont for b in non_org_banner_phrases):
+            break
+        if any(stop in norm_cont for stop in body_stop_phrases):
             break
         if len(norm_cont) <= 4:
             continue
@@ -1327,6 +1592,7 @@ def parse_card_ocr_lines(
     *,
     post_title: str | None = None,
     post_description: str | None = None,
+    rotation_deg: int | None = None,
 ) -> ParsedCardInfo:
     """
     Phân loại thẻ và bóc tách các trường có cấu trúc từ danh sách dòng văn bản OCR.
@@ -1339,12 +1605,15 @@ def parse_card_ocr_lines(
     ]
 
     if not ocr_lines:
+        empty_meta: dict[str, Any] = {"lines_count": 0}
+        if rotation_deg is not None:
+            empty_meta["rotation_deg"] = int(rotation_deg)
         return ParsedCardInfo(
             card_type="other_card",
             raw_ocr_text="",
             ocr_confidence=0.0,
             auto_description="",
-            extracted_metadata={"lines_count": 0},
+            extracted_metadata=empty_meta,
         )
 
     text_lines = [line.text.strip() for line in ocr_lines]
@@ -1398,6 +1667,8 @@ def parse_card_ocr_lines(
         metadata["expiry_date"] = expiry_date
     if academic_cohort:
         metadata["academic_cohort"] = academic_cohort
+    if rotation_deg is not None:
+        metadata["rotation_deg"] = int(rotation_deg)
 
     info = ParsedCardInfo(
         card_type=card_type,

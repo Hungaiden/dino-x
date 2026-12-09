@@ -1051,11 +1051,19 @@ def redact_card_on_full_image(
             continue
 
         orig_crop_h, orig_crop_w = crop_bgr.shape[:2]
-        was_rotated_90_cw = False
+        explicit_rot = item.get("rotation_deg")
+        if explicit_rot is None:
+            applied_rot = 90 if orig_crop_h > int(orig_crop_w * 1.25) else 0
+        else:
+            applied_rot = int(explicit_rot) % 360
+
         work_bgr = crop_bgr
-        if orig_crop_h > int(orig_crop_w * 1.25):
+        if applied_rot == 90:
             work_bgr = cv2.rotate(work_bgr, cv2.ROTATE_90_CLOCKWISE)
-            was_rotated_90_cw = True
+        elif applied_rot == 180:
+            work_bgr = cv2.rotate(work_bgr, cv2.ROTATE_180)
+        elif applied_rot == 270:
+            work_bgr = cv2.rotate(work_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
 
         rot_h, rot_w = work_bgr.shape[:2]
         was_upscaled = False
@@ -1087,8 +1095,12 @@ def redact_card_on_full_image(
         restored_bgr = redacted_work_bgr
         if was_upscaled:
             restored_bgr = cv2.resize(restored_bgr, (rot_w, rot_h), interpolation=cv2.INTER_AREA)
-        if was_rotated_90_cw:
+        if applied_rot == 90:
             restored_bgr = cv2.rotate(restored_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        elif applied_rot == 180:
+            restored_bgr = cv2.rotate(restored_bgr, cv2.ROTATE_180)
+        elif applied_rot == 270:
+            restored_bgr = cv2.rotate(restored_bgr, cv2.ROTATE_90_CLOCKWISE)
 
         if restored_bgr.shape[:2] != (orig_crop_h, orig_crop_w):
             restored_bgr = cv2.resize(

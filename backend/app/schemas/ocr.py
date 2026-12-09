@@ -1,7 +1,7 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import UUID4, BaseModel, ConfigDict, model_validator
+from pydantic import UUID4, BaseModel, ConfigDict, Field, model_validator
 
 from app.ai.ocr.card_parser import (
     sanitize_auto_description,
@@ -80,6 +80,36 @@ class PostCardOCRListResponse(BaseModel):
     post_id: UUID4
     total: int
     items: list[CardOCRRecordResponse]
+
+
+CardTypeLiteral = Literal["cccd", "student_card", "bank_card", "driver_license", "other_card"]
+
+
+class CardOCRUpdateRequest(BaseModel):
+    card_type: CardTypeLiteral | None = Field(
+        default=None,
+        description="Loại thẻ/giấy tờ: cccd, student_card, bank_card, driver_license, other_card",
+    )
+    holder_name: str | None = Field(
+        default=None,
+        max_length=160,
+        description="Họ tên chủ thẻ (truyền chuỗi rỗng để xóa)",
+    )
+    issuer_org: str | None = Field(
+        default=None,
+        max_length=255,
+        description="Đơn vị cấp / tên trường / ngân hàng (truyền chuỗi rỗng để xóa)",
+    )
+    birth_or_expiry: str | None = Field(
+        default=None,
+        max_length=64,
+        description="Ngày sinh / niên khóa (tự động ẩn về None với thẻ ngân hàng)",
+    )
+    card_number: str | None = Field(
+        default=None,
+        max_length=64,
+        description="Số thẻ / MSSV mới (để trống hoặc bỏ qua để giữ nguyên số & mã băm cũ)",
+    )
 
 
 class OCRBackfillResponse(BaseModel):

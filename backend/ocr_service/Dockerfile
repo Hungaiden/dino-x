@@ -29,13 +29,15 @@ RUN pip install --no-cache-dir \
     pip install --no-cache-dir --no-deps "vietocr==0.3.13"
 
 COPY server.py /app/server.py
+COPY weights/vgg_seq2seq.yml /app/weights/vgg_seq2seq.yml
 
-RUN mkdir -p /app/cache/torch /app/cache/tmp /app/cache/xdg
+RUN mkdir -p /app/weights /app/cache/torch /app/cache/tmp /app/cache/xdg
 
 ENV TORCH_HOME=/app/cache/torch
 ENV XDG_CACHE_HOME=/app/cache/xdg
 ENV TMPDIR=/app/cache/tmp
 ENV OCR_VIETOCR_WEIGHTS=vgg_seq2seq
+ENV OCR_VIETOCR_WEIGHTS_DIR=/app/weights
 ENV OCR_DEVICE=cpu
 
 EXPOSE 8002

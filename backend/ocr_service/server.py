@@ -7,6 +7,7 @@ import re
 import threading
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import cv2
@@ -39,6 +40,7 @@ class OCRLinesResponse(BaseModel):
     status: str = "success"
     vietocr_used: bool
     elapsed_ms: float
+    rotation_deg: int = 0
     lines: list[OCRLineItem]
 
 
@@ -64,13 +66,14 @@ def preprocess_card_image(
     *,
     apply_clahe: bool = True,
     target_min_width: int = 900,
+    auto_rotate_portrait: bool = True,
 ) -> np.ndarray:
     pil_img = Image.open(io.BytesIO(image_bytes))
     pil_img = ImageOps.exif_transpose(pil_img).convert("RGB")
     img_bgr = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
 
     h, w = img_bgr.shape[:2]
-    if h > int(w * 1.25):
+    if auto_rotate_portrait and h > int(w * 1.25):
         img_bgr = cv2.rotate(img_bgr, cv2.ROTATE_90_CLOCKWISE)
         h, w = img_bgr.shape[:2]
 
@@ -91,6 +94,27 @@ def preprocess_card_image(
         img_bgr = cv2.addWeighted(img_bgr, 0.55, enhanced_bgr, 0.45, 0)
 
     return img_bgr
+
+
+def _should_rotate_portrait_from_raw(raw_result: list[Any] | None) -> bool:
+    if not raw_result:
+        return True
+    horiz = 0
+    vert = 0
+    for item in raw_result:
+        if not item or len(item) < 3 or not item[0] or len(item[0]) < 4:
+            continue
+        xs = [float(pt[0]) for pt in item[0]]
+        ys = [float(pt[1]) for pt in item[0]]
+        bw = max(xs) - min(xs)
+        bh = max(ys) - min(ys)
+        if bw > bh * 1.2:
+            horiz += 1
+        elif bh > bw * 1.2:
+            vert += 1
+    if horiz == 0 and vert == 0:
+        return True
+    return vert > horiz
 
 
 def _order_quad_points(pts: np.ndarray) -> np.ndarray:
@@ -246,6 +270,60 @@ def sort_ocr_lines_reading_order(lines: list[OCRLineItem]) -> list[OCRLineItem]:
     return ordered
 
 
+_VIETOCR_GDRIVE_MIRRORS: dict[str, str] = {
+    "vgg_seq2seq": "https://drive.google.com/uc?id=1nTKlEog9YFK74kPyX0qLwCWi60_YHHk4",
+}
+
+
+def _resolve_vietocr_weights_dir() -> Path:
+    configured = os.environ.get("OCR_VIETOCR_WEIGHTS_DIR", "").strip()
+    if configured:
+        return Path(configured)
+    return Path(__file__).resolve().parent / "weights"
+
+
+def _build_vietocr_config(vietocr_weights: str, device: str) -> Any:
+    """
+    Nạp cấu hình và trọng số VietOCR ưu tiên 100% offline từ thư mục local (`weights/`).
+    Tránh phụ thuộc hoàn toàn vào domain `vocr.vn` (thường lỗi chứng chỉ SSL).
+    """
+    from vietocr.tool.config import Cfg
+
+    weights_dir = _resolve_vietocr_weights_dir()
+    explicit_cfg = os.environ.get("OCR_VIETOCR_CONFIG_PATH", "").strip()
+    explicit_pth = os.environ.get("OCR_VIETOCR_WEIGHTS_PATH", "").strip()
+
+    cfg_path = Path(explicit_cfg) if explicit_cfg else weights_dir / f"{vietocr_weights}.yml"
+    pth_path = Path(explicit_pth) if explicit_pth else weights_dir / f"{vietocr_weights}.pth"
+
+    if cfg_path.is_file():
+        logger.info("Loading VietOCR config offline from %s", cfg_path)
+        cfg = Cfg.load_config_from_file(str(cfg_path))
+    else:
+        logger.info("Local VietOCR config %s not found; falling back to remote Cfg", cfg_path)
+        cfg = Cfg.load_config_from_name(vietocr_weights)
+
+    if not pth_path.is_file() and vietocr_weights in _VIETOCR_GDRIVE_MIRRORS:
+        try:
+            import gdown
+
+            pth_path.parent.mkdir(parents=True, exist_ok=True)
+            mirror_url = _VIETOCR_GDRIVE_MIRRORS[vietocr_weights]
+            logger.info("Downloading VietOCR weights from official mirror to %s...", pth_path)
+            gdown.download(mirror_url, str(pth_path), quiet=False)
+        except Exception as dl_err:
+            logger.warning("Could not download VietOCR weights from mirror: %s", dl_err)
+
+    if pth_path.is_file():
+        logger.info("Using local VietOCR weights: %s", pth_path)
+        cfg["weights"] = str(pth_path)
+
+    cfg["cnn"]["pretrained"] = False
+    cfg["device"] = device
+    cfg["predictor"]["beamsearch"] = False
+    return cfg
+
+
 def _load_models() -> tuple[Any, Any | None, str, str]:
     from rapidocr_onnxruntime import RapidOCR
 
@@ -258,14 +336,10 @@ def _load_models() -> tuple[Any, Any | None, str, str]:
     viet = None
     try:
         _ensure_pillow_antialias_compat()
-        from vietocr.tool.config import Cfg
         from vietocr.tool.predictor import Predictor
 
         logger.info("Loading VietOCR (%s on %s)...", vietocr_weights, device)
-        cfg = Cfg.load_config_from_name(vietocr_weights)
-        cfg["cnn"]["pretrained"] = False
-        cfg["device"] = device
-        cfg["predictor"]["beamsearch"] = False
+        cfg = _build_vietocr_config(vietocr_weights, device)
         viet = Predictor(cfg)
         logger.info("VietOCR loaded successfully!")
     except Exception as err:
@@ -314,11 +388,17 @@ def extract_ocr_lines(req: OCRLinesRequest) -> OCRLinesResponse:
 
     try:
         image_bytes = decode_base64_image(req.image_base64)
-        img_bgr = preprocess_card_image(image_bytes, apply_clahe=req.apply_clahe)
+        img_bgr = preprocess_card_image(
+            image_bytes,
+            apply_clahe=req.apply_clahe,
+            auto_rotate_portrait=False,
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid image payload: {exc}") from exc
 
     started = time.perf_counter()
+    is_portrait = img_bgr.shape[0] > int(img_bgr.shape[1] * 1.25)
+    rotation_deg = 0
     infer_lock = getattr(app.state, "infer_lock", None)
     if infer_lock is None:
         infer_lock = threading.Lock()
@@ -326,6 +406,18 @@ def extract_ocr_lines(req: OCRLinesRequest) -> OCRLinesResponse:
     try:
         with infer_lock:
             raw_result, _ = rapid(img_bgr)
+            if is_portrait and _should_rotate_portrait_from_raw(raw_result):
+                rotated_bgr = preprocess_card_image(
+                    image_bytes,
+                    apply_clahe=req.apply_clahe,
+                    auto_rotate_portrait=True,
+                )
+                rotated_raw, _ = rapid(rotated_bgr)
+                if rotated_raw:
+                    img_bgr = rotated_bgr
+                    raw_result = rotated_raw
+                    rotation_deg = 90
+
             viet = getattr(app.state, "viet_ocr", None)
             ocr_lines: list[OCRLineItem] = []
 
@@ -370,6 +462,7 @@ def extract_ocr_lines(req: OCRLinesRequest) -> OCRLinesResponse:
             status="success",
             vietocr_used=viet is not None,
             elapsed_ms=elapsed_ms,
+            rotation_deg=rotation_deg,
             lines=ordered,
         )
     except Exception as exc:

@@ -12,6 +12,7 @@ import {
   Lock,
   Mail,
   MapPin,
+  Pencil,
   Phone,
   RefreshCw,
   Route,
@@ -31,6 +32,7 @@ import {
   resolveMatch,
   triggerPostDetection,
   triggerPostMatching,
+  updatePostCardOCR,
 } from '../api/client';
 import Modal from '../components/Modal';
 import SafeImage from '../components/SafeImage';
@@ -175,6 +177,18 @@ const PostDetailPage = () => {
   const [reportModalError, setReportModalError] = useState('');
   const [reportBusy, setReportBusy] = useState(false);
 
+  // Inline Card OCR edit state
+  const [editingOcrId, setEditingOcrId] = useState(null);
+  const [ocrForm, setOcrForm] = useState({
+    card_type: 'other_card',
+    holder_name: '',
+    issuer_org: '',
+    birth_or_expiry: '',
+    card_number: '',
+  });
+  const [ocrSaving, setOcrSaving] = useState(false);
+  const [ocrEditError, setOcrEditError] = useState('');
+
   const fetchMatchesForPost = useCallback(
     async (detailData) => {
       const isPostLost = detailData?.post_type === 'lost';
@@ -213,6 +227,8 @@ const PostDetailPage = () => {
         setVerificationNote('');
         setReportOpen(false);
         setReportDetails('');
+        setEditingOcrId(null);
+        setOcrEditError('');
         setPollTimedOut(false);
         setError('');
         const matchItems = await fetchMatchesForPost(detailData);
@@ -474,6 +490,56 @@ const PostDetailPage = () => {
     return canConfirmMatch(item);
   };
   const cardOcrResults = Array.isArray(post.card_ocr_results) ? post.card_ocr_results : [];
+  const canEditOcr = Boolean(isAdmin || (isOwner && post.status === 'active'));
+
+  const startEditOcr = (ocr) => {
+    setEditingOcrId(ocr.id);
+    setOcrEditError('');
+    setOcrForm({
+      card_type: ocr.card_type || 'other_card',
+      holder_name: ocr.holder_name || '',
+      issuer_org: ocr.issuer_org || '',
+      birth_or_expiry: ocr.card_type === 'bank_card' ? '' : ocr.birth_or_expiry || '',
+      card_number: '',
+    });
+  };
+
+  const cancelEditOcr = () => {
+    setEditingOcrId(null);
+    setOcrEditError('');
+  };
+
+  const handleSaveOcr = async (e, ocr) => {
+    e.preventDefault();
+    if (!ocr?.id) return;
+    setOcrSaving(true);
+    setOcrEditError('');
+    try {
+      const payload = {
+        card_type: ocrForm.card_type,
+        holder_name: ocrForm.holder_name,
+        issuer_org: ocrForm.issuer_org,
+        birth_or_expiry: ocrForm.card_type === 'bank_card' ? null : ocrForm.birth_or_expiry,
+      };
+      if (ocrForm.card_number.trim()) {
+        payload.card_number = ocrForm.card_number.trim();
+      }
+      const updated = await updatePostCardOCR(postId, ocr.id, payload);
+      const nextPost = {
+        ...post,
+        card_ocr_results: cardOcrResults.map((item) => (item.id === updated.id ? updated : item)),
+      };
+      setPost(nextPost);
+      setEditingOcrId(null);
+      setFeedback('Đã cập nhật thông tin giấy tờ / thẻ và làm mới gợi ý AI.');
+      const nextMatches = await fetchMatchesForPost(nextPost);
+      setMatches(nextMatches);
+    } catch (err) {
+      setOcrEditError(extractApiErrorMessage(err, 'Không thể cập nhật thông tin thẻ OCR.'));
+    } finally {
+      setOcrSaving(false);
+    }
+  };
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
@@ -659,34 +725,203 @@ const PostDetailPage = () => {
                 </span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {cardOcrResults.map((ocr, idx) => (
-                  <div
-                    key={ocr.id || idx}
-                    className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-1.5 text-xs"
-                  >
-                    <div className="font-extrabold text-[#0f766e]">
-                      {CARD_TYPE_LABELS[ocr.card_type] || ocr.card_type || 'Thẻ / Giấy tờ'}
+                {cardOcrResults.map((ocr, idx) => {
+                  const isEditingThis = Boolean(ocr.id && editingOcrId === ocr.id);
+                  const isManuallyEdited = Boolean(ocr.extracted_metadata?.manually_edited);
+
+                  if (isEditingThis) {
+                    return (
+                      <form
+                        key={ocr.id || idx}
+                        onSubmit={(e) => handleSaveOcr(e, ocr)}
+                        className="sm:col-span-2 p-4 rounded-2xl bg-[#f0fdfa]/60 border border-[#99f6e4] space-y-3 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-extrabold text-[#0f766e]">
+                            Chỉnh sửa thông tin thẻ / giấy tờ
+                          </span>
+                          <button
+                            type="button"
+                            onClick={cancelEditOcr}
+                            disabled={ocrSaving}
+                            className="text-[#64748b] hover:text-[#0d1c2e] cursor-pointer"
+                            aria-label="Đóng chỉnh sửa"
+                          >
+                            <X size={15} />
+                          </button>
+                        </div>
+
+                        {ocrEditError && (
+                          <div className="px-3 py-2 rounded-xl bg-red-50 border border-red-200 text-red-700 font-semibold">
+                            {ocrEditError}
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <label className="block space-y-1">
+                            <span className="font-bold text-[#334155]">Loại giấy tờ / thẻ</span>
+                            <select
+                              value={ocrForm.card_type}
+                              onChange={(e) =>
+                                setOcrForm((prev) => ({
+                                  ...prev,
+                                  card_type: e.target.value,
+                                  birth_or_expiry:
+                                    e.target.value === 'bank_card' ? '' : prev.birth_or_expiry,
+                                }))
+                              }
+                              className="w-full px-3 py-2 rounded-xl bg-white border border-slate-200 text-[#0d1c2e] font-semibold focus:outline-none focus:border-[#0f766e]"
+                            >
+                              {Object.entries(CARD_TYPE_LABELS).map(([val, label]) => (
+                                <option key={val} value={val}>
+                                  {label}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+
+                          <label className="block space-y-1">
+                            <span className="font-bold text-[#334155]">Chủ thẻ (Họ và tên)</span>
+                            <input
+                              type="text"
+                              value={ocrForm.holder_name}
+                              onChange={(e) =>
+                                setOcrForm((prev) => ({ ...prev, holder_name: e.target.value }))
+                              }
+                              placeholder="VD: NGUYỄN VĂN AN"
+                              className="w-full px-3 py-2 rounded-xl bg-white border border-slate-200 text-[#0d1c2e] font-semibold focus:outline-none focus:border-[#0f766e]"
+                            />
+                          </label>
+
+                          <label className="block space-y-1">
+                            <span className="font-bold text-[#334155]">
+                              Đơn vị cấp (Trường / Ngân hàng)
+                            </span>
+                            <input
+                              type="text"
+                              value={ocrForm.issuer_org}
+                              onChange={(e) =>
+                                setOcrForm((prev) => ({ ...prev, issuer_org: e.target.value }))
+                              }
+                              placeholder="VD: Trường Đại học Văn Lang"
+                              className="w-full px-3 py-2 rounded-xl bg-white border border-slate-200 text-[#0d1c2e] font-semibold focus:outline-none focus:border-[#0f766e]"
+                            />
+                          </label>
+
+                          {ocrForm.card_type !== 'bank_card' && (
+                            <label className="block space-y-1">
+                              <span className="font-bold text-[#334155]">Ngày sinh</span>
+                              <input
+                                type="text"
+                                value={ocrForm.birth_or_expiry}
+                                onChange={(e) =>
+                                  setOcrForm((prev) => ({
+                                    ...prev,
+                                    birth_or_expiry: e.target.value,
+                                  }))
+                                }
+                                placeholder="VD: 02/09/1997"
+                                className="w-full px-3 py-2 rounded-xl bg-white border border-slate-200 text-[#0d1c2e] font-semibold focus:outline-none focus:border-[#0f766e]"
+                              />
+                            </label>
+                          )}
+
+                          <label className="block space-y-1 sm:col-span-2">
+                            <span className="font-bold text-[#334155]">
+                              Cập nhật Mã / Số thẻ mới{' '}
+                              <span className="font-normal text-[#64748b]">
+                                (để trống nếu giữ nguyên{' '}
+                                {ocr.card_number_masked ? `«${ocr.card_number_masked}»` : 'giá trị cũ'}
+                                ; số CCCD/thẻ ngân hàng sẽ tự động che mờ &amp; mã hóa)
+                              </span>
+                            </span>
+                            <input
+                              type="text"
+                              value={ocrForm.card_number}
+                              onChange={(e) =>
+                                setOcrForm((prev) => ({ ...prev, card_number: e.target.value }))
+                              }
+                              placeholder="Nhập lại nếu AI đọc sai số thẻ / MSSV..."
+                              className="w-full px-3 py-2 rounded-xl bg-white border border-slate-200 font-mono text-[#0d1c2e] font-semibold focus:outline-none focus:border-[#0f766e]"
+                            />
+                          </label>
+                        </div>
+
+                        <div className="flex items-center justify-end gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={cancelEditOcr}
+                            disabled={ocrSaving}
+                            className="px-3.5 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[#475569] font-bold cursor-pointer"
+                          >
+                            Hủy
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={ocrSaving}
+                            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-[#0f766e] hover:bg-[#115e59] text-white font-bold disabled:opacity-60 cursor-pointer"
+                          >
+                            {ocrSaving && <Loader2 size={13} className="animate-spin" />}
+                            Lưu thay đổi
+                          </button>
+                        </div>
+                      </form>
+                    );
+                  }
+
+                  return (
+                    <div
+                      key={ocr.id || idx}
+                      className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-1.5 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-extrabold text-[#0f766e]">
+                            {CARD_TYPE_LABELS[ocr.card_type] || ocr.card_type || 'Thẻ / Giấy tờ'}
+                          </span>
+                          {isManuallyEdited && (
+                            <span className="px-2 py-0.5 rounded-full bg-teal-50 border border-teal-200 text-[10px] font-bold text-[#0f766e]">
+                              Đã chỉnh sửa
+                            </span>
+                          )}
+                        </div>
+                        {canEditOcr && ocr.id && (
+                          <button
+                            type="button"
+                            onClick={() => startEditOcr(ocr)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:border-[#0f766e] hover:text-[#0f766e] text-[11px] font-bold text-[#475569] transition-colors cursor-pointer"
+                          >
+                            <Pencil size={11} /> Chỉnh sửa
+                          </button>
+                        )}
+                      </div>
+                      {ocr.holder_name && (
+                        <div className="text-[#0d1c2e]">
+                          <span className="text-[#64748b] font-semibold">Chủ thẻ: </span>
+                          <span className="font-bold">{ocr.holder_name}</span>
+                        </div>
+                      )}
+                      {ocr.card_number_masked && (
+                        <div className="text-[#0d1c2e]">
+                          <span className="text-[#64748b] font-semibold">Mã / Số thẻ: </span>
+                          <span className="font-mono font-bold">{ocr.card_number_masked}</span>
+                        </div>
+                      )}
+                      {ocr.issuer_org && (
+                        <div className="text-[#0d1c2e]">
+                          <span className="text-[#64748b] font-semibold">Đơn vị cấp: </span>
+                          <span className="font-semibold">{ocr.issuer_org}</span>
+                        </div>
+                      )}
+                      {ocr.birth_or_expiry && ocr.card_type !== 'bank_card' && (
+                        <div className="text-[#0d1c2e]">
+                          <span className="text-[#64748b] font-semibold">Ngày sinh: </span>
+                          <span className="font-semibold">{ocr.birth_or_expiry}</span>
+                        </div>
+                      )}
                     </div>
-                    {ocr.holder_name && (
-                      <div className="text-[#0d1c2e]">
-                        <span className="text-[#64748b] font-semibold">Chủ thẻ: </span>
-                        <span className="font-bold">{ocr.holder_name}</span>
-                      </div>
-                    )}
-                    {ocr.card_number_masked && (
-                      <div className="text-[#0d1c2e]">
-                        <span className="text-[#64748b] font-semibold">Mã / Số thẻ: </span>
-                        <span className="font-mono font-bold">{ocr.card_number_masked}</span>
-                      </div>
-                    )}
-                    {ocr.issuer_org && (
-                      <div className="text-[#0d1c2e]">
-                        <span className="text-[#64748b] font-semibold">Đơn vị cấp: </span>
-                        <span className="font-semibold">{ocr.issuer_org}</span>
-                      </div>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           ) : (

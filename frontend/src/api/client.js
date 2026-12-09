@@ -213,6 +213,11 @@ export const getPostCardOCR = async (postId) => {
   return data;
 };
 
+export const updatePostCardOCR = async (postId, ocrId, payload) => {
+  const { data } = await api.patch(`/ocr/posts/${postId}/records/${ocrId}`, payload);
+  return data;
+};
+
 // ============================================================================
 // AI Matching & Two-Sided Handover Confirmation APIs
 // ============================================================================

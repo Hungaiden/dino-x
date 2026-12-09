@@ -52,8 +52,10 @@ services:
       - "8002"
     environment:
       OCR_VIETOCR_WEIGHTS: ${OCR_VIETOCR_WEIGHTS:-vgg_seq2seq}
+      OCR_VIETOCR_WEIGHTS_DIR: /app/weights
       OCR_DEVICE: ${OCR_DEVICE:-cpu}
     volumes:
+      - ./backend/ocr_service/weights:/app/weights
       - ocr_weights_cache:/app/cache
     networks:
       - timlai_net
