@@ -145,6 +145,9 @@ def test_card_ocr_engine_extract_card_with_mocked_models():
 
 
 def test_build_vietocr_config_loads_offline_without_network(tmp_path, monkeypatch):
+    import sys
+    import types
+
     cfg_file = tmp_path / "vgg_seq2seq.yml"
     cfg_file.write_text(
         "vocab: abc\ncnn:\n  pretrained: true\npredictor:\n  beamsearch: true\nweights: https://vocr.vn/bad.pth\n",
@@ -153,14 +156,33 @@ def test_build_vietocr_config_loads_offline_without_network(tmp_path, monkeypatc
     pth_file = tmp_path / "vgg_seq2seq.pth"
     pth_file.write_bytes(b"fake-weights")
 
-    from vietocr.tool.config import Cfg
+    class FakeCfg:
+        @staticmethod
+        def load_config_from_file(path: str):
+            assert path == str(cfg_file)
+            return {
+                "vocab": "abc",
+                "cnn": {"pretrained": True},
+                "predictor": {"beamsearch": True},
+                "weights": "https://vocr.vn/bad.pth",
+            }
 
-    def _fail_if_remote(_name: str):
-        raise AssertionError(
-            "Should not call remote Cfg.load_config_from_name when local .yml exists"
-        )
+        @staticmethod
+        def load_config_from_name(_name: str):
+            raise AssertionError(
+                "Should not call remote Cfg.load_config_from_name when local .yml exists"
+            )
 
-    monkeypatch.setattr(Cfg, "load_config_from_name", staticmethod(_fail_if_remote))
+    vietocr_mod = types.ModuleType("vietocr")
+    vietocr_tool_mod = types.ModuleType("vietocr.tool")
+    vietocr_config_mod = types.ModuleType("vietocr.tool.config")
+    vietocr_config_mod.Cfg = FakeCfg
+    vietocr_tool_mod.config = vietocr_config_mod
+    vietocr_mod.tool = vietocr_tool_mod
+
+    monkeypatch.setitem(sys.modules, "vietocr", vietocr_mod)
+    monkeypatch.setitem(sys.modules, "vietocr.tool", vietocr_tool_mod)
+    monkeypatch.setitem(sys.modules, "vietocr.tool.config", vietocr_config_mod)
 
     cfg = build_vietocr_config("vgg_seq2seq", "cpu", weights_dir=tmp_path)
     assert cfg["weights"] == str(pth_file)
