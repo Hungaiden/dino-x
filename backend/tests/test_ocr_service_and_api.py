@@ -215,3 +215,255 @@ def test_ocr_service_is_fault_tolerant_and_skips_empty_text():
     assert summary["failed"] == 1
     assert len(summary["errors"]) == 1
     db.rollback.assert_called_once()
+
+
+def _make_mock_db_for_ocr_update(post, record, detected_obj=None):
+    db = MagicMock()
+
+    def _query_side_effect(model):
+        q = MagicMock()
+        name = getattr(model, "__name__", "")
+        if name == "Post":
+            q.filter.return_value.first.return_value = post
+        elif name == "CardOCRResult":
+            q.filter.return_value.first.return_value = record
+        elif name == "DetectedObject":
+            q.filter.return_value.first.return_value = detected_obj
+        return q
+
+    db.query.side_effect = _query_side_effect
+    return db
+
+
+def test_update_card_ocr_record_owner_updates_fields_and_preserves_number_when_blank():
+    from app.models.enums import PostStatusEnum
+    from app.schemas.ocr import CardOCRUpdateRequest
+
+    owner_id = uuid.uuid4()
+    post = SimpleNamespace(id=uuid.uuid4(), user_id=owner_id, status=PostStatusEnum.active)
+    owner = SimpleNamespace(id=owner_id, role="user", is_active=True)
+    obj = SimpleNamespace(id=uuid.uuid4(), auto_description="old")
+    record = SimpleNamespace(
+        id=uuid.uuid4(),
+        object_id=obj.id,
+        post_id=post.id,
+        card_type="student_card",
+        holder_name="NGUYEN VAN MINH",
+        holder_name_norm="nguyen van minh",
+        card_number_masked="22123456",
+        card_number_last4="3456",
+        card_number_hash="existing_hash_123",
+        issuer_org=None,
+        issuer_org_norm=None,
+        birth_or_expiry=None,
+        raw_ocr_text="TRƯỜNG ĐẠI HỌC VĂN LANG",
+        ocr_confidence=0.81,
+        extracted_metadata={"lines_count": 3, "rotation_deg": 0},
+        created_at=datetime.now(timezone.utc),
+    )
+
+    db = _make_mock_db_for_ocr_update(post, record, obj)
+    payload = CardOCRUpdateRequest(
+        holder_name="  NGUYỄN VĂN MINH  ",
+        issuer_org="Trường Đại học Văn Lang",
+        birth_or_expiry="15/08/2004",
+        card_number="",  # Để trống -> giữ nguyên số thẻ & mã băm cũ
+    )
+
+    service = OCRService()
+    with patch("app.services.matching_service.matching_service.match_post_safely") as mock_match:
+        updated = service.update_card_ocr_record(
+            db, post.id, record.id, payload, current_user=owner
+        )
+
+    assert updated.holder_name == "NGUYỄN VĂN MINH"
+    assert updated.holder_name_norm == "nguyen van minh"
+    assert updated.issuer_org == "Trường Đại học Văn Lang"
+    assert updated.issuer_org_norm == "truong dai hoc van lang"
+    assert updated.birth_or_expiry == "15/08/2004"
+    # Giữ nguyên số thẻ & mã băm cũ khi để trống card_number
+    assert updated.card_number_masked == "22123456"
+    assert updated.card_number_last4 == "3456"
+    assert updated.card_number_hash == "existing_hash_123"
+    assert updated.ocr_confidence >= 0.98
+    assert updated.extracted_metadata["manually_edited"] is True
+    assert updated.extracted_metadata["rotation_deg"] == 0
+    assert "NGUYỄN VĂN MINH" in (obj.auto_description or "")
+    db.commit.assert_called_once()
+    mock_match.assert_called_once_with(db, post.id)
+
+
+def test_update_card_ocr_record_rehashes_and_masks_new_cccd_and_strips_bank_expiry():
+    from app.ai.ocr.card_parser import hash_card_number
+    from app.models.enums import PostStatusEnum
+    from app.schemas.ocr import CardOCRUpdateRequest
+
+    owner_id = uuid.uuid4()
+    post = SimpleNamespace(id=uuid.uuid4(), user_id=owner_id, status=PostStatusEnum.active)
+    owner = SimpleNamespace(id=owner_id, role="user", is_active=True)
+    record = SimpleNamespace(
+        id=uuid.uuid4(),
+        object_id=uuid.uuid4(),
+        post_id=post.id,
+        card_type="cccd",
+        holder_name="LE VAN A",
+        holder_name_norm="le van a",
+        card_number_masked="0792****1111",
+        card_number_last4="1111",
+        card_number_hash="old_hash",
+        issuer_org=None,
+        issuer_org_norm=None,
+        birth_or_expiry="01/01/2000",
+        raw_ocr_text="",
+        ocr_confidence=0.80,
+        extracted_metadata={},
+        created_at=datetime.now(timezone.utc),
+    )
+
+    db = _make_mock_db_for_ocr_update(post, record, None)
+    service = OCRService()
+    with patch("app.services.matching_service.matching_service.match_post_safely"):
+        updated = service.update_card_ocr_record(
+            db,
+            post.id,
+            record.id,
+            CardOCRUpdateRequest(card_type="cccd", card_number="079203099988"),
+            current_user=owner,
+        )
+
+    assert updated.card_number_masked == "0792****9988"
+    assert updated.card_number_last4 == "9988"
+    assert updated.card_number_hash == hash_card_number("079203099988", "cccd")
+
+    # Đổi sang bank_card -> birth_or_expiry bắt buộc bị xóa về None
+    db2 = _make_mock_db_for_ocr_update(post, record, None)
+    with patch("app.services.matching_service.matching_service.match_post_safely"):
+        updated_bank = service.update_card_ocr_record(
+            db2,
+            post.id,
+            record.id,
+            CardOCRUpdateRequest(
+                card_type="bank_card", birth_or_expiry="12/28", issuer_org="Vietcombank"
+            ),
+            current_user=owner,
+        )
+    assert updated_bank.card_type == "bank_card"
+    assert updated_bank.birth_or_expiry is None
+
+
+def test_update_card_ocr_record_enforces_owner_admin_and_post_status():
+    import pytest
+
+    from app.models.enums import PostStatusEnum
+    from app.schemas.ocr import CardOCRUpdateRequest
+
+    owner_id = uuid.uuid4()
+    stranger = SimpleNamespace(id=uuid.uuid4(), role="user", is_active=True)
+    owner = SimpleNamespace(id=owner_id, role="user", is_active=True)
+    admin = SimpleNamespace(id=uuid.uuid4(), role="admin", is_active=True)
+
+    post_active = SimpleNamespace(id=uuid.uuid4(), user_id=owner_id, status=PostStatusEnum.active)
+    post_resolved = SimpleNamespace(
+        id=uuid.uuid4(), user_id=owner_id, status=PostStatusEnum.resolved
+    )
+    record = SimpleNamespace(
+        id=uuid.uuid4(),
+        object_id=uuid.uuid4(),
+        post_id=post_active.id,
+        card_type="student_card",
+        holder_name="A",
+        holder_name_norm="a",
+        card_number_masked=None,
+        card_number_last4=None,
+        card_number_hash=None,
+        issuer_org=None,
+        issuer_org_norm=None,
+        birth_or_expiry=None,
+        raw_ocr_text="",
+        ocr_confidence=0.8,
+        extracted_metadata={},
+        created_at=datetime.now(timezone.utc),
+    )
+
+    service = OCRService()
+    payload = CardOCRUpdateRequest(holder_name="NGUYỄN VĂN B")
+
+    # Người lạ bị chặn 403 (PermissionError)
+    db_stranger = _make_mock_db_for_ocr_update(post_active, record, None)
+    with pytest.raises(PermissionError):
+        service.update_card_ocr_record(
+            db_stranger, post_active.id, record.id, payload, current_user=stranger
+        )
+
+    # Chủ bài không được sửa khi bài đã resolved
+    record.post_id = post_resolved.id
+    db_resolved = _make_mock_db_for_ocr_update(post_resolved, record, None)
+    with pytest.raises(ValueError):
+        service.update_card_ocr_record(
+            db_resolved, post_resolved.id, record.id, payload, current_user=owner
+        )
+
+    # Admin vẫn được sửa bài đã resolved (và không chạy lại matching trên bài đã đóng)
+    db_admin = _make_mock_db_for_ocr_update(post_resolved, record, None)
+    with patch("app.services.matching_service.matching_service.match_post_safely") as mock_match:
+        updated = service.update_card_ocr_record(
+            db_admin, post_resolved.id, record.id, payload, current_user=admin
+        )
+    assert updated.holder_name == "NGUYỄN VĂN B"
+    mock_match.assert_not_called()
+
+
+def test_api_patch_post_card_ocr_record_status_codes():
+    post_id = uuid.uuid4()
+    rec_id = uuid.uuid4()
+    fake_user = SimpleNamespace(id=uuid.uuid4(), role="user", is_active=True)
+    fake_updated = SimpleNamespace(
+        id=rec_id,
+        object_id=uuid.uuid4(),
+        post_id=post_id,
+        card_type="student_card",
+        holder_name="LÊ THỊ THANH HIỀN",
+        holder_name_norm="le thi thanh hien",
+        card_number_masked="151A140823",
+        card_number_last4="0823",
+        issuer_org="Trường Đại học Văn Hiến",
+        issuer_org_norm="truong dai hoc van hien",
+        birth_or_expiry="02/09/1997",
+        raw_ocr_text="THẺ SINH VIÊN",
+        ocr_confidence=0.98,
+        extracted_metadata={"manually_edited": True},
+        created_at=datetime.now(timezone.utc),
+    )
+
+    app.dependency_overrides[dependencies.get_current_user] = lambda: fake_user
+    try:
+        client = TestClient(app)
+        with patch(
+            "app.services.ocr_service.ocr_service.update_card_ocr_record",
+            return_value=fake_updated,
+        ):
+            resp = client.patch(
+                f"/api/ocr/posts/{post_id}/records/{rec_id}",
+                json={"holder_name": "LÊ THỊ THANH HIỀN", "issuer_org": "Trường Đại học Văn Hiến"},
+            )
+        assert resp.status_code == 200
+        assert resp.json()["issuer_org"] == "Trường Đại học Văn Hiến"
+        assert resp.json()["extracted_metadata"]["manually_edited"] is True
+
+        with patch(
+            "app.services.ocr_service.ocr_service.update_card_ocr_record",
+            side_effect=PermissionError("Không có quyền chỉnh sửa"),
+        ):
+            resp_403 = client.patch(
+                f"/api/ocr/posts/{post_id}/records/{rec_id}",
+                json={"holder_name": "X"},
+            )
+        assert resp_403.status_code == 403
+
+        resp_422 = client.patch(
+            f"/api/ocr/posts/{post_id}/records/{rec_id}",
+            json={"card_type": "invalid_type"},
+        )
+        assert resp_422.status_code == 422
+    finally:
+        app.dependency_overrides.clear()

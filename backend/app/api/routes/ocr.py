@@ -9,6 +9,8 @@ from app.core.upload_validation import read_and_validate_image
 from app.models.user import User
 from app.schemas.ocr import (
     CardOCRExtractResponse,
+    CardOCRRecordResponse,
+    CardOCRUpdateRequest,
     OCRBackfillResponse,
     OCRBlurBackfillResponse,
     PostCardOCRListResponse,
@@ -78,6 +80,31 @@ def get_post_card_ocr(
         raise HTTPException(status_code=404, detail="Không tìm thấy bài đăng.") from err
     except PermissionError as err:
         raise HTTPException(status_code=403, detail=str(err)) from err
+
+
+@router.patch("/posts/{post_id}/records/{ocr_id}", response_model=CardOCRRecordResponse)
+def update_post_card_ocr_record(
+    post_id: uuid.UUID,
+    ocr_id: uuid.UUID,
+    payload: CardOCRUpdateRequest,
+    current_user: User = Depends(dependencies.get_current_user),
+    db: Session = Depends(dependencies.get_db),
+):
+    """Chỉnh sửa thủ công thông tin thẻ OCR đã trích xuất (chỉ chủ bài đăng hoặc Admin)."""
+    try:
+        return ocr_service.update_card_ocr_record(
+            db,
+            post_id,
+            ocr_id,
+            payload,
+            current_user=current_user,
+        )
+    except LookupError as err:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi OCR thẻ.") from err
+    except PermissionError as err:
+        raise HTTPException(status_code=403, detail=str(err)) from err
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
 
 
 @router.post("/backfill", response_model=OCRBackfillResponse)

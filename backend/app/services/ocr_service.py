@@ -8,7 +8,14 @@ from sqlalchemy.orm import Session
 from app.ai.crop.cropper import crop_image_bbox
 from app.ai.detection.dino_client import dino_client
 from app.ai.detection.prompt_builder import build_detection_prompt
-from app.ai.ocr.card_parser import ParsedCardInfo, is_card_candidate
+from app.ai.ocr.card_parser import (
+    ParsedCardInfo,
+    build_auto_description,
+    hash_card_number,
+    is_card_candidate,
+    mask_card_number,
+    normalize_vn_text,
+)
 from app.ai.ocr.ocr_engine import card_ocr_engine
 from app.ai.privacy.card_redactor import (
     classify_sensitive_ocr_boxes,
@@ -423,7 +430,21 @@ class OCRService:
             or parsed.card_number_masked
             or parsed.issuer_org
         )
-        if not has_signal:
+        has_identity = bool(
+            parsed.holder_name
+            or parsed.card_number_hash
+            or parsed.card_number_masked
+            or parsed.issuer_org
+        )
+        is_low_conf = float(parsed.ocr_confidence or 0.0) < float(
+            settings.CARD_UPLOAD_MIN_OCR_CONFIDENCE
+        )
+        # Không lưu bản ghi rác: đọc ra vài ký tự (VD: logo 'ATSKIN' trên da ví) nhưng
+        # không có bất kỳ trường định danh nào và độ tin cậy dưới ngưỡng.
+        if not has_signal or (not has_identity and is_low_conf):
+            if force_recompute:
+                card_ocr_repo.delete_by_object_id(db, obj.id)
+                obj.auto_description = None
             return None, "empty_text"
 
         record = card_ocr_repo.upsert_ocr_result(
@@ -543,6 +564,122 @@ class OCRService:
             "items": records,
         }
 
+    def update_card_ocr_record(
+        self,
+        db: Session,
+        post_id: uuid.UUID,
+        ocr_id: uuid.UUID,
+        payload: Any,
+        *,
+        current_user: User,
+    ) -> CardOCRResult:
+        """
+        Cho phép chủ bài đăng hoặc Admin chỉnh sửa thủ công thông tin định danh OCR của 1 thẻ:
+        - Kiểm soát RBAC (chủ bài hoặc Admin; người dùng thường không sửa được bài đã resolved/closed).
+        - Tự chuẩn hóa `holder_name_norm`, `issuer_org_norm`, che mờ & băm SHA-256 lại số thẻ mới
+          (giữ nguyên số/mã băm cũ nếu `card_number` để trống).
+        - Cập nhật `detected_objects.auto_description` và kích hoạt làm mới gợi ý AI nếu bài đang active.
+        """
+        post = db.query(Post).filter(Post.id == post_id).first()
+        if post is None:
+            raise LookupError(f"Post {post_id} not found.")
+        if not can_view_post_ocr(post, current_user):
+            raise PermissionError(
+                "Chỉ chủ bài đăng hoặc quản trị viên mới có quyền chỉnh sửa thông tin OCR thẻ."
+            )
+
+        is_admin = str(getattr(current_user, "role", "")).strip().lower() == "admin"
+        post_status = getattr(post, "status", None)
+        if not is_admin and post_status in {PostStatusEnum.resolved, PostStatusEnum.closed}:
+            raise ValueError(
+                "Không thể chỉnh sửa thông tin OCR khi bài đăng đã hoàn tất hoặc bị ẩn."
+            )
+
+        record = (
+            db.query(CardOCRResult)
+            .filter(CardOCRResult.id == ocr_id, CardOCRResult.post_id == post_id)
+            .first()
+        )
+        if record is None:
+            raise LookupError(f"CardOCRResult {ocr_id} not found for post {post_id}.")
+
+        fields_set = set(getattr(payload, "model_fields_set", set()) or set())
+
+        if "card_type" in fields_set and payload.card_type is not None:
+            record.card_type = str(payload.card_type).strip().lower()
+
+        if "holder_name" in fields_set:
+            cleaned_name = " ".join((payload.holder_name or "").split()).strip()
+            record.holder_name = cleaned_name or None
+            record.holder_name_norm = normalize_vn_text(cleaned_name) or None
+
+        if "issuer_org" in fields_set:
+            cleaned_org = " ".join((payload.issuer_org or "").split()).strip()
+            record.issuer_org = cleaned_org or None
+            record.issuer_org_norm = normalize_vn_text(cleaned_org) or None
+
+        if record.card_type == "bank_card":
+            record.birth_or_expiry = None
+        elif "birth_or_expiry" in fields_set:
+            cleaned_dob = " ".join((payload.birth_or_expiry or "").split()).strip()
+            record.birth_or_expiry = cleaned_dob or None
+
+        if "card_number" in fields_set and payload.card_number is not None:
+            raw_number = payload.card_number.strip()
+            if raw_number:
+                alnum_only = "".join(ch for ch in raw_number if ch.isalnum()).upper()
+                if len(alnum_only) < 4:
+                    raise ValueError("Mã / số thẻ phải có ít nhất 4 ký tự chữ hoặc số.")
+                record.card_number_masked = mask_card_number(raw_number, record.card_type)
+                record.card_number_last4 = alnum_only[-4:]
+                record.card_number_hash = hash_card_number(raw_number, record.card_type)
+
+        existing_meta = (
+            dict(record.extracted_metadata) if isinstance(record.extracted_metadata, dict) else {}
+        )
+        existing_meta["manually_edited"] = True
+        record.extracted_metadata = existing_meta
+        record.ocr_confidence = max(float(record.ocr_confidence or 0.0), 0.98)
+
+        detected_obj = (
+            db.query(DetectedObject).filter(DetectedObject.id == record.object_id).first()
+            if record.object_id is not None
+            else None
+        )
+        if detected_obj is not None:
+            parsed_summary = ParsedCardInfo(
+                card_type=record.card_type,
+                holder_name=record.holder_name,
+                holder_name_norm=record.holder_name_norm,
+                card_number_masked=record.card_number_masked,
+                card_number_last4=record.card_number_last4,
+                card_number_hash=record.card_number_hash,
+                issuer_org=record.issuer_org,
+                issuer_org_norm=record.issuer_org_norm,
+                birth_or_expiry=record.birth_or_expiry,
+                raw_ocr_text=record.raw_ocr_text or "",
+                ocr_confidence=float(record.ocr_confidence or 0.98),
+                extracted_metadata=existing_meta,
+            )
+            detected_obj.auto_description = build_auto_description(parsed_summary)
+
+        db.commit()
+        db.refresh(record)
+
+        if post_status == PostStatusEnum.active:
+            try:
+                from app.services.matching_service import matching_service
+
+                matching_service.match_post_safely(db, post.id)
+            except Exception as match_err:
+                logger.warning(
+                    "Post-edit matching refresh failed for post %s: %s",
+                    post.id,
+                    match_err,
+                )
+
+        return record
+
     def backfill_card_ocr(
         self,
         db: Session,
@@ -650,12 +787,18 @@ class OCRService:
                 continue
 
             ocr_lines = ocr_lines_from_metadata(ocr_rec.extracted_metadata) if ocr_rec else []
+            ocr_meta = (
+                ocr_rec.extracted_metadata
+                if ocr_rec and isinstance(ocr_rec.extracted_metadata, dict)
+                else {}
+            )
             card_items.append(
                 {
                     "bbox": obj.bbox,
                     "ocr_lines": ocr_lines,
                     "parsed_card": ocr_rec,
                     "card_type": ocr_rec.card_type if ocr_rec else "other_card",
+                    "rotation_deg": ocr_meta.get("rotation_deg"),
                 }
             )
 
