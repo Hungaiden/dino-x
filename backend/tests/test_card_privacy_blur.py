@@ -139,6 +139,53 @@ def test_redact_card_on_full_image_inverse_maps_rotated_card_accurately():
     assert preserved_name_strip.std() > 100.0
 
 
+def test_redact_card_on_full_image_respects_rotation_deg_0_for_upright_portrait_card():
+    # Thẻ dọc tự nhiên (w=260, h=420) với OCR chạy ở rotation_deg=0 (KHÔNG xoay 90° CW):
+    # Khi upscale (scale = min(2.5, 900/260) = 2.5 -> 650x1050), dòng MSSV ở phần đáy (y: 800..880)
+    # phải được che đúng ở phần đáy thẻ trên ảnh gốc, còn phần tên ở trên (y: 250..330) giữ nguyên!
+    full_rgb = np.full((700, 700, 3), 200, dtype=np.uint8)
+    card_bbox = [180.0, 100.0, 440.0, 520.0]
+
+    checker = ((np.indices((420, 260)).sum(axis=0) // 4) % 2 * 255).astype(np.uint8)
+    full_rgb[100:520, 180:440, 0] = checker
+    full_rgb[100:520, 180:440, 1] = checker
+    full_rgb[100:520, 180:440, 2] = checker
+
+    buf = io.BytesIO()
+    Image.fromarray(full_rgb).save(buf, format="JPEG", quality=98)
+    orig_bytes = buf.getvalue()
+
+    fake_lines = [
+        OCRLine("TRƯỜNG ĐẠI HỌC VĂN LANG", 0.94, _poly(40, 60, 600, 120)),
+        OCRLine("NGUYỄN TRỊNH QUỲNH NHI", 0.94, _poly(40, 250, 600, 330)),
+        OCRLine("MSSV: 187DH10695", 0.96, _poly(60, 800, 580, 880)),
+    ]
+    fake_parsed = parse_card_ocr_lines(fake_lines, post_title="Nhặt được thẻ sinh viên")
+
+    blurred_bytes, redacted_count = redact_card_on_full_image(
+        orig_bytes,
+        card_items=[
+            {
+                "bbox": card_bbox,
+                "ocr_lines": fake_lines,
+                "parsed_card": fake_parsed,
+                "rotation_deg": 0,
+            }
+        ],
+    )
+    assert blurred_bytes is not None
+    assert redacted_count >= 1
+
+    out_rgb = np.array(Image.open(io.BytesIO(blurred_bytes)).convert("RGB"))
+    card_patch = out_rgb[100:520, 180:440, 0].astype(float)
+    # y=800..880 trong hệ 650x1050 (scale 2.5) -> y_rel = 320..352 trên thẻ gốc (phần giá trị MSSV bên phải)
+    redacted_bottom_strip = card_patch[325:348, 100:220]
+    # y=250..330 -> y_rel = 100..132 trên thẻ gốc (phần tên ở trên) -> giữ nguyên nét caro
+    preserved_top_strip = card_patch[105:128, 40:210]
+    assert redacted_bottom_strip.std() < 25.0
+    assert preserved_top_strip.std() > 100.0
+
+
 def test_resolve_public_image_url_prefers_blurred_url():
     img_with_blur = SimpleNamespace(
         original_url="https://cdn.example.com/raw_cccd.jpg",

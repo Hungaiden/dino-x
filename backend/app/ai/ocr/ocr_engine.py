@@ -2,10 +2,12 @@ import base64
 import io
 import json
 import logging
+import os
 import re
 import threading
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 import cv2
@@ -32,11 +34,12 @@ def preprocess_card_image(
     *,
     apply_clahe: bool = True,
     target_min_width: int = 900,
+    auto_rotate_portrait: bool = True,
 ) -> np.ndarray:
     """
     Tiền xử lý ảnh thẻ trước khi đưa vào OCR:
     1. Tôn trọng hướng EXIF của ảnh chụp từ điện thoại.
-    2. Tự động xoay ngang nếu ảnh thẻ đang bị dựng dọc (H > 1.25 * W).
+    2. Tùy chọn xoay ngang 90° CW nếu ảnh thẻ đang bị dựng dọc (`H > 1.25 * W`) và `auto_rotate_portrait=True`.
     3. Nâng độ phân giải nếu ảnh crop quá nhỏ để không sót chữ nhỏ trên CCCD/Thẻ SV.
     4. Cân bằng tương phản cục bộ nhẹ (CLAHE trên kênh độ sáng L) hỗ trợ số thẻ dập nổi / thiếu sáng.
     """
@@ -45,7 +48,7 @@ def preprocess_card_image(
     img_bgr = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
 
     h, w = img_bgr.shape[:2]
-    if h > int(w * 1.25):
+    if auto_rotate_portrait and h > int(w * 1.25):
         img_bgr = cv2.rotate(img_bgr, cv2.ROTATE_90_CLOCKWISE)
         h, w = img_bgr.shape[:2]
 
@@ -66,6 +69,34 @@ def preprocess_card_image(
         img_bgr = cv2.addWeighted(img_bgr, 0.55, enhanced_bgr, 0.45, 0)
 
     return img_bgr
+
+
+def _should_rotate_portrait_from_raw(raw_result: list[Any] | None) -> bool:
+    """
+    Quyết định xem ảnh khổ dọc (`H > 1.25 * W`) có cần xoay ngang 90° CW hay không:
+    - Nếu đa số khung chữ phát hiện ở góc 0° đã nằm ngang (`box_w > box_h * 1.2`) -> thẻ dọc tự nhiên
+      (VD: thẻ SV ĐH Văn Lang, ĐH Văn Hiến), GIỮ NGUYÊN góc 0° (return False).
+    - Nếu đa số khung chữ dựng đứng (`box_h > box_w * 1.2`) hoặc không đọc được ở góc 0° -> thẻ ngang
+      bị chụp dựng dọc, XOAY 90° CW (return True).
+    """
+    if not raw_result:
+        return True
+    horiz = 0
+    vert = 0
+    for item in raw_result:
+        if not item or len(item) < 3 or not item[0] or len(item[0]) < 4:
+            continue
+        xs = [float(pt[0]) for pt in item[0]]
+        ys = [float(pt[1]) for pt in item[0]]
+        bw = max(xs) - min(xs)
+        bh = max(ys) - min(ys)
+        if bw > bh * 1.2:
+            horiz += 1
+        elif bh > bw * 1.2:
+            vert += 1
+    if horiz == 0 and vert == 0:
+        return True
+    return vert > horiz
 
 
 def _order_quad_points(pts: np.ndarray) -> np.ndarray:
@@ -250,6 +281,75 @@ def _ensure_pillow_antialias_compat() -> None:
         Image.ANTIALIAS = Image.Resampling.LANCZOS  # type: ignore[attr-defined]
 
 
+_VIETOCR_GDRIVE_MIRRORS: dict[str, str] = {
+    "vgg_seq2seq": "https://drive.google.com/uc?id=1nTKlEog9YFK74kPyX0qLwCWi60_YHHk4",
+}
+
+
+def _resolve_vietocr_weights_dir() -> Path:
+    configured = os.environ.get("OCR_VIETOCR_WEIGHTS_DIR", "").strip()
+    if configured:
+        return Path(configured)
+    # backend/app/ai/ocr/ocr_engine.py -> parents[3] == backend/
+    return Path(__file__).resolve().parents[3] / "ocr_service" / "weights"
+
+
+def build_vietocr_config(
+    vietocr_weights: str,
+    device: str,
+    *,
+    weights_dir: Path | None = None,
+    config_path: str | Path | None = None,
+    weights_path: str | Path | None = None,
+) -> Any:
+    """
+    Nạp cấu hình và trọng số VietOCR ưu tiên offline từ thư mục local (`backend/ocr_service/weights/`).
+    Tránh phụ thuộc hoàn toàn vào domain `vocr.vn` khi chứng chỉ SSL hết hạn.
+    """
+    from vietocr.tool.config import Cfg
+
+    base_dir = weights_dir if weights_dir is not None else _resolve_vietocr_weights_dir()
+    explicit_cfg = (
+        str(config_path)
+        if config_path is not None
+        else os.environ.get("OCR_VIETOCR_CONFIG_PATH", "").strip()
+    )
+    explicit_pth = (
+        str(weights_path)
+        if weights_path is not None
+        else os.environ.get("OCR_VIETOCR_WEIGHTS_PATH", "").strip()
+    )
+
+    cfg_file = Path(explicit_cfg) if explicit_cfg else base_dir / f"{vietocr_weights}.yml"
+    pth_file = Path(explicit_pth) if explicit_pth else base_dir / f"{vietocr_weights}.pth"
+
+    if cfg_file.is_file():
+        logger.info("Loading VietOCR config offline from %s", cfg_file)
+        cfg = Cfg.load_config_from_file(str(cfg_file))
+    else:
+        cfg = Cfg.load_config_from_name(vietocr_weights)
+
+    if not pth_file.is_file() and vietocr_weights in _VIETOCR_GDRIVE_MIRRORS:
+        try:
+            import gdown
+
+            pth_file.parent.mkdir(parents=True, exist_ok=True)
+            mirror_url = _VIETOCR_GDRIVE_MIRRORS[vietocr_weights]
+            logger.info("Downloading VietOCR weights from official mirror to %s...", pth_file)
+            gdown.download(mirror_url, str(pth_file), quiet=False)
+        except Exception as dl_err:
+            logger.warning("Could not download VietOCR weights from mirror: %s", dl_err)
+
+    if pth_file.is_file():
+        logger.info("Using local VietOCR weights: %s", pth_file)
+        cfg["weights"] = str(pth_file)
+
+    cfg["cnn"]["pretrained"] = False
+    cfg["device"] = device
+    cfg["predictor"]["beamsearch"] = False
+    return cfg
+
+
 class CardOCREngine:
     """
     Pipeline OCR lai 2 tầng hỗ trợ 3 chế độ (OCR_PROVIDER):
@@ -278,6 +378,7 @@ class CardOCREngine:
         self._vietocr_failed = False
         self._load_lock = threading.Lock()
         self._infer_lock = threading.Lock()
+        self._thread_local = threading.local()
 
         if provider is not None:
             resolved_provider = provider.strip().lower()
@@ -316,7 +417,6 @@ class CardOCREngine:
                 if self._viet_ocr is None and not self._vietocr_failed:
                     try:
                         _ensure_pillow_antialias_compat()
-                        from vietocr.tool.config import Cfg
                         from vietocr.tool.predictor import Predictor
 
                         logger.info(
@@ -324,10 +424,7 @@ class CardOCREngine:
                             self._vietocr_weights,
                             self._device,
                         )
-                        cfg = Cfg.load_config_from_name(self._vietocr_weights)
-                        cfg["cnn"]["pretrained"] = False
-                        cfg["device"] = self._device
-                        cfg["predictor"]["beamsearch"] = False
+                        cfg = build_vietocr_config(self._vietocr_weights, self._device)
                         self._viet_ocr = Predictor(cfg)
                     except Exception as err:
                         logger.warning(
@@ -381,6 +478,8 @@ class CardOCREngine:
             bbox_raw = item.get("bbox") or []
             bbox = [[float(pt[0]), float(pt[1])] for pt in bbox_raw]
             lines.append(OCRLine(text=text, confidence=conf, bbox=bbox))
+        raw_rot = data.get("rotation_deg")
+        self._thread_local.last_rotation_deg = int(raw_rot) if raw_rot is not None else None
         return lines
 
     def _extract_lines_local(
@@ -389,14 +488,34 @@ class CardOCREngine:
         *,
         apply_clahe: bool = True,
     ) -> list[OCRLine]:
-        """Chạy OCR cục bộ in-process (RapidOCR + optional VietOCR)."""
-        img_bgr = preprocess_card_image(image_bytes, apply_clahe=apply_clahe)
+        """Chạy OCR cục bộ in-process (RapidOCR + optional VietOCR) với tự nhận diện hướng thẻ dọc."""
+        img_bgr = preprocess_card_image(
+            image_bytes,
+            apply_clahe=apply_clahe,
+            auto_rotate_portrait=False,
+        )
+        is_portrait = img_bgr.shape[0] > int(img_bgr.shape[1] * 1.25)
+        rotation_deg = 0
+
         rapid = self._get_rapid_ocr()
         viet = self._get_viet_ocr()
         ocr_lines: list[OCRLine] = []
 
         with self._infer_lock:
             raw_result, _ = rapid(img_bgr)
+            if is_portrait and _should_rotate_portrait_from_raw(raw_result):
+                rotated_bgr = preprocess_card_image(
+                    image_bytes,
+                    apply_clahe=apply_clahe,
+                    auto_rotate_portrait=True,
+                )
+                rotated_raw, _ = rapid(rotated_bgr)
+                if rotated_raw:
+                    img_bgr = rotated_bgr
+                    raw_result = rotated_raw
+                    rotation_deg = 90
+
+            self._thread_local.last_rotation_deg = rotation_deg
             if not raw_result:
                 return []
 
@@ -437,13 +556,14 @@ class CardOCREngine:
         apply_clahe: bool = True,
     ) -> list[OCRLine]:
         """Phát hiện và nhận dạng toàn bộ dòng chữ từ ảnh thẻ (bytes)."""
+        self._thread_local.last_rotation_deg = None
         if self.provider == "local":
             return self._extract_lines_local(image_bytes, apply_clahe=apply_clahe)
 
         if self.provider == "remote":
             return self._extract_lines_remote(image_bytes, apply_clahe=apply_clahe)
 
-        # Hybrid mode: ưu tiên OCR microservice (có đủ VietOCR), fallback local RapidOCR khi offline
+        # Hybrid mode: ưu tiên OCR microservice (có đủ VietOCR), fallback local khi offline
         try:
             return self._extract_lines_remote(image_bytes, apply_clahe=apply_clahe)
         except Exception as err:
@@ -463,10 +583,12 @@ class CardOCREngine:
     ) -> ParsedCardInfo:
         """Chạy trọn gói OCR + bóc tách cấu trúc & che PII cho 1 ảnh thẻ."""
         lines = self.extract_lines(image_bytes, apply_clahe=apply_clahe)
+        rotation_deg = getattr(self._thread_local, "last_rotation_deg", None)
         return parse_card_ocr_lines(
             lines,
             post_title=post_title,
             post_description=post_description,
+            rotation_deg=rotation_deg,
         )
 
 
