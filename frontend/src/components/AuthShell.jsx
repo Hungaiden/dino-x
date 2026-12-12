@@ -6,7 +6,7 @@ import './auth-pages.css';
 const AuthShell = ({ mode, title, subtitle, children }) => (
   <main className={`auth-page auth-page--${mode}`}>
     <div className="auth-frame">
-      <Link to="/" className="auth-brand" aria-label="TìmLại – về bảng tin">
+      <Link to="/" className="auth-brand" aria-label="TìmLại – về trang chủ">
         <MapPin size={40} strokeWidth={2.8} aria-hidden="true" />
         TìmLại
       </Link>

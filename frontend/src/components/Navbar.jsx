@@ -3,6 +3,7 @@ import { Link, NavLink, useNavigate } from 'react-router-dom';
 import {
   Compass,
   FolderHeart,
+  House,
   LayoutGrid,
   LogOut,
   Menu,
@@ -52,8 +53,12 @@ const Navbar = () => {
         </Link>
 
         {/* Desktop Nav */}
-        <nav className="hidden md:flex items-center gap-1">
+        <nav className="hidden xl:flex items-center gap-1">
           <NavLink to="/" end className={navLinkClass}>
+            <House size={16} />
+            Trang chủ
+          </NavLink>
+          <NavLink to="/feed" className={navLinkClass}>
             <LayoutGrid size={16} />
             Bảng tin
           </NavLink>
@@ -74,7 +79,7 @@ const Navbar = () => {
         </nav>
 
         {/* Right Actions */}
-        <div className="hidden md:flex items-center gap-2.5">
+        <div className="hidden xl:flex items-center gap-2.5">
           <Link
             to="/posts/new"
             className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#0f766e] hover:bg-[#005c55] text-white text-sm font-bold shadow-sm transition-colors"
@@ -130,7 +135,7 @@ const Navbar = () => {
         </div>
 
         {/* Mobile actions: notification bell + menu button */}
-        <div className="md:hidden flex items-center gap-1">
+        <div className="xl:hidden flex items-center gap-1">
           {isAuthenticated && <NotificationBell />}
           <button
             type="button"
@@ -145,8 +150,11 @@ const Navbar = () => {
 
       {/* Mobile drawer */}
       {mobileOpen && (
-        <div className="md:hidden border-t border-slate-200 bg-white px-4 py-3 space-y-1.5">
+        <div className="xl:hidden border-t border-slate-200 bg-white px-4 py-3 space-y-1.5">
           <NavLink to="/" end className={navLinkClass} onClick={() => setMobileOpen(false)}>
+            <House size={16} /> Trang chủ
+          </NavLink>
+          <NavLink to="/feed" className={navLinkClass} onClick={() => setMobileOpen(false)}>
             <LayoutGrid size={16} /> Bảng tin
           </NavLink>
           <NavLink to="/map" className={navLinkClass} onClick={() => setMobileOpen(false)}>

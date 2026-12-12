@@ -454,7 +454,7 @@ const PostDetailPage = () => {
       <div className="max-w-lg mx-auto px-4 py-16 text-center space-y-4">
         <p className="text-lg font-bold text-[#0d1c2e]">{error || 'Không tìm thấy bài đăng'}</p>
         <Link
-          to="/"
+          to="/feed"
           className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#0f766e] text-white text-sm font-bold"
         >
           <ArrowLeft size={16} /> Quay lại Bảng tin
@@ -546,7 +546,7 @@ const PostDetailPage = () => {
       {/* Top breadcrumb */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Link
-          to="/"
+          to="/feed"
           className="inline-flex items-center gap-1.5 text-sm font-bold text-[#3e4947] hover:text-[#0f766e]"
         >
           <ArrowLeft size={16} /> Quay lại Bảng tin

@@ -31,6 +31,7 @@ const CreatePostPage = () => {
   const { isAuthenticated, loading: authLoading } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
+  const returnTo = `/posts/new${searchParams.size ? `?${searchParams}` : ''}`;
   const initialType = searchParams.get('type') === 'found' ? 'found' : 'lost';
 
   const [categories, setCategories] = useState([]);
@@ -179,7 +180,7 @@ const CreatePostPage = () => {
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!isAuthenticated) {
-      navigate('/login', { state: { from: '/posts/new' } });
+      navigate('/login', { state: { from: returnTo } });
       return;
     }
     if (title.trim().length < 3) {
@@ -260,14 +261,14 @@ const CreatePostPage = () => {
           <div className="flex items-center justify-center gap-3 pt-2">
             <Link
               to="/login"
-              state={{ from: '/posts/new' }}
+              state={{ from: returnTo }}
               className="px-5 py-2.5 rounded-xl bg-[#0f766e] text-white text-sm font-bold"
             >
               Đăng nhập ngay
             </Link>
             <Link
               to="/register"
-              state={{ from: '/posts/new' }}
+              state={{ from: returnTo }}
               className="px-5 py-2.5 rounded-xl border border-slate-200 text-sm font-bold text-[#3e4947]"
             >
               Tạo tài khoản
@@ -284,7 +285,7 @@ const CreatePostPage = () => {
       <div className="flex items-center justify-between">
         <div>
           <Link
-            to="/"
+            to="/feed"
             className="inline-flex items-center gap-1.5 text-xs font-bold text-[#64748b] hover:text-[#0f766e] mb-1"
           >
             <ArrowLeft size={14} /> Bảng tin / Đăng tin mới

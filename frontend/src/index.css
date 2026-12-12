@@ -1,18 +1,30 @@
 @import "tailwindcss";
 @import "leaflet/dist/leaflet.css";
 
+@theme {
+  --font-sans: "Inter Variable", system-ui, "Segoe UI", sans-serif;
+}
+
 @layer base {
   html,
   body {
-    font-family: "Be Vietnam Pro", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-family: var(--font-sans);
     background-color: #f8fafc;
     color: #0d1c2e;
     -webkit-font-smoothing: antialiased;
   }
+
+  body {
+    line-height: 1.5;
+  }
+
+  h1, h2, h3 {
+    text-wrap: pretty;
+  }
 }
 
 .leaflet-container {
-  font-family: "Be Vietnam Pro", sans-serif;
+  font-family: var(--font-sans);
   z-index: 10;
 }
 
