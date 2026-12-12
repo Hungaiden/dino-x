@@ -347,6 +347,10 @@ def test_thumbnail_url_never_leaked_on_card_post_detail_or_reclassification_or_r
     assert resolve_public_image_url(card_img_with_stale_thumb, is_card_post=True) is None
 
     # 2. get_post_detail never returns unredacted thumbnail_url on a card post
+    card_cat_id = uuid.uuid4()
+    card_cat = SimpleNamespace(
+        id=card_cat_id, name="documents", name_vi="Giấy tờ / Thẻ", icon="id-card"
+    )
     card_post = SimpleNamespace(
         id=uuid.uuid4(),
         user_id=uuid.uuid4(),
@@ -354,7 +358,7 @@ def test_thumbnail_url_never_leaked_on_card_post_detail_or_reclassification_or_r
         description="Căn cước công dân",
         post_type=PostTypeEnum.found,
         status=PostStatusEnum.active,
-        category_id=None,
+        category_id=card_cat_id,
         location_name="Hà Nội",
         latitude=21.0,
         longitude=105.8,
@@ -365,10 +369,21 @@ def test_thumbnail_url_never_leaked_on_card_post_detail_or_reclassification_or_r
         updated_at=None,
     )
     db_detail = MagicMock()
-    db_detail.query.return_value.filter.return_value.first.return_value = card_post
-    db_detail.query.return_value.filter.return_value.order_by.return_value.all.return_value = [
-        card_img_with_stale_thumb
-    ]
+
+    def _detail_query(model_or_col):
+        q = MagicMock()
+        mname = getattr(model_or_col, "__name__", str(model_or_col))
+        if mname == "Post":
+            q.filter.return_value.first.return_value = card_post
+        elif mname == "Category":
+            q.filter.return_value.first.return_value = card_cat
+        elif mname == "PostImage":
+            q.filter.return_value.order_by.return_value.all.return_value = [
+                card_img_with_stale_thumb
+            ]
+        return q
+
+    db_detail.query.side_effect = _detail_query
     with (
         patch("app.services.post_service.detected_object_repo.get_by_post_id", return_value=[]),
         patch("app.services.post_service.card_ocr_repo.get_by_post_id", return_value=[]),
@@ -382,6 +397,8 @@ def test_thumbnail_url_never_leaked_on_card_post_detail_or_reclassification_or_r
     # 3. update_post reclassifying normal post -> card post clears thumbnail_url & deletes file & enqueues AI
     owner_id = uuid.uuid4()
     owner = SimpleNamespace(id=owner_id, role="user")
+    wallet_cat_id = uuid.uuid4()
+    wallet_cat = SimpleNamespace(id=wallet_cat_id, name="wallet", name_vi="Ví / Bóp")
     normal_post = SimpleNamespace(
         id=uuid.uuid4(),
         user_id=owner_id,
@@ -389,7 +406,7 @@ def test_thumbnail_url_never_leaked_on_card_post_detail_or_reclassification_or_r
         description="Ví da",
         post_type=PostTypeEnum.found,
         status=PostStatusEnum.active,
-        category_id=None,
+        category_id=wallet_cat_id,
         location_name="Hà Nội",
         event_time=None,
     )
@@ -402,8 +419,15 @@ def test_thumbnail_url_never_leaked_on_card_post_detail_or_reclassification_or_r
         processing_status=ProcessingStatusEnum.completed,
     )
     db_upd = MagicMock()
-    db_upd.query.return_value.filter.return_value.first.return_value = normal_post
-    db_upd.query.return_value.filter.return_value.all.return_value = [img_to_reclassify]
+    q_post = MagicMock()
+    q_post.filter.return_value.first.return_value = normal_post
+    q_old_cat = MagicMock()
+    q_old_cat.filter.return_value.first.return_value = wallet_cat
+    q_new_cat = MagicMock()
+    q_new_cat.filter.return_value.first.return_value = card_cat
+    q_imgs = MagicMock()
+    q_imgs.filter.return_value.all.return_value = [img_to_reclassify]
+    db_upd.query.side_effect = [q_post, q_old_cat, q_new_cat, q_imgs]
     with (
         patch("app.services.post_service.storage_client.delete_file") as mock_del,
         patch("app.services.post_service.ai_job_queue.enqueue_post_pipeline") as mock_enq,
@@ -412,6 +436,7 @@ def test_thumbnail_url_never_leaked_on_card_post_detail_or_reclassification_or_r
             db_upd,
             normal_post.id,
             current_user=owner,
+            category_id=card_cat_id,
             title="Nhặt được CCCD trong ví da",
         )
     assert img_to_reclassify.thumbnail_url is None
@@ -930,6 +955,12 @@ def test_detection_fails_closed_on_1bucket_empty_ocr_and_partial_multicard_ocr_f
 def test_reclassify_post_clears_stale_thumbnail_even_with_blurred_url_and_list_posts_reports_handover():
     owner_id = uuid.uuid4()
     owner = SimpleNamespace(id=owner_id, role="user")
+    wallet_cat_id = uuid.uuid4()
+    card_cat_id = uuid.uuid4()
+    wallet_cat = SimpleNamespace(id=wallet_cat_id, name="wallet", name_vi="Ví / Bóp")
+    card_cat = SimpleNamespace(
+        id=card_cat_id, name="documents", name_vi="Giấy tờ / Thẻ", icon="id-card"
+    )
     post = SimpleNamespace(
         id=uuid.uuid4(),
         user_id=owner_id,
@@ -937,7 +968,7 @@ def test_reclassify_post_clears_stale_thumbnail_even_with_blurred_url_and_list_p
         description="Ví",
         post_type=PostTypeEnum.found,
         status=PostStatusEnum.active,
-        category_id=None,
+        category_id=wallet_cat_id,
         location_name="Hà Nội",
         event_time=None,
     )
@@ -950,8 +981,15 @@ def test_reclassify_post_clears_stale_thumbnail_even_with_blurred_url_and_list_p
         processing_status=ProcessingStatusEnum.completed,
     )
     db_upd = MagicMock()
-    db_upd.query.return_value.filter.return_value.first.return_value = post
-    db_upd.query.return_value.filter.return_value.all.return_value = [img_both]
+    q_post = MagicMock()
+    q_post.filter.return_value.first.return_value = post
+    q_old_cat = MagicMock()
+    q_old_cat.filter.return_value.first.return_value = wallet_cat
+    q_new_cat = MagicMock()
+    q_new_cat.filter.return_value.first.return_value = card_cat
+    q_imgs = MagicMock()
+    q_imgs.filter.return_value.all.return_value = [img_both]
+    db_upd.query.side_effect = [q_post, q_old_cat, q_new_cat, q_imgs]
 
     with (
         patch(
@@ -960,7 +998,13 @@ def test_reclassify_post_clears_stale_thumbnail_even_with_blurred_url_and_list_p
         ) as mock_del,
         patch("app.services.post_service.ai_job_queue.enqueue_post_pipeline") as mock_enq,
     ):
-        post_service.update_post(db_upd, post.id, current_user=owner, title="Nhặt được thẻ CCCD")
+        post_service.update_post(
+            db_upd,
+            post.id,
+            current_user=owner,
+            category_id=card_cat_id,
+            title="Nhặt được thẻ CCCD",
+        )
 
     assert img_both.thumbnail_url is None
     mock_del.assert_called_once_with("https://pub.example.com/stale_unredacted_thumb.jpg")

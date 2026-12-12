@@ -401,6 +401,16 @@ HEADER_STOP_PHRASES = (
     "passport",
     "cong an",
     "cuc canh sat",
+    "bo gtvt",
+    "so gtvt",
+    "gtvt",
+    "giao thong van tai",
+    "bo cong an",
+    "bo giao duc",
+    "bo quoc phong",
+    "bo y te",
+    "uy ban nhan dan",
+    "ubnd",
     "khoa",
     "nganh",
     "lop",
@@ -737,89 +747,80 @@ def _has_any_keyword(norm_text: str, keywords: tuple[str, ...]) -> bool:
     return any(re.search(r"(?<!\w)" + re.escape(kw) + r"(?!\w)", norm_text) for kw in keywords)
 
 
+CARD_CATEGORY_NAMES = {
+    "documents",
+    "document",
+    "id_card",
+    "id card",
+    "card",
+    "cards",
+    "giay to",
+    "giay to / the",
+    "giay to/the",
+    "giay to tuy than",
+    "the / giay to",
+    "the/giay to",
+    "the",
+}
+
+_CARD_CATEGORY_PHRASES = (
+    "giay to",
+    "id card",
+    "student card",
+    "bank card",
+    "driver license",
+    "can cuoc",
+    "cccd",
+    "cmnd",
+    "the sinh vien",
+    "the ngan hang",
+    "ho chieu",
+)
+
+
+def is_card_category(
+    category_name: str | None = None,
+    category_name_vi: str | None = None,
+) -> bool:
+    """Chỉ xác nhận ngữ cảnh Thẻ / Giấy tờ dựa trên danh mục bài đăng."""
+    for raw_val in (category_name, category_name_vi):
+        if not isinstance(raw_val, str):
+            continue
+        norm_val = normalize_vn_text(raw_val)
+        if not norm_val:
+            continue
+        if norm_val in CARD_CATEGORY_NAMES or _has_any_keyword(norm_val, _CARD_CATEGORY_PHRASES):
+            return True
+    return False
+
+
 def is_card_candidate(
     *,
     label: str | None = None,
     title: str | None = None,
     description: str | None = None,
     category_name: str | None = None,
+    category_name_vi: str | None = None,
 ) -> bool:
     """
-    Kiểm tra vật thể/bài đăng có thuộc nhóm thẻ/giấy tờ cần chạy OCR hay không.
-    Ưu tiên tiêu đề bài đăng: nếu tiêu đề khẳng định rõ là đồ điện tử/vật dụng phi thẻ (SSD, USB, chìa khóa...)
-    và bản thân tiêu đề KHÔNG nhắc tới thẻ/giấy tờ thì loại ngay (tránh bị đánh lừa bởi mô tả so sánh
-    kiểu 'mỏng như thẻ ATM' hoặc nhãn DINO-X nhầm hộp chữ nhật thành 'card').
+    Chỉ kích hoạt OCR thẻ/giấy tờ khi bài đăng thuộc danh mục Thẻ / Giấy tờ (`documents`).
+    Không kích hoạt dựa trên từ khóa trong tiêu đề, mô tả hay nhãn detector của các danh mục khác.
+    Khi bài đã thuộc danh mục thẻ, vẫn loại trừ vùng ảnh có nhãn đồ chứa rõ ràng (ví/túi/balo)
+    nếu tiêu đề nhắc tới đồ chứa mà không nhắc tới thẻ.
     """
-    norm_title = normalize_vn_text(title)
-    combined_text = normalize_vn_text(f"{title or ''} {description or ''}")
+    _ = description
+    if not is_card_category(category_name, category_name_vi):
+        return False
+
     norm_label = normalize_vn_text(label)
-    norm_cat = normalize_vn_text(category_name)
-
-    title_mentions_card = _has_any_keyword(norm_title, CARD_TEXT_KEYWORDS)
-    title_mentions_container = _has_any_keyword(norm_title, CONTAINER_TITLE_KEYWORDS)
+    norm_title = normalize_vn_text(title)
     label_is_container = bool(norm_label) and _has_any_keyword(norm_label, CONTAINER_LABEL_TOKENS)
-    category_is_container = norm_cat in CONTAINER_CATEGORY_NAMES
-
-    # 0a. Vùng ảnh là đồ chứa (ví/túi/balo): KHÔNG OCR, trừ khi tiêu đề khẳng định đây là thẻ
-    #     và không hề nhắc tới đồ chứa (trường hợp detector gán nhầm nhãn 'wallet' cho tấm thẻ).
-    if label_is_container and not (title_mentions_card and not title_mentions_container):
+    if label_is_container and _has_any_keyword(norm_title, CONTAINER_TITLE_KEYWORDS):
+        # Ảnh chụp trong danh mục giấy tờ nhưng vùng này là đồ chứa (ví/balo) theo tiêu đề
+        # -> tránh OCR nhầm lên bề mặt ví/balo; giữ lại nếu tiêu đề chỉ nhắc tới thẻ (DINO gán nhầm nhãn).
         return False
 
-    # 0b. Bài đăng về đồ chứa mà thẻ chỉ được nhắc trong mô tả ("bên trong có CCCD")
-    #     -> không phải ngữ cảnh ảnh thẻ (ảnh chụp cái ví, thẻ nằm bên trong).
-    if (category_is_container or title_mentions_container) and not title_mentions_card:
-        label_is_card = bool(norm_label) and (
-            norm_label in CARD_LABELS
-            or any(
-                tok in norm_label
-                for tok in ("id card", "student card", "bank card", "credit card", "driver license")
-            )
-        )
-        if not label_is_card:
-            return False
-
-    # 1. Nếu tiêu đề nhắc trực tiếp tới thẻ/giấy tờ -> chắc chắn là thẻ
-    if title_mentions_card:
-        return True
-    if _detect_bank_name(norm_title) is not None and any(
-        re.search(r"(?<!\w)" + w + r"(?!\w)", norm_title)
-        for w in ("the", "atm", "visa", "master", "card")
-    ):
-        return True
-
-    # 2. Tiêu đề khẳng định rõ là đồ vật phi thẻ (SSD, USB dạng thẻ mỏng, chìa khóa, chuột...) -> loại ngay
-    if _has_any_keyword(norm_title, NON_CARD_TITLE_KEYWORDS):
-        return False
-
-    # 3. Nếu tiêu đề chung chung (VD: 'Nhặt được đồ ở thư viện'), kiểm tra tiếp mô tả bài đăng
-    if _has_any_keyword(combined_text, CARD_TEXT_KEYWORDS):
-        return True
-    if _detect_bank_name(combined_text) is not None and any(
-        re.search(r"(?<!\w)" + w + r"(?!\w)", combined_text)
-        for w in ("the", "atm", "visa", "master", "card")
-    ):
-        return True
-
-    # 4. Kiểm tra danh mục và nhãn DINO-X
-    if norm_cat in {
-        "documents",
-        "id_card",
-        "id card",
-        "giay to",
-        "giay to / the",
-        "giay to/the",
-        "the / giay to",
-        "the/giay to",
-    }:
-        return True
-
-    if norm_label in CARD_LABELS or any(
-        tok in norm_label
-        for tok in ("id card", "student card", "bank card", "credit card", "driver license")
-    ):
-        return True
-
-    return False
+    return True
 
 
 def _detect_bank_name(norm_text: str) -> str | None:
@@ -1691,12 +1692,15 @@ def parse_card_ocr_lines(
 def extract_card_info_from_post_text(
     title: str | None,
     description: str | None = None,
+    *,
+    category_name: str | None = None,
+    category_name_vi: str | None = None,
 ) -> ParsedCardInfo | None:
     """
-    Trích xuất thông tin thẻ từ tiêu đề & mô tả của bài đăng (phục vụ đối sánh
-    bất đối xứng khi người báo mất không có ảnh chụp thẻ mà chỉ ghi tên/MSSV/4 số cuối).
+    Trích xuất thông tin thẻ từ tiêu đề & mô tả của bài đăng thuộc danh mục Thẻ / Giấy tờ
+    (phục vụ đối sánh bất đối xứng khi người báo mất không có ảnh chụp thẻ mà chỉ ghi tên/MSSV/4 số cuối).
     """
-    if not is_card_candidate(title=title, description=description):
+    if not is_card_category(category_name, category_name_vi):
         return None
 
     raw_text = f"{title or ''}\n{description or ''}".strip()

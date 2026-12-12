@@ -80,7 +80,7 @@ def trigger_post_matching(
         DEFAULT_DB_MIN_SCORE,
         ge=0.0,
         le=1.0,
-        description="Ngưỡng điểm lưu DB tối thiểu (mặc định 0.45)",
+        description="Ngưỡng điểm tối thiểu để lưu kết quả ghép nối",
     ),
     algorithm: str = Query(
         DEFAULT_PRODUCTION_ALGORITHM,
@@ -89,7 +89,7 @@ def trigger_post_matching(
     current_user: User = Depends(dependencies.get_current_user),
     db: Session = Depends(dependencies.get_db),
 ):
-    """Kích hoạt chấm điểm Full Model (greedy_bipartite + 55/25/12/8 + Semantic Gate + Card OCR) cho bài Báo mất của chính bạn."""
+    """Kích hoạt chấm điểm Full Model (Greedy Bipartite, trọng số cấu hình, cổng ngữ nghĩa và Card OCR) cho bài Báo mất của chính bạn."""
     try:
         matching_service.assert_can_trigger_post_matching(db, post_id, current_user)
         return matching_service.match_post(
@@ -111,7 +111,7 @@ def backfill_matching(
         DEFAULT_DB_MIN_SCORE,
         ge=0.0,
         le=1.0,
-        description="Ngưỡng điểm lưu DB tối thiểu (mặc định 0.45)",
+        description="Ngưỡng điểm tối thiểu để lưu kết quả ghép nối",
     ),
     algorithm: str = Query(
         DEFAULT_PRODUCTION_ALGORITHM,
@@ -133,7 +133,7 @@ def get_matches_for_post(
         DEFAULT_UI_MIN_SCORE,
         ge=0.0,
         le=1.0,
-        description="Lọc theo điểm hiển thị tối thiểu (mặc định 0.55; cặp confirmed/claimed luôn hiển thị)",
+        description="Điểm hiển thị tối thiểu; cặp confirmed/claimed luôn hiển thị",
     ),
     limit: int = Query(20, ge=1, le=100, description="Số lượng gợi ý trả về"),
     algorithm: str = Query(

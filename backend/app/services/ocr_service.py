@@ -89,6 +89,7 @@ class OCRService:
         post_type: PostTypeEnum | str,
         *,
         category_name: str | None = None,
+        category_name_vi: str | None = None,
         title: str | None = None,
         description: str | None = None,
     ) -> bool:
@@ -108,6 +109,7 @@ class OCRService:
 
         return is_card_post_context(
             category_name=category_name,
+            category_name_vi=category_name_vi,
             title=title,
             description=description,
         )
@@ -261,9 +263,11 @@ class OCRService:
           `CardValidationServiceUnavailableError` (503) nếu dịch vụ OCR tạm lỗi.
         """
         cat_name = getattr(category, "name", None) if category is not None else None
+        cat_name_vi = getattr(category, "name_vi", None) if category is not None else None
         if not self.should_validate_card_upload(
             post_type,
             category_name=cat_name,
+            category_name_vi=cat_name_vi,
             title=title,
             description=description,
         ):
@@ -297,6 +301,7 @@ class OCRService:
                             title=title,
                             description=description,
                             category_name=cat_name,
+                            category_name_vi=cat_name_vi,
                         )
                     ]
                     chosen = card_detections or detections
@@ -369,6 +374,7 @@ class OCRService:
         *,
         post: Post | None = None,
         category_name: str | None = None,
+        category_name_vi: str | None = None,
         crop_bytes: bytes | None = None,
         original_bytes: bytes | None = None,
         force_recompute: bool = False,
@@ -376,10 +382,9 @@ class OCRService:
         """
         Chạy OCR cho 1 detected_object nếu thuộc nhóm thẻ/giấy tờ.
         Trả về (record | None, status) với status thuộc:
-        - "processed": Đọc được chữ và đã upsert vào card_ocr_results
+        - "processed": Đã chạy OCR và upsert vào `card_ocr_results` (gồm cả thẻ rõ lẫn thẻ mờ gắn cờ `needs_manual_update`)
         - "skipped": Đã có bản ghi OCR trước đó (và force_recompute=False)
         - "non_card": Không phải nhóm thẻ/giấy tờ -> bỏ qua ngay
-        - "empty_text": Ảnh không đọc được chữ (VD: móc thẻ nhựa trơn) -> không ghi rác vào DB
         """
         if not settings.OCR_ENABLED:
             return None, "skipped"
@@ -389,18 +394,21 @@ class OCRService:
             resolved_post = db.query(Post).filter(Post.id == obj.post_id).first()
 
         resolved_cat_name = category_name
+        resolved_cat_name_vi = category_name_vi
         post_cat_id = (
             getattr(resolved_post, "category_id", None) if resolved_post is not None else None
         )
-        if resolved_cat_name is None and post_cat_id:
+        if resolved_cat_name is None and resolved_cat_name_vi is None and post_cat_id:
             cat = db.query(Category).filter(Category.id == post_cat_id).first()
             resolved_cat_name = cat.name if cat else None
+            resolved_cat_name_vi = cat.name_vi if cat else None
 
         if not is_card_candidate(
             label=obj.label,
             title=resolved_post.title if resolved_post else None,
             description=resolved_post.description if resolved_post else None,
             category_name=resolved_cat_name,
+            category_name_vi=resolved_cat_name_vi,
         ):
             return None, "non_card"
 
@@ -439,13 +447,44 @@ class OCRService:
         is_low_conf = float(parsed.ocr_confidence or 0.0) < float(
             settings.CARD_UPLOAD_MIN_OCR_CONFIDENCE
         )
-        # Không lưu bản ghi rác: đọc ra vài ký tự (VD: logo 'ATSKIN' trên da ví) nhưng
-        # không có bất kỳ trường định danh nào và độ tin cậy dưới ngưỡng.
-        if not has_signal or (not has_identity and is_low_conf):
-            if force_recompute:
-                card_ocr_repo.delete_by_object_id(db, obj.id)
-                obj.auto_description = None
-            return None, "empty_text"
+        is_unusable_junk = not has_signal or (not has_identity and is_low_conf)
+        quality = self.evaluate_card_ocr_quality(None if not has_signal else parsed)
+
+        metadata = (
+            dict(parsed.extracted_metadata) if isinstance(parsed.extracted_metadata, dict) else {}
+        )
+        needs_manual = is_unusable_junk or not bool(quality.get("is_valid"))
+        metadata["needs_manual_update"] = needs_manual
+        metadata["ocr_status"] = "needs_manual_update" if needs_manual else "ok"
+        if needs_manual:
+            metadata["quality_reason_code"] = quality.get("reason_code") or "ocr_unreadable"
+            metadata["quality_message"] = quality.get("message") or (
+                f"Ảnh thẻ chưa đạt độ rõ để đọc OCR. {_CARD_RETAKE_TIP}"
+            )
+        else:
+            metadata.pop("quality_reason_code", None)
+            metadata.pop("quality_message", None)
+
+        if is_unusable_junk:
+            obj.auto_description = None
+            record = card_ocr_repo.upsert_ocr_result(
+                db,
+                object_id=obj.id,
+                post_id=obj.post_id,
+                card_type=parsed.card_type if has_signal and parsed.card_type else "other_card",
+                holder_name=None,
+                holder_name_norm=None,
+                card_number_masked=None,
+                card_number_last4=None,
+                card_number_hash=None,
+                issuer_org=None,
+                issuer_org_norm=None,
+                birth_or_expiry=None,
+                raw_ocr_text=parsed.raw_ocr_text if has_signal else "",
+                ocr_confidence=parsed.ocr_confidence,
+                extracted_metadata=metadata,
+            )
+            return record, "processed"
 
         record = card_ocr_repo.upsert_ocr_result(
             db,
@@ -462,7 +501,7 @@ class OCRService:
             birth_or_expiry=parsed.birth_or_expiry,
             raw_ocr_text=parsed.raw_ocr_text,
             ocr_confidence=parsed.ocr_confidence,
-            extracted_metadata=parsed.extracted_metadata,
+            extracted_metadata=metadata,
         )
         if parsed.auto_description:
             obj.auto_description = parsed.auto_description
@@ -475,6 +514,7 @@ class OCRService:
         *,
         post: Post | None = None,
         category_name: str | None = None,
+        category_name_vi: str | None = None,
         original_bytes: bytes | None = None,
         force_recompute: bool = False,
     ) -> dict[str, Any]:
@@ -496,15 +536,23 @@ class OCRService:
             object_id = obj.id
             try:
                 resolved_cat = category_name
-                if resolved_cat is None and post is not None and getattr(post, "category_id", None):
+                resolved_cat_vi = category_name_vi
+                if (
+                    resolved_cat is None
+                    and resolved_cat_vi is None
+                    and post is not None
+                    and getattr(post, "category_id", None)
+                ):
                     cat_row = db.query(Category).filter(Category.id == post.category_id).first()
                     resolved_cat = cat_row.name if cat_row else None
+                    resolved_cat_vi = cat_row.name_vi if cat_row else None
 
                 if not is_card_candidate(
                     label=obj.label,
                     title=post.title if post else None,
                     description=post.description if post else None,
                     category_name=resolved_cat,
+                    category_name_vi=resolved_cat_vi,
                 ):
                     summary["non_card_skipped"] += 1
                     continue
@@ -521,6 +569,7 @@ class OCRService:
                     obj,
                     post=post,
                     category_name=resolved_cat,
+                    category_name_vi=resolved_cat_vi,
                     crop_bytes=crop_bytes,
                     force_recompute=force_recompute,
                 )
@@ -637,7 +686,20 @@ class OCRService:
         existing_meta = (
             dict(record.extracted_metadata) if isinstance(record.extracted_metadata, dict) else {}
         )
+        was_pending_manual = bool(existing_meta.get("needs_manual_update"))
+        has_minimum_identity = bool(
+            record.holder_name or record.card_number_hash or record.card_number_masked
+        )
+        if was_pending_manual and not has_minimum_identity:
+            raise ValueError(
+                "Vui lòng nhập ít nhất Họ tên chủ thẻ hoặc Mã / Số thẻ để hoàn tất cập nhật thông tin OCR."
+            )
+
+        existing_meta["needs_manual_update"] = False
         existing_meta["manually_edited"] = True
+        existing_meta["ocr_status"] = "manually_verified"
+        existing_meta.pop("quality_reason_code", None)
+        existing_meta.pop("quality_message", None)
         record.extracted_metadata = existing_meta
         record.ocr_confidence = max(float(record.ocr_confidence or 0.0), 0.98)
 
@@ -703,13 +765,14 @@ class OCRService:
         rows = query.order_by(Post.created_at.desc()).all()
 
         card_candidates = [
-            (obj, post, cat.name if cat else None)
+            (obj, post, cat.name if cat else None, cat.name_vi if cat else None)
             for obj, post, cat in rows
             if is_card_candidate(
                 label=obj.label,
                 title=post.title,
                 description=post.description,
                 category_name=cat.name if cat else None,
+                category_name_vi=cat.name_vi if cat else None,
             )
         ][:safe_limit]
 
@@ -724,12 +787,13 @@ class OCRService:
             "errors": [],
         }
 
-        for obj, post, cat_name in card_candidates:
+        for obj, post, cat_name, cat_name_vi in card_candidates:
             res = self.process_objects_safely(
                 db,
                 [obj],
                 post=post,
                 category_name=cat_name,
+                category_name_vi=cat_name_vi,
                 force_recompute=force_recompute,
             )
             summary["processed"] += res["processed"]
@@ -766,9 +830,11 @@ class OCRService:
 
         post = db.query(Post).filter(Post.id == image.post_id).first()
         cat_name: str | None = None
+        cat_name_vi: str | None = None
         if post is not None and post.category_id is not None:
             cat = db.query(Category).filter(Category.id == post.category_id).first()
             cat_name = cat.name if cat else None
+            cat_name_vi = cat.name_vi if cat else None
 
         obj_ids = [o.id for o in objs]
         ocr_rows = db.query(CardOCRResult).filter(CardOCRResult.object_id.in_(obj_ids)).all()
@@ -782,6 +848,7 @@ class OCRService:
                 title=post.title if post else None,
                 description=post.description if post else None,
                 category_name=cat_name,
+                category_name_vi=cat_name_vi,
             )
             if not is_card:
                 continue
@@ -947,7 +1014,10 @@ class OCRService:
                 if img.id in seen_ids:
                     continue
                 if is_card_post_context(
-                    post_row.title, post_row.description, cat_row.name if cat_row else None
+                    post_row.title,
+                    post_row.description,
+                    cat_row.name if cat_row else None,
+                    cat_row.name_vi if cat_row else None,
                 ):
                     seen_ids.add(img.id)
                     images.append(img)

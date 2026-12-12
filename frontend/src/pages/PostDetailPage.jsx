@@ -124,7 +124,6 @@ const MiniRouteMap = ({ post }) => {
   return <div ref={mapRef} className="w-full h-64 rounded-2xl overflow-hidden border border-slate-200" />;
 };
 
-const UI_MIN_MATCH_SCORE = 0.55;
 const DEFAULT_VISIBLE_MATCHES = 5;
 const MAX_VISIBLE_MATCHES = 10;
 
@@ -188,6 +187,7 @@ const PostDetailPage = () => {
   });
   const [ocrSaving, setOcrSaving] = useState(false);
   const [ocrEditError, setOcrEditError] = useState('');
+  const autoOpenedOcrIdsRef = useRef(new Set());
 
   const fetchMatchesForPost = useCallback(
     async (detailData) => {
@@ -200,7 +200,7 @@ const PostDetailPage = () => {
       );
       if (isPostOwner || isAdmin) {
         const matchData = await getPostMatches(postId, {
-          min_score: isPostLost ? UI_MIN_MATCH_SCORE : 0,
+          min_score: isPostLost ? undefined : 0,
           limit: MAX_VISIBLE_MATCHES,
         }).catch(() => ({ items: [] }));
         return matchData.items || [];
@@ -229,6 +229,7 @@ const PostDetailPage = () => {
         setReportDetails('');
         setEditingOcrId(null);
         setOcrEditError('');
+        autoOpenedOcrIdsRef.current.clear();
         setPollTimedOut(false);
         setError('');
         const matchItems = await fetchMatchesForPost(detailData);
@@ -314,6 +315,38 @@ const PostDetailPage = () => {
     };
   }, [isAiRunning, refreshSilently]);
 
+  const postOwnerFlag = Boolean(
+    isAuthenticated && user && post?.user_id && String(user.id) === String(post.user_id)
+  );
+  const canEditOcrFlag = Boolean(post && (isAdmin || (postOwnerFlag && post.status === 'active')));
+  const firstPendingOcr = (Array.isArray(post?.card_ocr_results) ? post.card_ocr_results : []).find(
+    (item) => Boolean(item?.id && item?.extracted_metadata?.needs_manual_update)
+  );
+
+  const startEditOcr = useCallback((ocr) => {
+    if (!ocr?.id) return;
+    autoOpenedOcrIdsRef.current.add(ocr.id);
+    setEditingOcrId(ocr.id);
+    setOcrEditError('');
+    setOcrForm({
+      card_type: ocr.card_type || 'other_card',
+      holder_name: ocr.holder_name || '',
+      issuer_org: ocr.issuer_org || '',
+      birth_or_expiry: ocr.card_type === 'bank_card' ? '' : ocr.birth_or_expiry || '',
+      card_number: '',
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!canEditOcrFlag || !firstPendingOcr?.id || editingOcrId !== null) {
+      return;
+    }
+    if (autoOpenedOcrIdsRef.current.has(firstPendingOcr.id)) {
+      return;
+    }
+    startEditOcr(firstPendingOcr);
+  }, [canEditOcrFlag, firstPendingOcr, editingOcrId, startEditOcr]);
+
   const handleManualPollCheck = async () => {
     pollAttemptsRef.current = 0;
     setPollTimedOut(false);
@@ -341,7 +374,6 @@ const PostDetailPage = () => {
     try {
       await triggerPostMatching(postId);
       const matchData = await getPostMatches(postId, {
-        min_score: UI_MIN_MATCH_SCORE,
         limit: MAX_VISIBLE_MATCHES,
       });
       setMatches(matchData.items || []);
@@ -454,7 +486,7 @@ const PostDetailPage = () => {
       <div className="max-w-lg mx-auto px-4 py-16 text-center space-y-4">
         <p className="text-lg font-bold text-[#0d1c2e]">{error || 'Không tìm thấy bài đăng'}</p>
         <Link
-          to="/"
+          to="/feed"
           className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#0f766e] text-white text-sm font-bold"
         >
           <ArrowLeft size={16} /> Quay lại Bảng tin
@@ -490,19 +522,10 @@ const PostDetailPage = () => {
     return canConfirmMatch(item);
   };
   const cardOcrResults = Array.isArray(post.card_ocr_results) ? post.card_ocr_results : [];
-  const canEditOcr = Boolean(isAdmin || (isOwner && post.status === 'active'));
-
-  const startEditOcr = (ocr) => {
-    setEditingOcrId(ocr.id);
-    setOcrEditError('');
-    setOcrForm({
-      card_type: ocr.card_type || 'other_card',
-      holder_name: ocr.holder_name || '',
-      issuer_org: ocr.issuer_org || '',
-      birth_or_expiry: ocr.card_type === 'bank_card' ? '' : ocr.birth_or_expiry || '',
-      card_number: '',
-    });
-  };
+  const canEditOcr = canEditOcrFlag;
+  const pendingManualOcrResults = cardOcrResults.filter((item) =>
+    Boolean(item?.extracted_metadata?.needs_manual_update)
+  );
 
   const cancelEditOcr = () => {
     setEditingOcrId(null);
@@ -512,6 +535,16 @@ const PostDetailPage = () => {
   const handleSaveOcr = async (e, ocr) => {
     e.preventDefault();
     if (!ocr?.id) return;
+    const isPendingManual = Boolean(ocr.extracted_metadata?.needs_manual_update);
+    const hasIdentityInput = Boolean(
+      ocrForm.holder_name.trim() || ocrForm.card_number.trim() || ocr.card_number_masked
+    );
+    if (isPendingManual && !hasIdentityInput) {
+      setOcrEditError(
+        'Vui lòng nhập ít nhất Họ tên chủ thẻ hoặc Mã / Số thẻ để hoàn tất cập nhật.'
+      );
+      return;
+    }
     setOcrSaving(true);
     setOcrEditError('');
     try {
@@ -546,7 +579,7 @@ const PostDetailPage = () => {
       {/* Top breadcrumb */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Link
-          to="/"
+          to="/feed"
           className="inline-flex items-center gap-1.5 text-sm font-bold text-[#3e4947] hover:text-[#0f766e]"
         >
           <ArrowLeft size={16} /> Quay lại Bảng tin
@@ -724,10 +757,38 @@ const PostDetailPage = () => {
                   <Lock size={11} /> Chỉ chủ bài đăng &amp; Admin thấy
                 </span>
               </div>
+              {pendingManualOcrResults.length > 0 && (
+                <div className="flex flex-wrap items-start justify-between gap-3 px-4 py-3 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                  <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                    <AlertTriangle size={16} className="shrink-0 mt-0.5 text-amber-600" />
+                    <div className="space-y-0.5">
+                      <div className="font-extrabold text-amber-950">
+                        Ảnh thẻ hơi mờ — AI chưa đọc đủ thông tin OCR
+                      </div>
+                      <p className="font-medium text-amber-800 leading-relaxed">
+                        {pendingManualOcrResults[0]?.extracted_metadata?.quality_message ||
+                          'Vui lòng bổ sung Họ tên chủ thẻ hoặc Mã / Số thẻ để hệ thống đối chiếu & tìm kiếm chính xác hơn.'}
+                      </p>
+                    </div>
+                  </div>
+                  {canEditOcr &&
+                    pendingManualOcrResults[0]?.id &&
+                    editingOcrId !== pendingManualOcrResults[0].id && (
+                      <button
+                        type="button"
+                        onClick={() => startEditOcr(pendingManualOcrResults[0])}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold shrink-0 cursor-pointer"
+                      >
+                        <Pencil size={12} /> Bổ sung thông tin OCR ngay
+                      </button>
+                    )}
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {cardOcrResults.map((ocr, idx) => {
                   const isEditingThis = Boolean(ocr.id && editingOcrId === ocr.id);
                   const isManuallyEdited = Boolean(ocr.extracted_metadata?.manually_edited);
+                  const needsManualUpdate = Boolean(ocr.extracted_metadata?.needs_manual_update);
 
                   if (isEditingThis) {
                     return (
@@ -872,14 +933,23 @@ const PostDetailPage = () => {
                   return (
                     <div
                       key={ocr.id || idx}
-                      className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-1.5 text-xs"
+                      className={`p-4 rounded-2xl border space-y-1.5 text-xs ${
+                        needsManualUpdate
+                          ? 'bg-amber-50/40 border-amber-300'
+                          : 'bg-slate-50 border-slate-200'
+                      }`}
                     >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-extrabold text-[#0f766e]">
                             {CARD_TYPE_LABELS[ocr.card_type] || ocr.card_type || 'Thẻ / Giấy tờ'}
                           </span>
-                          {isManuallyEdited && (
+                          {needsManualUpdate && (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 text-[10px] font-bold text-amber-900">
+                              Cần bổ sung thông tin
+                            </span>
+                          )}
+                          {isManuallyEdited && !needsManualUpdate && (
                             <span className="px-2 py-0.5 rounded-full bg-teal-50 border border-teal-200 text-[10px] font-bold text-[#0f766e]">
                               Đã chỉnh sửa
                             </span>
@@ -891,10 +961,20 @@ const PostDetailPage = () => {
                             onClick={() => startEditOcr(ocr)}
                             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:border-[#0f766e] hover:text-[#0f766e] text-[11px] font-bold text-[#475569] transition-colors cursor-pointer"
                           >
-                            <Pencil size={11} /> Chỉnh sửa
+                            <Pencil size={11} />{' '}
+                            {needsManualUpdate ? 'Bổ sung thông tin' : 'Chỉnh sửa'}
                           </button>
                         )}
                       </div>
+                      {needsManualUpdate &&
+                        !ocr.holder_name &&
+                        !ocr.card_number_masked &&
+                        !ocr.issuer_org && (
+                          <p className="text-amber-800 font-medium">
+                            AI chưa đọc được chữ rõ nét từ ảnh thẻ. Vui lòng bấm bổ sung để nhập
+                            thông tin.
+                          </p>
+                        )}
                       {ocr.holder_name && (
                         <div className="text-[#0d1c2e]">
                           <span className="text-[#64748b] font-semibold">Chủ thẻ: </span>

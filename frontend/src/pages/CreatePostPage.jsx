@@ -19,8 +19,48 @@ import MapPicker from '../components/MapPicker';
 import { useAuth } from '../context/useAuth';
 import { CARD_TYPE_LABELS } from '../utils/formatters';
 
-const CARD_CONTEXT_REGEX =
-  /(giấy tờ|giay to|thẻ|the\s+(sv|sinh vien|hoc sinh|ngan hang|atm)|cccd|cmnd|căn cước|can cuoc|hộ chiếu|ho chieu|passport|bằng lái|bang lai|gplx|driver|id card|student card|bank card)/i;
+const CARD_CATEGORY_NAMES = new Set([
+  'documents',
+  'document',
+  'id_card',
+  'id card',
+  'card',
+  'cards',
+  'giay to',
+  'giay to / the',
+  'giay to/the',
+  'giay to tuy than',
+  'the / giay to',
+  'the/giay to',
+  'the',
+]);
+
+const normalizeVnCategory = (val) =>
+  String(val || '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+
+const isCardCategoryObj = (cat) => {
+  if (!cat) return false;
+  return [cat.name, cat.name_vi].some((raw) => {
+    const norm = normalizeVnCategory(raw);
+    if (!norm) return false;
+    return (
+      CARD_CATEGORY_NAMES.has(norm) ||
+      /(^|\W)(giay to|id card|student card|bank card|driver license|cccd|cmnd)(\W|$)/.test(norm)
+    );
+  });
+};
+
+const CARD_TITLE_HINT_REGEX =
+  /(^|\W)(cccd|cmnd|căn cước|can cuoc|thẻ sinh viên|the sinh vien|thẻ sv|the sv|thẻ học sinh|the hoc sinh|thẻ ngân hàng|the ngan hang|thẻ atm|the atm|bằng lái|bang lai|gplx|hộ chiếu|ho chieu|passport|giấy phép lái xe|giay phep lai xe|id card|student card|bank card)(\W|$)/i;
+const CONTAINER_OR_NON_CARD_TITLE_REGEX =
+  /(^|\W)(ví|bóp|túi|balo|ba lo|cặp|thẻ nhớ|ssd|hdd|usb|wallet|backpack|handbag)(\W|$)/i;
 
 const toLocalDateTimeInputValue = (date) => {
   const pad = (n) => String(n).padStart(2, '0');
@@ -31,6 +71,7 @@ const CreatePostPage = () => {
   const { isAuthenticated, loading: authLoading } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
+  const returnTo = `/posts/new${searchParams.size ? `?${searchParams}` : ''}`;
   const initialType = searchParams.get('type') === 'found' ? 'found' : 'lost';
 
   const [categories, setCategories] = useState([]);
@@ -63,12 +104,21 @@ const CreatePostPage = () => {
     () => categories.find((cat) => String(cat.id) === String(categoryId)) || null,
     [categories, categoryId]
   );
-  const isCardContext = useMemo(() => {
-    const combined = [selectedCategory?.name, selectedCategory?.name_vi, title]
-      .filter(Boolean)
-      .join(' ');
-    return CARD_CONTEXT_REGEX.test(combined);
-  }, [selectedCategory, title]);
+  const cardCategory = useMemo(
+    () => categories.find((cat) => isCardCategoryObj(cat)) || null,
+    [categories]
+  );
+  const isCardContext = useMemo(() => isCardCategoryObj(selectedCategory), [selectedCategory]);
+  const shouldSuggestCardCategory = useMemo(
+    () =>
+      Boolean(
+        !isCardContext &&
+          cardCategory &&
+          CARD_TITLE_HINT_REGEX.test(title) &&
+          !CONTAINER_OR_NON_CARD_TITLE_REGEX.test(title)
+      ),
+    [isCardContext, cardCategory, title]
+  );
 
   useEffect(() => {
     fileItemsRef.current = fileItems;
@@ -179,7 +229,7 @@ const CreatePostPage = () => {
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!isAuthenticated) {
-      navigate('/login', { state: { from: '/posts/new' } });
+      navigate('/login', { state: { from: returnTo } });
       return;
     }
     if (title.trim().length < 3) {
@@ -260,14 +310,14 @@ const CreatePostPage = () => {
           <div className="flex items-center justify-center gap-3 pt-2">
             <Link
               to="/login"
-              state={{ from: '/posts/new' }}
+              state={{ from: returnTo }}
               className="px-5 py-2.5 rounded-xl bg-[#0f766e] text-white text-sm font-bold"
             >
               Đăng nhập ngay
             </Link>
             <Link
               to="/register"
-              state={{ from: '/posts/new' }}
+              state={{ from: returnTo }}
               className="px-5 py-2.5 rounded-xl border border-slate-200 text-sm font-bold text-[#3e4947]"
             >
               Tạo tài khoản
@@ -284,7 +334,7 @@ const CreatePostPage = () => {
       <div className="flex items-center justify-between">
         <div>
           <Link
-            to="/"
+            to="/feed"
             className="inline-flex items-center gap-1.5 text-xs font-bold text-[#64748b] hover:text-[#0f766e] mb-1"
           >
             <ArrowLeft size={14} /> Bảng tin / Đăng tin mới
@@ -385,6 +435,22 @@ const CreatePostPage = () => {
                 placeholder="VD: Rơi ví da bò màu nâu bên trong có thẻ sinh viên"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#0f766e]/20 focus:border-[#0f766e]"
               />
+              {shouldSuggestCardCategory && cardCategory && (
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                  <span>
+                    Nếu bài đăng chụp trực tiếp thẻ/giấy tờ, hãy chọn danh mục{' '}
+                    <strong>{cardCategory.name_vi || cardCategory.name}</strong> để AI tự động OCR
+                    và che mờ thông tin bảo mật.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCategoryId(cardCategory.id)}
+                    className="px-2.5 py-1 rounded-lg bg-white border border-amber-300 text-[11px] font-bold text-[#0f766e] hover:bg-[#f0fdfa] cursor-pointer shrink-0"
+                  >
+                    Chuyển sang {cardCategory.name_vi || cardCategory.name}
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -478,13 +544,14 @@ const CreatePostPage = () => {
               )}
             </div>
 
-            {isCardContext && postType === 'found' && (
+            {isCardContext && (
               <div className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl bg-[#f0fdfa] border border-[#99f6e4] text-xs text-[#0f766e]">
                 <ShieldCheck size={16} className="shrink-0 mt-0.5" />
                 <span>
-                  Với tin <strong>nhặt được giấy tờ/thẻ</strong>, hệ thống sẽ kiểm tra độ rõ OCR
-                  (tối thiểu 70% và đọc được số thẻ/MSSV) để tự động che mờ thông tin nhạy cảm
-                  trước khi đăng. Hãy chụp thẳng góc, đủ sáng và tránh chói bóng.
+                  Với bài đăng <strong>giấy tờ/thẻ</strong> (cả tin mất và tin nhặt được), AI sẽ tự
+                  động trích xuất OCR và bảo mật thông tin nhạy cảm. Nếu ảnh hơi mờ hoặc AI chưa
+                  đọc đủ thông tin, bài vẫn được đăng bình thường và bạn có thể bổ sung trực tiếp
+                  trên trang chi tiết sau khi đăng.
                 </span>
               </div>
             )}
@@ -493,9 +560,7 @@ const CreatePostPage = () => {
               <div className="flex items-start gap-2.5 px-3.5 py-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-[#b91c1c]">
                 <AlertTriangle size={16} className="shrink-0 mt-0.5 text-[#dc2626]" />
                 <div className="space-y-1">
-                  <div className="font-bold text-[#991b1b]">
-                    Ảnh thẻ chưa đạt độ rõ — vui lòng chụp lại ảnh khác
-                  </div>
+                  <div className="font-bold text-[#991b1b]">Không thể xử lý ảnh vừa chọn</div>
                   <p className="font-medium leading-relaxed">{cardValidationError}</p>
                 </div>
               </div>

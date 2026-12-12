@@ -279,7 +279,9 @@ def test_ocr_deletes_old_blurred_after_commit_and_reuses_original_bytes_and_empt
     with patch.object(
         ocr_service, "process_detected_object", return_value=(None, "empty_text")
     ) as mock_pdo:
-        ocr_service.process_objects_safely(MagicMock(), [ff_obj], post=post, original_bytes=raw)
+        ocr_service.process_objects_safely(
+            MagicMock(), [ff_obj], post=post, category_name="documents", original_bytes=raw
+        )
     assert mock_pdo.call_args.kwargs["crop_bytes"] == raw
 
     # 3. crop_text_polygon từ chối polygon cắt rỗng thay vì crash OpenCV
