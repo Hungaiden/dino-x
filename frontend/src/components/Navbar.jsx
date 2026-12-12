@@ -17,7 +17,7 @@ import { useAuth } from '../context/useAuth';
 import NotificationBell from './NotificationBell';
 
 const navLinkClass = ({ isActive }) =>
-  `flex items-center gap-2 px-3.5 py-2 rounded-xl text-sm font-semibold transition-colors ${
+  `flex items-center gap-2 whitespace-nowrap px-3.5 py-2 rounded-xl text-sm font-semibold transition-colors ${
     isActive
       ? 'bg-[#f0fdfa] text-[#0f766e]'
       : 'text-[#3e4947] hover:text-[#0d1c2e] hover:bg-slate-100'
@@ -70,19 +70,13 @@ const Navbar = () => {
             <FolderHeart size={16} />
             Tin của tôi
           </NavLink>
-          {isAdmin && (
-            <NavLink to="/admin" className={navLinkClass}>
-              <ShieldCheck size={16} />
-              Quản trị Admin
-            </NavLink>
-          )}
         </nav>
 
         {/* Right Actions */}
         <div className="hidden xl:flex items-center gap-2.5">
           <Link
             to="/posts/new"
-            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#0f766e] hover:bg-[#005c55] text-white text-sm font-bold shadow-sm transition-colors"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-4 py-2.5 rounded-xl bg-[#0f766e] hover:bg-[#005c55] text-white text-sm font-bold shadow-sm transition-colors"
           >
             <Plus size={16} strokeWidth={2.5} />
             Đăng tin mới
@@ -107,6 +101,16 @@ const Navbar = () => {
                   </div>
                 </div>
               </Link>
+              {isAdmin && (
+                <Link
+                  to="/admin"
+                  aria-label="Mở trang quản trị"
+                  title="Quản trị"
+                  className="inline-flex shrink-0 rounded-xl p-2 text-[#0f766e] hover:bg-[#f0fdfa]"
+                >
+                  <ShieldCheck size={19} aria-hidden="true" />
+                </Link>
+              )}
               <button
                 type="button"
                 onClick={handleLogout}
@@ -163,11 +167,6 @@ const Navbar = () => {
           <NavLink to="/my-posts" className={navLinkClass} onClick={() => setMobileOpen(false)}>
             <FolderHeart size={16} /> Tin của tôi
           </NavLink>
-          {isAdmin && (
-            <NavLink to="/admin" className={navLinkClass} onClick={() => setMobileOpen(false)}>
-              <ShieldCheck size={16} /> Quản trị Admin
-            </NavLink>
-          )}
           <div className="pt-2 border-t border-slate-100 flex flex-col gap-2">
             <Link
               to="/posts/new"
@@ -176,6 +175,15 @@ const Navbar = () => {
             >
               + Đăng tin mới
             </Link>
+            {isAuthenticated && isAdmin && (
+              <Link
+                to="/admin"
+                onClick={() => setMobileOpen(false)}
+                className="flex items-center justify-center gap-2 rounded-xl border border-teal-100 bg-teal-50 py-2 text-sm font-semibold text-teal-800"
+              >
+                <ShieldCheck size={16} aria-hidden="true" /> Quản trị
+              </Link>
+            )}
             {isAuthenticated ? (
               <button
                 type="button"

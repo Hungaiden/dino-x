@@ -1226,7 +1226,7 @@ const PostDetailPage = () => {
             </h2>
             <p className="text-xs text-[#64748b] mt-0.5">
               {canViewAiMatches
-                ? 'Thuật toán Greedy Bipartite + Đa tín hiệu (Ảnh 55% • Danh mục 25% • Vị trí 12% • Thời gian 8% • Semantic Gate & Card OCR)'
+                ? 'Greedy Bipartite kết hợp ảnh (45%), danh mục (25%), địa điểm (20%) và thời gian (10%), có điều chỉnh theo cổng ngữ nghĩa và Card OCR.'
                 : 'Chỉ hiển thị khi chủ đồ đã bấm xác minh đúng món đồ này kèm đặc điểm bí mật để bạn đối chiếu và mở khóa liên hệ.'}
             </p>
           </div>
@@ -1252,7 +1252,7 @@ const PostDetailPage = () => {
           <div className="p-8 rounded-2xl bg-slate-50 border border-dashed border-slate-200 text-center text-sm text-[#64748b]">
             {canViewAiMatches ? (
               <>
-                Chưa có gợi ý phù hợp (ngưỡng khớp ≥ 55%). Bấm{' '}
+                Chưa có gợi ý đạt ngưỡng hiển thị. Bấm{' '}
                 <strong>“Quét lại gợi ý khớp”</strong> khi có thêm bài đăng mới.
               </>
             ) : (
