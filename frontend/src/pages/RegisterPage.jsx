@@ -1,20 +1,18 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
-  ArrowLeft,
-  BellRing,
+  ArrowRight,
+  Check,
   Eye,
   EyeOff,
   Loader2,
   Lock,
   Mail,
   Phone,
-  Search,
-  ShieldCheck,
-  Sparkles,
   User as UserIcon,
 } from 'lucide-react';
 import { extractApiErrorMessage } from '../api/client';
+import AuthShell from '../components/AuthShell';
 import { useAuth } from '../context/useAuth';
 
 const getSafeRedirect = (raw) => {
@@ -34,6 +32,8 @@ const RegisterPage = () => {
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmation, setConfirmation] = useState('');
+  const [showConfirmation, setShowConfirmation] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -43,6 +43,15 @@ const RegisterPage = () => {
       navigate(redirectTo, { replace: true });
     }
   }, [authLoading, isAuthenticated, redirectTo, navigate]);
+
+  const passwordChecks = useMemo(
+    () => ({
+      minLen: password.length >= 6,
+      upperAndDigit: /[A-Z]/.test(password) && /[0-9]/.test(password),
+      specialOrLong: /[^A-Za-z0-9]/.test(password) || password.length >= 10,
+    }),
+    [password]
+  );
 
   const passwordStrength = useMemo(() => {
     if (!password) return { label: '', color: 'bg-slate-200', width: '0%' };
@@ -59,6 +68,10 @@ const RegisterPage = () => {
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
+    if (password !== confirmation) {
+      setError('Mật khẩu xác nhận không khớp.');
+      return;
+    }
     setSubmitting(true);
     try {
       await register({
@@ -78,225 +91,240 @@ const RegisterPage = () => {
   };
 
   return (
-    <div className="min-h-screen bg-[#f8fafc] flex flex-col">
-      <header className="bg-white border-b border-slate-200 px-6 h-16 flex items-center justify-between">
-        <Link to="/" className="flex items-center gap-2.5">
-          <div className="w-9 h-9 rounded-xl bg-[#0f766e] text-white flex items-center justify-center">
-            <Search size={18} strokeWidth={2.5} />
-          </div>
-          <div className="leading-tight">
-            <div className="text-base font-extrabold text-[#0d1c2e]">
-              Tìm<span className="text-[#0f766e]">Lại</span>
-            </div>
-            <div className="text-[10px] font-bold tracking-wider text-[#6e7977] uppercase">
-              Cộng đồng trao trả
-            </div>
-          </div>
-        </Link>
-        <Link
-          to="/"
-          className="inline-flex items-center gap-1.5 text-sm font-semibold text-[#3e4947] hover:text-[#0f766e]"
+    <AuthShell
+      mode="register"
+      title="Tạo tài khoản mới"
+      subtitle="Hoàn toàn miễn phí, chỉ mất chưa đầy 1 phút."
+    >
+      {error && (
+        <div
+          key={error}
+          role="alert"
+          className="mb-4 px-4 py-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-[#dc2626] animate-auth-shake motion-reduce:animate-none"
         >
-          <ArrowLeft size={16} /> Quay lại bảng tin
-        </Link>
-      </header>
+          {error}
+        </div>
+      )}
 
-      <div className="flex-1 grid lg:grid-cols-2 max-w-6xl w-full mx-auto px-4 sm:px-6 py-10 gap-10 items-center">
-        {/* Left value props matching Figma 1:2122 */}
-        <div className="space-y-6">
-          <span className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#f0fdfa] border border-[#99f6e4] text-xs font-bold text-[#0f766e]">
-            <ShieldCheck size={14} /> Nền tảng kết nối trao trả tin cậy
-          </span>
-
-          <h1 className="text-3xl sm:text-4xl font-extrabold text-[#0d1c2e] leading-tight">
-            Tìm đồ nhanh chóng,{' '}
-            <span className="text-[#0f766e]">trao trả an toàn.</span>
-          </h1>
-
-          <div className="space-y-4 max-w-lg">
-            <div className="flex gap-3.5 bg-white p-4 rounded-2xl border border-slate-200/80">
-              <div className="w-10 h-10 rounded-xl bg-[#f0fdfa] text-[#0f766e] flex items-center justify-center shrink-0">
-                <Sparkles size={19} />
-              </div>
-              <div>
-                <h3 className="text-sm font-bold text-[#0d1c2e]">Tự động gợi ý bài khớp</h3>
-                <p className="text-xs text-[#64748b] mt-0.5 leading-relaxed">
-                  Đối chiếu hình ảnh AI, danh mục, lộ trình di chuyển và nhận diện OCR thẻ ngay khi
-                  có tin đăng mới tương đồng.
-                </p>
-              </div>
-            </div>
-
-            <div className="flex gap-3.5 bg-white p-4 rounded-2xl border border-slate-200/80">
-              <div className="w-10 h-10 rounded-xl bg-[#eff4ff] text-blue-700 flex items-center justify-center shrink-0">
-                <BellRing size={19} />
-              </div>
-              <div>
-                <h3 className="text-sm font-bold text-[#0d1c2e]">Quản lý yêu cầu xác minh</h3>
-                <p className="text-xs text-[#64748b] mt-0.5 leading-relaxed">
-                  Theo dõi tin đăng của bạn và gửi/duyệt yêu cầu đối soát đặc điểm bí mật minh bạch.
-                </p>
-              </div>
-            </div>
-
-            <div className="flex gap-3.5 bg-white p-4 rounded-2xl border border-slate-200/80">
-              <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
-                <ShieldCheck size={19} />
-              </div>
-              <div>
-                <h3 className="text-sm font-bold text-[#0d1c2e]">Bảo mật số điện thoại 2 chiều</h3>
-                <p className="text-xs text-[#64748b] mt-0.5 leading-relaxed">
-                  SĐT/Zalo được ẩn mặc định, chỉ mở khóa hai chiều khi cả bạn và đối phương cùng
-                  xác nhận khớp.
-                </p>
-              </div>
-            </div>
+      <form onSubmit={handleSubmit} className="space-y-4">
+        <div>
+          <label htmlFor="register-fullname" className="block text-xs font-bold text-[#3e4947] mb-1.5">
+            Họ và tên
+          </label>
+          <div className="relative group">
+            <UserIcon
+              size={16}
+              aria-hidden="true"
+              className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#64748b] transition-colors group-focus-within:text-[#0f766e]"
+            />
+            <input
+              id="register-fullname"
+              type="text"
+              required
+              minLength={2}
+              maxLength={120}
+              autoComplete="name"
+              value={fullName}
+              onChange={(e) => setFullName(e.target.value)}
+              placeholder="Nguyễn Minh Hoàng"
+              className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 bg-white text-sm transition-all focus:outline-none focus:ring-4 focus:ring-[#0f766e]/15 focus:border-[#0f766e]"
+            />
           </div>
         </div>
 
-        {/* Right Register Form */}
-        <div className="bg-white rounded-3xl border border-slate-200 shadow-xl shadow-slate-200/60 p-7 sm:p-9 max-w-md w-full mx-auto">
-          <div className="mb-6">
-            <h2 className="text-2xl font-extrabold text-[#0d1c2e]">Tạo tài khoản mới</h2>
-            <p className="text-sm text-[#64748b] mt-1">
-              Hoàn toàn miễn phí, chỉ mất chưa đầy 1 phút.
-            </p>
+        <div>
+          <label htmlFor="register-email" className="block text-xs font-bold text-[#3e4947] mb-1.5">
+            Email
+          </label>
+          <div className="relative group">
+            <Mail
+              size={16}
+              aria-hidden="true"
+              className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#64748b] transition-colors group-focus-within:text-[#0f766e]"
+            />
+            <input
+              id="register-email"
+              type="email"
+              required
+              autoComplete="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="hoang.nm@email.com"
+              className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 bg-white text-sm transition-all focus:outline-none focus:ring-4 focus:ring-[#0f766e]/15 focus:border-[#0f766e]"
+            />
           </div>
+        </div>
 
-          {error && (
-            <div className="mb-4 px-4 py-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-[#dc2626]">
-              {error}
-            </div>
-          )}
+        <div className="group">
+          <div className="flex items-center justify-between mb-1.5">
+            <label htmlFor="register-phone" className="text-xs font-bold text-[#3e4947]">
+              Số điện thoại / Zalo
+            </label>
+            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#f0fdfa] text-[#0f766e] transition-all group-focus-within:bg-teal-100 group-focus-within:ring-2 group-focus-within:ring-teal-300/60">
+              Ẩn danh 2 chiều
+            </span>
+          </div>
+          <div className="relative">
+            <Phone
+              size={16}
+              aria-hidden="true"
+              className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#64748b] transition-colors group-focus-within:text-[#0f766e]"
+            />
+            <input
+              id="register-phone"
+              type="tel"
+              maxLength={30}
+              autoComplete="tel"
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              placeholder="0912 345 678"
+              className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 bg-white text-sm transition-all focus:outline-none focus:ring-4 focus:ring-[#0f766e]/15 focus:border-[#0f766e]"
+            />
+          </div>
+          <p className="text-[11px] text-[#64748b] mt-1">
+            Ẩn mặc định trên bài đăng công khai, chỉ mở khi cả hai bên xác nhận khớp.
+          </p>
+        </div>
 
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div>
-              <label className="block text-xs font-bold text-[#3e4947] mb-1.5">Họ và tên</label>
-              <div className="relative">
-                <UserIcon
-                  size={16}
-                  className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#64748b]"
-                />
-                <input
-                  type="text"
-                  required
-                  minLength={2}
-                  maxLength={120}
-                  value={fullName}
-                  onChange={(e) => setFullName(e.target.value)}
-                  placeholder="Nguyễn Minh Hoàng"
-                  className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#0f766e]/25 focus:border-[#0f766e]"
-                />
+        <div>
+          <label htmlFor="register-password" className="block text-xs font-bold text-[#3e4947] mb-1.5">
+            Mật khẩu
+          </label>
+          <div className="relative group">
+            <Lock
+              size={16}
+              aria-hidden="true"
+              className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#64748b] transition-colors group-focus-within:text-[#0f766e]"
+            />
+            <input
+              id="register-password"
+              type={showPassword ? 'text' : 'password'}
+              required
+              minLength={6}
+              maxLength={128}
+              autoComplete="new-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Tối thiểu 6 ký tự"
+              className="w-full pl-10 pr-10 py-2.5 rounded-xl border border-slate-200 bg-white text-sm transition-all focus:outline-none focus:ring-4 focus:ring-[#0f766e]/15 focus:border-[#0f766e]"
+            />
+            <button
+              type="button"
+              onClick={() => setShowPassword((p) => !p)}
+              aria-label={showPassword ? 'Ẩn mật khẩu' : 'Hiện mật khẩu'}
+              className="absolute right-3 top-1/2 -translate-y-1/2 text-[#64748b] hover:text-[#0d1c2e] cursor-pointer"
+            >
+              {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+            </button>
+          </div>
+          {password && (
+            <div className="mt-2.5 space-y-2 animate-auth-fade-up motion-reduce:animate-none">
+              <div className="flex items-center gap-2">
+                <div className="flex-1 h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-300 ${passwordStrength.color}`}
+                    style={{ width: passwordStrength.width }}
+                  />
+                </div>
+                <span className="text-[11px] font-bold text-[#475569]">{passwordStrength.label}</span>
               </div>
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-[#3e4947] mb-1.5">Email</label>
-              <div className="relative">
-                <Mail
-                  size={16}
-                  className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#64748b]"
-                />
-                <input
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="hoang.nm@email.com"
-                  className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#0f766e]/25 focus:border-[#0f766e]"
-                />
-              </div>
-            </div>
-
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label className="text-xs font-bold text-[#3e4947]">Số điện thoại / Zalo</label>
-                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#f0fdfa] text-[#0f766e]">
-                  Ẩn danh 2 chiều
+              <div className="flex flex-wrap gap-2 text-[11px]">
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-semibold transition-colors ${
+                    passwordChecks.minLen
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : 'bg-slate-100 text-[#64748b]'
+                  }`}
+                >
+                  <Check size={11} /> &ge; 6 ký tự
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-semibold transition-colors ${
+                    passwordChecks.upperAndDigit
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : 'bg-slate-100 text-[#64748b]'
+                  }`}
+                >
+                  <Check size={11} /> Chữ hoa + Số
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-semibold transition-colors ${
+                    passwordChecks.specialOrLong
+                      ? 'bg-emerald-50 text-emerald-700'
+                      : 'bg-slate-100 text-[#64748b]'
+                  }`}
+                >
+                  <Check size={11} /> Ký tự đặc biệt / &ge;10
                 </span>
               </div>
-              <div className="relative">
-                <Phone
-                  size={16}
-                  className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#64748b]"
-                />
-                <input
-                  type="tel"
-                  maxLength={30}
-                  value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
-                  placeholder="0912 345 678"
-                  className="w-full pl-10 pr-4 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#0f766e]/25 focus:border-[#0f766e]"
-                />
-              </div>
-              <p className="text-[11px] text-[#64748b] mt-1">
-                Ẩn mặc định trên bài đăng công khai, chỉ mở khi cả hai bên xác nhận khớp.
-              </p>
             </div>
+          )}
+        </div>
 
-            <div>
-              <label className="block text-xs font-bold text-[#3e4947] mb-1.5">Mật khẩu</label>
-              <div className="relative">
-                <Lock
-                  size={16}
-                  className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#64748b]"
-                />
-                <input
-                  type={showPassword ? 'text' : 'password'}
-                  required
-                  minLength={6}
-                  maxLength={128}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Tối thiểu 6 ký tự"
-                  className="w-full pl-10 pr-10 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-[#0f766e]/25 focus:border-[#0f766e]"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword((p) => !p)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-[#64748b] hover:text-[#0d1c2e] cursor-pointer"
-                >
-                  {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
-                </button>
-              </div>
-              {password && (
-                <div className="mt-2 flex items-center gap-2">
-                  <div className="flex-1 h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                    <div
-                      className={`h-full transition-all ${passwordStrength.color}`}
-                      style={{ width: passwordStrength.width }}
-                    />
-                  </div>
-                  <span className="text-[11px] font-bold text-[#475569]">
-                    {passwordStrength.label}
-                  </span>
-                </div>
-              )}
-            </div>
-
+        <div>
+          <label htmlFor="register-confirmation" className="block text-xs font-bold text-[#3e4947] mb-1.5">
+            Xác nhận mật khẩu
+          </label>
+          <div className="relative group">
+            <Lock
+              size={16}
+              aria-hidden="true"
+              className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#64748b] transition-colors group-focus-within:text-[#0f766e]"
+            />
+            <input
+              id="register-confirmation"
+              type={showConfirmation ? 'text' : 'password'}
+              required
+              minLength={6}
+              maxLength={128}
+              autoComplete="new-password"
+              value={confirmation}
+              onChange={(e) => setConfirmation(e.target.value)}
+              placeholder="Nhập lại mật khẩu"
+              className="w-full pl-10 pr-10 py-2.5 rounded-xl border border-slate-200 bg-white text-sm transition-all focus:outline-none focus:ring-4 focus:ring-[#0f766e]/15 focus:border-[#0f766e]"
+            />
             <button
-              type="submit"
-              disabled={submitting}
-              className="w-full py-3 rounded-xl bg-[#0f766e] hover:bg-[#005c55] disabled:opacity-60 text-white font-bold text-sm shadow-sm transition-colors flex items-center justify-center gap-2 cursor-pointer"
+              type="button"
+              onClick={() => setShowConfirmation((p) => !p)}
+              aria-label={showConfirmation ? 'Ẩn mật khẩu xác nhận' : 'Hiện mật khẩu xác nhận'}
+              className="absolute right-3 top-1/2 -translate-y-1/2 text-[#64748b] hover:text-[#0d1c2e] cursor-pointer"
             >
-              {submitting && <Loader2 size={16} className="animate-spin" />}
-              {submitting ? 'Đang tạo tài khoản...' : 'Đăng ký tài khoản'}
+              {showConfirmation ? <EyeOff size={16} /> : <Eye size={16} />}
             </button>
-          </form>
-
-          <div className="mt-6 pt-5 border-t border-slate-100 text-center text-sm text-[#475569]">
-            Đã có tài khoản?{' '}
-            <Link
-              to="/login"
-              state={{ from: redirectTo }}
-              className="font-bold text-[#0f766e] hover:underline"
-            >
-              Đăng nhập ngay
-            </Link>
           </div>
         </div>
+
+        <button
+          type="submit"
+          disabled={submitting}
+          className="group relative overflow-hidden w-full py-3 rounded-xl bg-gradient-to-r from-[#0f766e] to-[#0d625b] hover:from-[#0d625b] hover:to-[#0a524c] disabled:opacity-60 text-white font-bold text-sm shadow-md shadow-teal-900/15 active:scale-[0.99] transition-all flex items-center justify-center gap-2 cursor-pointer"
+        >
+          <span
+            className="absolute inset-0 -translate-x-full group-hover:translate-x-full transition-transform duration-700 bg-gradient-to-r from-transparent via-white/20 to-transparent pointer-events-none motion-reduce:hidden"
+            aria-hidden="true"
+          />
+          {submitting && <Loader2 size={16} className="animate-spin" />}
+          <span>{submitting ? 'Đang tạo tài khoản...' : 'Đăng ký tài khoản'}</span>
+          {!submitting && (
+            <ArrowRight
+              size={16}
+              className="transition-transform duration-200 group-hover:translate-x-0.5 motion-reduce:transform-none"
+            />
+          )}
+        </button>
+      </form>
+
+      <div className="mt-6 pt-5 border-t border-slate-100 text-center text-sm text-[#475569]">
+        Đã có tài khoản?{' '}
+        <Link
+          to="/login"
+          state={{ from: redirectTo }}
+          className="font-bold text-[#0f766e] hover:underline"
+        >
+          Đăng nhập ngay
+        </Link>
       </div>
-    </div>
+    </AuthShell>
   );
 };
 
