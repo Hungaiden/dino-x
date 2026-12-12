@@ -50,7 +50,6 @@ from app.repositories.post_repo import (
 )
 from app.repositories.user_repo import user_repo
 from app.services.notification_service import notification_service
-from app.services.ocr_service import ocr_service
 
 logger = logging.getLogger(__name__)
 
@@ -247,15 +246,6 @@ class PostService:
             route_points=route_points,
         )
 
-        # Cổng kiểm tra chất lượng OCR ảnh thẻ trước khi upload lên Storage và ghi DB
-        ocr_service.validate_card_images_before_upload(
-            [v.data for v in validated_files],
-            post_type=post_type,
-            title=clean_title,
-            description=description,
-            category=category_exists,
-        )
-
         clean_location_name = (
             (location_name.strip() or None) if isinstance(location_name, str) else location_name
         )
@@ -429,7 +419,12 @@ class PostService:
             cat = categories_map.get(p.category_id) if p.category_id else None
             author = users_map.get(p.user_id) if p.user_id else None
             p_imgs = images_by_post.get(p.id, [])
-            is_card = is_card_post_context(p.title, p.description, cat.name if cat else None)
+            is_card = is_card_post_context(
+                p.title,
+                p.description,
+                cat.name if cat else None,
+                cat.name_vi if cat else None,
+            )
             img_urls = [
                 u
                 for u in (resolve_public_image_url(img, is_card_post=is_card) for img in p_imgs)
@@ -521,7 +516,12 @@ class PostService:
         job_status = ai_job_queue.get_post_job_status(post.id)
         ai_processing_status = resolve_post_ai_processing_status(images, job_status=job_status)
         images_by_id = {img.id: img for img in images}
-        is_card = is_card_post_context(post.title, post.description, cat.name if cat else None)
+        is_card = is_card_post_context(
+            post.title,
+            post.description,
+            cat.name if cat else None,
+            cat.name_vi if cat else None,
+        )
         hide_card_auto_desc = not can_see_ocr and (is_card or has_card_ocr)
 
         return {
@@ -606,13 +606,17 @@ class PostService:
         _assert_not_closed_for_non_admin(post, current_user)
 
         old_cat_name: str | None = None
+        old_cat_name_vi: str | None = None
         if post.category_id is not None:
             old_cat = db.query(Category).filter(Category.id == post.category_id).first()
             raw_old_name = getattr(old_cat, "name", None)
+            raw_old_name_vi = getattr(old_cat, "name_vi", None)
             old_cat_name = raw_old_name if isinstance(raw_old_name, str) else None
-        was_card = is_card_post_context(post.title, post.description, old_cat_name)
+            old_cat_name_vi = raw_old_name_vi if isinstance(raw_old_name_vi, str) else None
+        was_card = is_card_post_context(post.title, post.description, old_cat_name, old_cat_name_vi)
 
         new_cat_name = old_cat_name
+        new_cat_name_vi = old_cat_name_vi
         if title is not None:
             clean_title = title.strip()
             if len(clean_title) < 3 or len(clean_title) > 255:
@@ -626,13 +630,17 @@ class PostService:
                 raise ValueError("Danh mục đồ vật không tồn tại.")
             post.category_id = category_id
             raw_new_name = getattr(cat_exists, "name", None)
+            raw_new_name_vi = getattr(cat_exists, "name_vi", None)
             new_cat_name = raw_new_name if isinstance(raw_new_name, str) else None
+            new_cat_name_vi = raw_new_name_vi if isinstance(raw_new_name_vi, str) else None
         if location_name is not None:
             post.location_name = location_name.strip() or None
         if event_time is not None:
             post.event_time = event_time
 
-        is_card_now = is_card_post_context(post.title, post.description, new_cat_name)
+        is_card_now = is_card_post_context(
+            post.title, post.description, new_cat_name, new_cat_name_vi
+        )
         superseded_thumbnails: list[str] = []
         needs_card_redaction = False
         if not was_card and is_card_now:
@@ -881,7 +889,12 @@ class PostService:
         for p in posts:
             cat = categories_map.get(p.category_id) if p.category_id else None
             p_imgs = images_by_post.get(p.id, [])
-            is_card = is_card_post_context(p.title, p.description, cat.name if cat else None)
+            is_card = is_card_post_context(
+                p.title,
+                p.description,
+                cat.name if cat else None,
+                cat.name_vi if cat else None,
+            )
             img_urls = [
                 u
                 for u in (resolve_public_image_url(img, is_card_post=is_card) for img in p_imgs)
@@ -1003,7 +1016,10 @@ class PostService:
 
             cand_cat = categories_map.get(cand.category_id) if cand.category_id else None
             cand_is_card = is_card_post_context(
-                cand.title, cand.description, cand_cat.name if cand_cat else None
+                cand.title,
+                cand.description,
+                cand_cat.name if cand_cat else None,
+                cand_cat.name_vi if cand_cat else None,
             )
             cand_imgs = images_by_post.get(cand.id, [])
             cand_img_urls = [
@@ -1053,7 +1069,10 @@ class PostService:
         )
 
         src_is_card = is_card_post_context(
-            post.title, post.description, src_cat.name if src_cat else None
+            post.title,
+            post.description,
+            src_cat.name if src_cat else None,
+            src_cat.name_vi if src_cat else None,
         )
         src_img_urls = [
             u

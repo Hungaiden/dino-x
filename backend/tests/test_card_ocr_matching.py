@@ -51,6 +51,7 @@ def test_compute_card_ocr_score_asymmetric_lost_text_to_found_image_match():
     lost_info = extract_card_info_from_post_text(
         title="Rơi thẻ sinh viên ĐH Ngoại Thương tên Phạm Hà Linh",
         description="Em làm rơi thẻ SV MSSV 2412920025 ở gần cổng trường.",
+        category_name="documents",
     )
     found_info = parse_card_ocr_lines(
         [
@@ -145,6 +146,7 @@ def test_resolve_post_card_ocr_merges_blurry_image_ocr_with_post_text_exact_matc
         id=post_id,
         title="Mất thẻ sinh viên PTIT mang tên Phạm Tiến Nghĩa",
         description="Em làm rơi thẻ SV MSSV B22DCKH083 gần cổng trường.",
+        category=SimpleNamespace(name="documents", name_vi="Giấy tờ / Thẻ"),
     )
 
     resolved = matching_service._resolve_post_card_ocr(lost_post, {post_id: [blurry_rec]})
@@ -187,6 +189,7 @@ def test_resolve_post_card_ocr_merged_text_triggers_identity_conflict_against_di
         id=post_id,
         title="Mất thẻ sinh viên tên Nguyễn Văn An",
         description="MSSV B21DCCN999, rơi tối qua",
+        category=SimpleNamespace(name="documents", name_vi="Giấy tờ / Thẻ"),
     )
 
     resolved = matching_service._resolve_post_card_ocr(lost_post, {post_id: [blurry_rec]})
@@ -223,6 +226,7 @@ def test_resolve_post_card_ocr_prioritizes_image_fields_and_refines_other_card_t
         id=post_id,
         title="Mất CCCD mang tên Nguyen Van Gia, đuôi 9999",
         description="Ngày sinh 15/05/1995",
+        category=SimpleNamespace(name="documents", name_vi="Giấy tờ / Thẻ"),
     )
 
     resolved = matching_service._resolve_post_card_ocr(post, {post_id: [img_rec]})
@@ -257,7 +261,26 @@ def test_resolve_post_card_ocr_does_not_merge_incompatible_specific_card_types()
         id=post_id,
         title="Mất thẻ sinh viên mang tên Phạm Tiến Nghĩa",
         description="MSSV B22DCKH083",
+        category=SimpleNamespace(name="documents", name_vi="Giấy tờ / Thẻ"),
     )
 
     resolved = matching_service._resolve_post_card_ocr(post, {post_id: [img_rec]})
     assert resolved is img_rec
+
+
+def test_resolve_post_card_ocr_skips_text_extraction_for_non_card_category():
+    post_id = uuid.uuid4()
+    wallet_cat_id = uuid.uuid4()
+    wallet_post = SimpleNamespace(
+        id=post_id,
+        category_id=wallet_cat_id,
+        title="Rơi ví da có thẻ sinh viên tên Nguyễn Văn An",
+        description="Trong ví có thẻ SV MSSV B21DCCN999.",
+    )
+    categories_map = {
+        wallet_cat_id: SimpleNamespace(id=wallet_cat_id, name="wallet", name_vi="Ví / Bóp")
+    }
+    assert (
+        matching_service._resolve_post_card_ocr(wallet_post, {}, categories_map=categories_map)
+        is None
+    )

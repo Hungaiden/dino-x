@@ -8,7 +8,7 @@ from sqlalchemy import and_, exists, or_
 from sqlalchemy.orm import Session
 
 from app.ai.crop.cropper import crop_image_bbox
-from app.ai.detection.dino_client import dino_client
+from app.ai.detection.dino_client import deduplicate_detections, dino_client
 from app.ai.detection.prompt_builder import build_detection_prompt
 from app.ai.privacy.card_redactor import (
     is_card_post_context,
@@ -137,8 +137,17 @@ class DetectionService:
                 detection_results = []
                 fallback_mode = "full_frame"
 
-            # 5. Handle detection results
+            # 5. Deduplicate overlapping / nested boxes and handle detection results
+            raw_count = len(detection_results)
+            detection_results = deduplicate_detections(detection_results)
             detected_count = len(detection_results)
+            if raw_count != detected_count:
+                logger.info(
+                    "Deduplicated detections for Image %s: %d -> %d unique objects.",
+                    image.id,
+                    raw_count,
+                    detected_count,
+                )
             created_objects = []
 
             if detected_count == 0:
@@ -258,6 +267,7 @@ class DetectionService:
                 created_objects,
                 post=post,
                 category_name=category.name if category else None,
+                category_name_vi=category.name_vi if category else None,
                 original_bytes=original_bytes,
             )
 
@@ -266,7 +276,10 @@ class DetectionService:
             #   Nếu chưa che được thì ảnh `private://...` vẫn giữ kín trong Private Bucket (Bước 2c).
             # - Nếu là đồ vật thường ở Private Bucket: xoay EXIF + xóa GPS/EXIF và xuất bản sang Public Bucket (`thumbnail_url`, Bước 2a).
             is_card_post = is_card_post_context(
-                post.title, post.description, category.name if category else None
+                post.title,
+                post.description,
+                category.name if category else None,
+                category.name_vi if category else None,
             )
             has_card_ocr_activity = (
                 ocr_summary.get("processed", 0)
@@ -615,7 +628,12 @@ class DetectionService:
             if post.category_id
             else None
         )
-        is_card = is_card_post_context(post.title, post.description, cat.name if cat else None)
+        is_card = is_card_post_context(
+            post.title,
+            post.description,
+            cat.name if cat else None,
+            cat.name_vi if cat else None,
+        )
         images = db.query(PostImage).filter(PostImage.post_id == post_id).all()
         detected_objects = detected_object_repo.get_by_post_id(db, post_id)
 
@@ -839,7 +857,10 @@ class DetectionService:
                             "original_url": resolve_public_image_url(
                                 img,
                                 is_card_post=is_card_post_context(
-                                    p.title, p.description, cat.name if cat else None
+                                    p.title,
+                                    p.description,
+                                    cat.name if cat else None,
+                                    cat.name_vi if cat else None,
                                 ),
                             ),
                             "is_blurred": bool(img.blurred_url),
@@ -859,7 +880,10 @@ class DetectionService:
                                 o,
                                 images_by_id.get(o.image_id),
                                 is_card_post=is_card_post_context(
-                                    p.title, p.description, cat.name if cat else None
+                                    p.title,
+                                    p.description,
+                                    cat.name if cat else None,
+                                    cat.name_vi if cat else None,
                                 ),
                             ),
                             "auto_description": o.auto_description,

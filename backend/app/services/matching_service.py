@@ -17,7 +17,11 @@ from app.ai.matching.scorer import (
     compute_multi_image_algorithms,
     evaluate_route_match,
 )
-from app.ai.ocr.card_parser import ParsedCardInfo, extract_card_info_from_post_text
+from app.ai.ocr.card_parser import (
+    ParsedCardInfo,
+    extract_card_info_from_post_text,
+    is_card_category,
+)
 from app.ai.privacy.card_redactor import (
     is_card_post_context,
     resolve_public_crop_url,
@@ -70,7 +74,7 @@ class MatchingService:
     Bước 4 của pipeline Matching sản phẩm:
     - Ghép đa ảnh Nhóm A bằng thuật toán mặc định `greedy_bipartite` từ tập vector CLIP 512D L2.
     - Trộn 4 tín hiệu thích nghi Nhóm B (Full Model):
-      Image (0.55) + Category (0.25) + Location Point-to-Segment/Text (0.12) + Time (0.08)
+      Image + Category + Location Point-to-Segment/Text + Time, theo trọng số trong scorer.
       kèm Semantic Gate (x0.35).
     - Riêng nhánh giấy tờ/thẻ: hậu xử lý qua `compute_card_ocr_score` & `apply_card_ocr_adjustment`
       (đã tích hợp trong `compute_match_scores`).
@@ -90,13 +94,37 @@ class MatchingService:
         self,
         post: Post,
         ocr_by_post: dict[uuid.UUID, list[Any]],
+        *,
+        categories_map: dict[uuid.UUID, Any] | None = None,
     ) -> Any | None:
         """
         Ưu tiên bản ghi CardOCRResult từ ảnh (độ tin cậy cao nhất) và tự động gộp bổ sung
-        các trường định danh còn thiếu từ tiêu đề/mô tả bài đăng (phục vụ ca ảnh cũ bị mờ).
+        các trường định danh còn thiếu từ tiêu đề/mô tả bài đăng (chỉ áp dụng cho danh mục Thẻ / Giấy tờ).
         """
+        cat = None
+        post_cat_id = getattr(post, "category_id", None)
+        if categories_map and post_cat_id is not None:
+            cat = categories_map.get(post_cat_id)
+        if cat is None:
+            cat = getattr(post, "category", None)
+
+        raw_name = getattr(cat, "name", None) if cat is not None else None
+        raw_name_vi = getattr(cat, "name_vi", None) if cat is not None else None
+        cat_name = raw_name if isinstance(raw_name, str) else None
+        cat_name_vi = raw_name_vi if isinstance(raw_name_vi, str) else None
+
+        if (cat_name is not None or cat_name_vi is not None) and not is_card_category(
+            cat_name, cat_name_vi
+        ):
+            return None
+
         recs = ocr_by_post.get(post.id, [])
-        text_info = extract_card_info_from_post_text(post.title, post.description)
+        text_info = extract_card_info_from_post_text(
+            post.title,
+            post.description,
+            category_name=cat_name,
+            category_name_vi=cat_name_vi,
+        )
         if not recs:
             return text_info
 
@@ -222,7 +250,7 @@ class MatchingService:
         found_card_ocr: Any | None,
         algorithm: str,
     ) -> dict[str, Any] | None:
-        """Chấm điểm trọn gói Full Model (greedy_bipartite + 55/25/12/8 + Semantic Gate + Card OCR) cho 1 cặp (Lost, Found)."""
+        """Chấm điểm trọn gói Full Model (Greedy Bipartite, trọng số cấu hình, cổng ngữ nghĩa và Card OCR) cho 1 cặp (Lost, Found)."""
         if not lost_objs_vecs or not found_objs_vecs:
             return None
 
@@ -370,8 +398,18 @@ class MatchingService:
             )
 
         all_post_ids_for_ocr = list(cand_posts_map.keys()) + [post.id]
+        match_cat_ids = {
+            p.category_id
+            for p in [post, *cand_posts_map.values()]
+            if getattr(p, "category_id", None) is not None
+        }
+        categories_map = (
+            {c.id: c for c in db.query(Category).filter(Category.id.in_(match_cat_ids)).all()}
+            if match_cat_ids
+            else {}
+        )
         ocr_by_post = card_ocr_repo.get_by_post_ids(db, all_post_ids_for_ocr)
-        src_card_ocr = self._resolve_post_card_ocr(post, ocr_by_post)
+        src_card_ocr = self._resolve_post_card_ocr(post, ocr_by_post, categories_map=categories_map)
 
         scored_post_candidates: list[
             tuple[Post, DetectedObject, DetectedObject, dict[str, Any]]
@@ -385,7 +423,9 @@ class MatchingService:
             if not cand_objs_vecs:
                 continue
 
-            cand_card_ocr = self._resolve_post_card_ocr(cand_post, ocr_by_post)
+            cand_card_ocr = self._resolve_post_card_ocr(
+                cand_post, ocr_by_post, categories_map=categories_map
+            )
             if is_source_lost:
                 eval_res = self._evaluate_pair(
                     lost_post=post,
@@ -591,7 +631,7 @@ class MatchingService:
         algorithm: str = DEFAULT_PRODUCTION_ALGORITHM,
     ) -> dict[str, Any]:
         """
-        Batch In-Memory: Tính điểm đồng nhất Full Model (greedy_bipartite + 55/25/12/8 + Semantic Gate + Card OCR)
+        Batch In-Memory: Tính điểm đồng nhất Full Model (Greedy Bipartite, trọng số cấu hình, cổng ngữ nghĩa và Card OCR)
         cho mọi cặp bài đăng active và đồng bộ vào bảng match_results trong 1 transaction.
         """
         selected_algo = self._resolve_algorithm(algorithm)
@@ -618,9 +658,18 @@ class MatchingService:
         lost_posts = [p for p in posts_map.values() if p.post_type == PostTypeEnum.lost]
         found_posts = [p for p in posts_map.values() if p.post_type == PostTypeEnum.found]
 
+        backfill_cat_ids = {
+            p.category_id for p in posts_map.values() if getattr(p, "category_id", None) is not None
+        }
+        categories_map = (
+            {c.id: c for c in db.query(Category).filter(Category.id.in_(backfill_cat_ids)).all()}
+            if backfill_cat_ids
+            else {}
+        )
         ocr_by_post = card_ocr_repo.get_by_post_ids(db, list(posts_map.keys()))
         resolved_ocr = {
-            pid: self._resolve_post_card_ocr(p, ocr_by_post) for pid, p in posts_map.items()
+            pid: self._resolve_post_card_ocr(p, ocr_by_post, categories_map=categories_map)
+            for pid, p in posts_map.items()
         }
 
         existing_all = db.query(MatchResult).all()
@@ -910,7 +959,7 @@ class MatchingService:
         src_objs_vecs = s_primary if s_primary else s_all
 
         ocr_by_post = card_ocr_repo.get_by_post_ids(db, all_involved_post_ids)
-        src_card_ocr = self._resolve_post_card_ocr(post, ocr_by_post)
+        src_card_ocr = self._resolve_post_card_ocr(post, ocr_by_post, categories_map=categories_map)
 
         viewer_is_admin = (
             current_user is not None and getattr(current_user, "role", "user") == "admin"
@@ -934,7 +983,9 @@ class MatchingService:
             c_primary = [(o, v) for o, v in c_all if o.is_primary]
             cand_objs_vecs = c_primary if c_primary else c_all
 
-            cand_card_ocr = self._resolve_post_card_ocr(cand_post, ocr_by_post)
+            cand_card_ocr = self._resolve_post_card_ocr(
+                cand_post, ocr_by_post, categories_map=categories_map
+            )
             lost_p = post if is_source_lost else cand_post
             found_p = cand_post if is_source_lost else post
 
@@ -1006,10 +1057,18 @@ class MatchingService:
                 else None
             )
             src_is_card = is_card_post_context(
-                post.title, post.description, src_cat.name if src_cat else None
+                post.title,
+                post.description,
+                src_cat.name if src_cat else None,
+                src_cat.name_vi if src_cat else None,
             )
             cand_is_card = is_card_post_context(
-                cand_post.title, cand_post.description, raw_cat_name
+                cand_post.title,
+                cand_post.description,
+                raw_cat_name,
+                categories_map[cand_post.category_id].name_vi
+                if cand_post.category_id and cand_post.category_id in categories_map
+                else None,
             )
             cand_images = images_by_post.get(cand_post.id, [])
             image_urls = [
@@ -1667,7 +1726,10 @@ class MatchingService:
             cp_author = users_map.get(cp_post.user_id) if cp_post.user_id else None
             cp_imgs = images_by_post.get(cp_post.id, [])
             cp_is_card = is_card_post_context(
-                cp_post.title, cp_post.description, cp_cat.name if cp_cat else None
+                cp_post.title,
+                cp_post.description,
+                cp_cat.name if cp_cat else None,
+                cp_cat.name_vi if cp_cat else None,
             )
             img_urls = [
                 u

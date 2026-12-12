@@ -85,7 +85,7 @@ def test_compute_match_scores_supports_gps_route_location_and_ocr():
     assert scores["location_score"] is not None and scores["location_score"] > 0.95
     assert scores["time_score"] is not None and scores["time_score"] > 0.99
     assert scores["active_weights_sum"] == 1.0
-    # 0.55*0.80 + 0.25*1.0 + 0.12*~0.99 + 0.08*~0.99 >= 0.88
+    # 0.45*0.80 + 0.25*1.0 + 0.20*~0.99 + 0.10*~0.99 >= 0.88
     assert scores["total_score"] >= 0.88
     assert scores["ocr_identity_status"] == "neutral"
 
@@ -886,21 +886,21 @@ def test_list_my_posts_returns_ai_match_count_for_lost_and_claim_count_for_found
         found_post_id=uuid.uuid4(),
         status=MatchStatusEnum.pending,
         lost_confirmed=False,
-        total_score=0.48,  # Dưới mốc UI 0.55 -> KHÔNG được đếm vào badge ai_match_count
+        total_score=0.48,  # Dưới mốc UI 0.69 -> KHÔNG được đếm vào badge ai_match_count
     )
     m_lost_raw_high = MagicMock(
         lost_post_id=lost_post.id,
         found_post_id=uuid.uuid4(),
         status=MatchStatusEnum.pending,
         lost_confirmed=False,
-        total_score=0.68,  # >= 0.55 -> được đếm vào ai_match_count
+        total_score=0.69,  # >= 0.69 -> được đếm vào ai_match_count
     )
     m_lost_claimed_low = MagicMock(
         lost_post_id=lost_post.id,
         found_post_id=uuid.uuid4(),
         status=MatchStatusEnum.pending,
         lost_confirmed=True,
-        total_score=0.50,  # Đã claim -> luôn được đếm dù < 0.55
+        total_score=0.50,  # Đã claim -> luôn được đếm dù < 0.69
     )
     m_found_raw = MagicMock(
         lost_post_id=uuid.uuid4(),
@@ -955,7 +955,7 @@ def test_list_my_posts_returns_ai_match_count_for_lost_and_claim_count_for_found
         )
 
     by_id = {item["id"]: item for item in result["items"]}
-    # Chỉ đếm m_lost_raw_high (0.68 >= 0.55) + m_lost_claimed_low (đã claim); bỏ m_lost_raw_low (0.48)
+    # Chỉ đếm m_lost_raw_high (0.69 >= 0.69) + m_lost_claimed_low (đã claim); bỏ m_lost_raw_low (0.48)
     assert by_id[str(lost_post.id)]["ai_match_count"] == 2
     assert by_id[str(lost_post.id)]["claim_request_count"] == 1
     assert by_id[str(found_post.id)]["ai_match_count"] == 0
@@ -965,16 +965,16 @@ def test_list_my_posts_returns_ai_match_count_for_lost_and_claim_count_for_found
 def test_two_tier_min_score_defaults_and_confirmed_or_claimed_bypass():
     """
     Kiểm chứng bộ mốc 2 tầng:
-    - Lưu DB mặc định DEFAULT_DB_MIN_SCORE = 0.45; Hiển thị UI mặc định DEFAULT_UI_MIN_SCORE = 0.55.
-    - Trong get_post_matches (min_score=0.55):
-      + Gợi ý chưa claim có điểm 0.48 -> bị lọc bỏ.
-      + Gợi ý chưa claim có điểm 0.65 -> hiển thị.
-      + Cặp đã confirmed hoặc đã lost_confirmed=True có điểm 0.48 (< 0.55) -> LUÔN hiển thị.
+    - Lưu DB mặc định DEFAULT_DB_MIN_SCORE = 0.67; Hiển thị UI mặc định DEFAULT_UI_MIN_SCORE = 0.69.
+    - Trong get_post_matches (min_score=0.69):
+      + Gợi ý chưa claim có điểm 0.68 -> bị lọc bỏ.
+      + Gợi ý chưa claim có điểm 0.69 -> hiển thị.
+      + Cặp đã confirmed hoặc đã lost_confirmed=True có điểm 0.48 (< 0.69) -> LUÔN hiển thị.
     """
     from app.services.matching_service import DEFAULT_DB_MIN_SCORE, DEFAULT_UI_MIN_SCORE
 
-    assert DEFAULT_DB_MIN_SCORE == 0.45
-    assert DEFAULT_UI_MIN_SCORE == 0.55
+    assert DEFAULT_DB_MIN_SCORE == 0.67
+    assert DEFAULT_UI_MIN_SCORE == 0.69
 
     cat_id = uuid.uuid4()
     lost_owner = _fake_user(role="user", name="Chu Mat")
@@ -1000,13 +1000,13 @@ def test_two_tier_min_score_defaults_and_confirmed_or_claimed_bypass():
     found_confirmed_low = _fake_post(
         post_type=PostTypeEnum.found,
         user_id=found_owner.id,
-        title="Nhặt ví đã confirmed dưới 55%",
+        title="Nhặt ví đã confirmed dưới 69%",
         category_id=cat_id,
     )
     found_claimed_low = _fake_post(
         post_type=PostTypeEnum.found,
         user_id=found_owner.id,
-        title="Nhặt ví đã claim dưới 55%",
+        title="Nhặt ví đã claim dưới 69%",
         category_id=cat_id,
     )
 
@@ -1028,8 +1028,8 @@ def test_two_tier_min_score_defaults_and_confirmed_or_claimed_bypass():
         r.created_at = datetime.now(timezone.utc)
         return r
 
-    rec_low = _make_rec(found_low, 0.48)
-    rec_high = _make_rec(found_high, 0.65)
+    rec_low = _make_rec(found_low, 0.68)
+    rec_high = _make_rec(found_high, 0.69)
     rec_confirmed = _make_rec(
         found_confirmed_low,
         0.48,

@@ -168,11 +168,10 @@ def test_evaluate_card_ocr_quality_other_card_allows_holder_name_only_or_rejects
     assert res_bad["reason_code"] == "missing_card_identity"
 
 
-def test_create_post_rejects_blurry_found_card_before_storage_upload_and_db_write():
+def test_create_post_allows_blurry_card_for_both_lost_and_found_without_blocking():
     cat_id = uuid.uuid4()
-    fake_cat = SimpleNamespace(id=cat_id, name="Giấy tờ / Thẻ")
-    mock_db = MagicMock()
-    mock_db.query.return_value.filter.return_value.first.return_value = fake_cat
+    fake_cat = SimpleNamespace(id=cat_id, name="documents", name_vi="Giấy tờ / Thẻ")
+    fake_created = SimpleNamespace(id=uuid.uuid4(), title="Thẻ SV mờ")
 
     blurry_parsed = _make_parsed_card(
         card_type="student_card",
@@ -181,34 +180,45 @@ def test_create_post_rejects_blurry_found_card_before_storage_upload_and_db_writ
         card_number_masked=None,
         card_number_last4=None,
         card_number_hash=None,
-        ocr_confidence=0.64,
+        ocr_confidence=0.45,
+        raw_ocr_text="",
+        lines=[],
     )
 
-    with (
-        patch(
-            "app.services.ocr_service.dino_client.detect_objects",
-            return_value=[DinoDetectionResult("student card", 0.80, [20.0, 20.0, 500.0, 340.0])],
-        ),
-        patch(
-            "app.services.ocr_service.card_ocr_engine.extract_card",
-            return_value=blurry_parsed,
-        ),
-        patch("app.services.post_service.storage_client.upload_private_file") as mock_upload,
-        patch("app.services.post_service.post_repo.create_post_with_images") as mock_create_db,
-    ):
-        with pytest.raises(ocr_service_module.CardImageValidationError):
-            post_service.create_post(
+    for post_type in (PostTypeEnum.found, PostTypeEnum.lost):
+        mock_db = MagicMock()
+        mock_db.query.return_value.filter.return_value.first.return_value = fake_cat
+        with (
+            patch(
+                "app.services.ocr_service.dino_client.detect_objects",
+                return_value=[
+                    DinoDetectionResult("student card", 0.80, [20.0, 20.0, 500.0, 340.0])
+                ],
+            ),
+            patch(
+                "app.services.ocr_service.card_ocr_engine.extract_card",
+                return_value=blurry_parsed,
+            ),
+            patch(
+                "app.services.post_service.storage_client.upload_private_file",
+                return_value="private://posts/blurry.jpg",
+            ) as mock_upload,
+            patch(
+                "app.services.post_service.post_repo.create_post_with_images",
+                return_value=fake_created,
+            ) as mock_create_db,
+        ):
+            created = post_service.create_post(
                 mock_db,
-                post_type=PostTypeEnum.found,
-                title="Tôi nhặt được thẻ sv PTIT",
+                post_type=post_type,
+                title=f"Ảnh thẻ mờ ({post_type.value})",
                 category_id=cat_id,
                 files=[_make_upload_file()],
                 user_id=uuid.uuid4(),
             )
-
-        # Quan trọng: KHÔNG upload lên Storage và KHÔNG tạo bản ghi Post trong DB
-        mock_upload.assert_not_called()
-        mock_create_db.assert_not_called()
+            assert created.id == fake_created.id
+            mock_upload.assert_called_once()
+            mock_create_db.assert_called_once()
 
 
 def test_create_post_allows_found_card_when_second_image_is_clear():
@@ -277,15 +287,16 @@ def test_create_post_skips_card_validation_for_non_card_and_lost_posts_under_def
             return_value=fake_created,
         ),
     ):
-        # 1. Đồ thường (ví da) + found -> không gọi OCR validate
+        # 1. Đồ thường (ví da / phụ kiện) có chữ "thẻ" trong tiêu đề + found -> KHÔNG gọi OCR validate
         db1 = MagicMock()
         db1.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-            id=cat_id_wallet, name="Ví / Túi xách"
+            id=cat_id_wallet, name="accessories", name_vi="Phụ kiện điện tử"
         )
         post_service.create_post(
             db1,
             post_type=PostTypeEnum.found,
-            title="Nhặt được ví da đen",
+            title="Nhặt được thẻ nhớ 64GB ở thư viện",
+            description="Thẻ nhớ màu đen",
             category_id=cat_id_wallet,
             files=[_make_upload_file()],
             user_id=uuid.uuid4(),
@@ -294,7 +305,7 @@ def test_create_post_skips_card_validation_for_non_card_and_lost_posts_under_def
         # 2. Thẻ + lost (mặc định scope="found") -> không chặn người bị mất
         db2 = MagicMock()
         db2.query.return_value.filter.return_value.first.return_value = SimpleNamespace(
-            id=cat_id_card, name="Giấy tờ / Thẻ"
+            id=cat_id_card, name="documents", name_vi="Giấy tờ / Thẻ"
         )
         post_service.create_post(
             db2,
@@ -306,6 +317,29 @@ def test_create_post_skips_card_validation_for_non_card_and_lost_posts_under_def
         )
 
         mock_ocr.assert_not_called()
+
+
+def test_should_validate_card_upload_checks_category_name_vi_when_slug_is_generic(monkeypatch):
+    monkeypatch.setattr(ocr_service_module.settings, "CARD_UPLOAD_VALIDATION_ENABLED", True)
+    assert (
+        ocr_service_module.ocr_service.should_validate_card_upload(
+            PostTypeEnum.found,
+            category_name="documents",
+            category_name_vi="Giấy tờ / Thẻ",
+            title="Nhặt được đồ ở sảnh",
+        )
+        is True
+    )
+    assert (
+        ocr_service_module.ocr_service.should_validate_card_upload(
+            PostTypeEnum.found,
+            category_name="other",
+            category_name_vi="Khác",
+            title="Nhặt được thẻ giữ xe",
+            description="Thẻ nhựa màu xanh",
+        )
+        is False
+    )
 
 
 def test_post_route_returns_422_on_blurry_card_and_503_on_ocr_outage():
@@ -387,7 +421,8 @@ def test_extract_card_ocr_endpoint_includes_quality_evaluation_fields():
         app.dependency_overrides.clear()
 
 
-def test_validate_card_images_raises_503_error_when_ocr_service_unavailable():
+def test_validate_card_images_raises_503_error_when_ocr_service_unavailable(monkeypatch):
+    monkeypatch.setattr(ocr_service_module.settings, "CARD_UPLOAD_VALIDATION_ENABLED", True)
     cat = SimpleNamespace(id=uuid.uuid4(), name="Giấy tờ / Thẻ")
     with (
         patch(
@@ -409,6 +444,7 @@ def test_validate_card_images_raises_503_error_when_ocr_service_unavailable():
 
 
 def test_card_validation_scope_all_also_validates_lost_card_posts(monkeypatch):
+    monkeypatch.setattr(ocr_service_module.settings, "CARD_UPLOAD_VALIDATION_ENABLED", True)
     monkeypatch.setattr(ocr_service_module.settings, "CARD_UPLOAD_VALIDATION_SCOPE", "all")
     cat = SimpleNamespace(id=uuid.uuid4(), name="Giấy tờ / Thẻ")
     blurry = _make_parsed_card(ocr_confidence=0.55)
@@ -425,7 +461,8 @@ def test_card_validation_scope_all_also_validates_lost_card_posts(monkeypatch):
             )
 
 
-def test_validate_card_images_crops_detected_card_bbox_using_category_attr():
+def test_validate_card_images_crops_detected_card_bbox_using_category_attr(monkeypatch):
+    monkeypatch.setattr(ocr_service_module.settings, "CARD_UPLOAD_VALIDATION_ENABLED", True)
     cat = SimpleNamespace(id=uuid.uuid4(), name="Giấy tờ / Thẻ")
     clear = _make_parsed_card(ocr_confidence=0.93)
     with (

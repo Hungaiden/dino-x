@@ -27,6 +27,113 @@ class DinoDetectionResult:
         return f"DinoDetectionResult(category='{self.category}', score={self.score:.3f}, bbox={self.bbox})"
 
 
+def _valid_bbox_coords(
+    bbox: list[float] | tuple[float, ...] | None,
+) -> tuple[float, float, float, float] | None:
+    if not bbox or len(bbox) != 4:
+        return None
+    x1, y1, x2, y2 = (float(v) for v in bbox)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return x1, y1, x2, y2
+
+
+def _bbox_area(coords: tuple[float, float, float, float] | None) -> float:
+    if coords is None:
+        return 0.0
+    return (coords[2] - coords[0]) * (coords[3] - coords[1])
+
+
+def _intersection_area(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
+    ix1 = max(a[0], b[0])
+    iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2])
+    iy2 = min(a[3], b[3])
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    return (ix2 - ix1) * (iy2 - iy1)
+
+
+def deduplicate_detections(
+    detections: list[DinoDetectionResult],
+    *,
+    iou_threshold: float = 0.50,
+    containment_threshold: float = 0.75,
+) -> list[DinoDetectionResult]:
+    """
+    Khử trùng lặp bounding boxes không phân biệt nhãn (class-agnostic):
+    1. Gộp/loại các box chồng lấn nhau (IoU >= iou_threshold), giữ box score cao nhất.
+    2. Loại các sub-box nằm lọt bên trong box lớn hợp lệ (IoS >= containment_threshold)
+       để tránh cắt rời góc/logo (VD: 'BỘ GTVT' trên GPLX) thành vật thể riêng.
+    """
+    if len(detections) <= 1:
+        return list(detections)
+
+    indexed = [(det, _valid_bbox_coords(getattr(det, "bbox", None))) for det in detections]
+    indexed.sort(
+        key=lambda item: (float(item[0].score), _bbox_area(item[1])),
+        reverse=True,
+    )
+
+    # Bước 1: Class-agnostic IoU NMS
+    nms_kept: list[tuple[Any, tuple[float, float, float, float] | None]] = []
+    for cand_det, cand_coords in indexed:
+        if cand_coords is None:
+            nms_kept.append((cand_det, cand_coords))
+            continue
+        cand_area = _bbox_area(cand_coords)
+        is_dup = False
+        for _, kept_coords in nms_kept:
+            if kept_coords is None:
+                continue
+            inter = _intersection_area(cand_coords, kept_coords)
+            if inter <= 0.0:
+                continue
+            union = cand_area + _bbox_area(kept_coords) - inter
+            if union > 0.0 and (inter / union) >= iou_threshold:
+                is_dup = True
+                break
+        if not is_dup:
+            nms_kept.append((cand_det, cand_coords))
+
+    # Bước 2: Suppress sub-boxes nằm lọt bên trong box lớn hơn
+    final_kept: list[Any] = []
+    for i, (small_det, small_coords) in enumerate(nms_kept):
+        if small_coords is None:
+            final_kept.append(small_det)
+            continue
+        small_area = _bbox_area(small_coords)
+        small_score = float(small_det.score)
+        is_subsumed = False
+        for j, (large_det, large_coords) in enumerate(nms_kept):
+            if i == j or large_coords is None:
+                continue
+            large_area = _bbox_area(large_coords)
+            if large_area <= small_area:
+                continue
+            inter = _intersection_area(small_coords, large_coords)
+            ios = inter / small_area if small_area > 0.0 else 0.0
+            if ios < containment_threshold:
+                continue
+            large_score = float(large_det.score)
+            if large_score >= small_score or (
+                large_score >= 0.40
+                and (small_score - large_score) <= 0.15
+                and ios >= 0.85
+                and large_area >= 2.5 * small_area
+            ):
+                is_subsumed = True
+                break
+        if not is_subsumed:
+            final_kept.append(small_det)
+
+    final_kept.sort(key=lambda det: float(det.score), reverse=True)
+    return final_kept
+
+
 class DinoClient:
     def __init__(
         self,
@@ -96,11 +203,12 @@ class DinoClient:
         - 'dinox': Calls DINO-X Cloud API.
         """
         if self.provider == "grounding_dino":
-            return self._detect_via_grounding_dino(
+            results = self._detect_via_grounding_dino(
                 image_url_or_base64=image_url_or_base64,
                 prompt_text=prompt_text,
                 max_retries=max_retries,
             )
+            return deduplicate_detections(results)
 
         if self.provider == "hybrid":
             try:
@@ -110,7 +218,7 @@ class DinoClient:
                     max_retries=max_retries,
                 )
                 if results or not self.token:
-                    return results
+                    return deduplicate_detections(results)
                 logger.info(
                     "Grounding DINO returned 0 objects; falling back to DINO-X Cloud API..."
                 )
@@ -121,17 +229,19 @@ class DinoClient:
                     "Grounding DINO service unavailable (%s); falling back to DINO-X Cloud API.",
                     gdino_err,
                 )
-            return self._detect_via_dinox(
+            results = self._detect_via_dinox(
                 image_url_or_base64=image_url_or_base64,
                 prompt_text=prompt_text,
                 max_retries=max_retries,
             )
+            return deduplicate_detections(results)
 
-        return self._detect_via_dinox(
+        results = self._detect_via_dinox(
             image_url_or_base64=image_url_or_base64,
             prompt_text=prompt_text,
             max_retries=max_retries,
         )
+        return deduplicate_detections(results)
 
     def _detect_via_grounding_dino(
         self,

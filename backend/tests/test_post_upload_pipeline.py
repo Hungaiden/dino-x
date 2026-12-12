@@ -303,3 +303,108 @@ def test_process_single_image_falls_back_to_full_frame_when_detector_offline():
     assert mock_create_obj.call_args.kwargs["is_primary"] is True
     mock_embed.assert_called_once()
     mock_ocr.assert_called_once()
+
+
+def test_process_single_image_deduplicates_generic_category_multi_box_detections():
+    """
+    Khi bài đăng thuộc danh mục 'documents' có tiêu đề chung chung (is_specific_extracted=False)
+    nhưng detector trả về 3 box trùng lặp + 1 sub-box góc thẻ:
+    - detection_service phải khử trùng lặp còn đúng 1 DetectedObject (is_primary=True).
+    """
+    mock_db = MagicMock()
+    post_id = uuid.uuid4()
+    image_id = uuid.uuid4()
+    category_id = uuid.uuid4()
+    obj_id = uuid.uuid4()
+
+    mock_post = MagicMock()
+    mock_post.id = post_id
+    mock_post.title = "Nhặt được đồ ở cổng trường"
+    mock_post.description = "Ai làm rơi liên hệ nhận lại"
+    mock_post.category_id = category_id
+
+    mock_category = MagicMock()
+    mock_category.id = category_id
+    mock_category.name = "documents"
+    mock_category.name_vi = "Giấy tờ / Thẻ"
+
+    mock_db.query.return_value.filter.return_value.first.side_effect = [
+        mock_post,
+        mock_category,
+    ]
+
+    mock_image = MagicMock()
+    mock_image.id = image_id
+    mock_image.post_id = post_id
+    mock_image.original_url = (
+        "https://example.supabase.co/storage/v1/object/public/lost-and-found/gplx.jpg"
+    )
+    mock_image.processing_status = ProcessingStatusEnum.pending
+
+    fake_saved_obj = MagicMock()
+    fake_saved_obj.id = obj_id
+    fake_saved_obj.label = "driver license"
+    fake_saved_obj.confidence = 0.78
+    fake_saved_obj.bbox = [10.0, 10.0, 590.0, 390.0]
+    fake_saved_obj.crop_image_url = "private://crop_gplx.jpg"
+    fake_saved_obj.auto_description = None
+    fake_saved_obj.is_primary = True
+
+    raw_detections = [
+        DinoDetectionResult("driver license", 0.78, [10.0, 10.0, 590.0, 390.0]),
+        DinoDetectionResult("id card", 0.66, [12.0, 14.0, 586.0, 386.0]),
+        DinoDetectionResult("document", 0.55, [8.0, 12.0, 592.0, 392.0]),
+        DinoDetectionResult("card", 0.42, [20.0, 15.0, 140.0, 85.0]),
+    ]
+
+    with (
+        patch(
+            "app.services.detection_service.storage_client.get_file_bytes",
+            return_value=b"fake_gplx_bytes",
+        ),
+        patch(
+            "app.services.detection_service.storage_client.upload_bytes",
+            return_value="private://crop_gplx.jpg",
+        ),
+        patch("app.services.detection_service.storage_client.get_file_url", return_value=""),
+        patch(
+            "app.services.detection_service.crop_image_bbox",
+            return_value=b"cropped_gplx_bytes",
+        ),
+        patch(
+            "app.services.detection_service.dino_client.detect_objects",
+            return_value=raw_detections,
+        ),
+        patch("app.services.detection_service.detected_object_repo.delete_by_image_id"),
+        patch(
+            "app.services.detection_service.detected_object_repo.create_detected_object",
+            return_value=fake_saved_obj,
+        ) as mock_create_obj,
+        patch(
+            "app.services.detection_service.embedding_service.embed_objects_safely",
+            return_value={"total": 1, "embedded": 1, "skipped": 0, "failed": 0, "errors": []},
+        ),
+        patch(
+            "app.services.detection_service.ocr_service.process_objects_safely",
+            return_value={
+                "total": 1,
+                "processed": 1,
+                "skipped": 0,
+                "empty_skipped": 0,
+                "non_card_skipped": 0,
+                "failed": 0,
+                "errors": [],
+            },
+        ),
+        patch(
+            "app.services.detection_service.ocr_service.redact_image_safely",
+            return_value={"status": "blurred", "redacted_regions": 1},
+        ),
+    ):
+        result = detection_service.process_single_image(mock_db, mock_image)
+
+    assert result["status"] == "completed"
+    assert result["detected_count"] == 1
+    assert mock_create_obj.call_count == 1
+    assert mock_create_obj.call_args.kwargs["label"] == "driver license"
+    assert mock_create_obj.call_args.kwargs["is_primary"] is True

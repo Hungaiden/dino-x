@@ -63,34 +63,87 @@ def test_container_post_context_with_card_only_in_description_is_not_card_contex
 
 
 def test_real_card_posts_still_detected():
-    # Tiêu đề nói rõ là thẻ -> vẫn chạy OCR trên vùng 'card'
+    # Danh mục thuộc thẻ/giấy tờ -> chạy OCR kể cả khi tiêu đề chung chung
     assert is_card_candidate(
         label="student card", title="Nhặt được thẻ sinh viên", category_name="documents"
     )
-    # Tiêu đề chung chung, mô tả nhắc thẻ, nhãn là thẻ -> vẫn chạy
     assert is_card_candidate(
-        label="card",
+        label="object",
         title="Nhặt được đồ ở thư viện",
-        description="Một thẻ căn cước công dân",
-        category_name="other",
+        description="Không có từ khóa thẻ",
+        category_name="documents",
     )
-    # Nhãn DINO gán nhầm 'wallet' nhưng tiêu đề khẳng định là thẻ (không nhắc ví) -> vẫn chạy
+    assert (
+        is_card_candidate(
+            label="object",
+            title="Nhặt được đồ ở thư viện",
+            category_name="other",
+            category_name_vi="Khác",
+        )
+        is False
+    )
+    assert is_card_candidate(
+        label="object",
+        title="Nhặt được đồ ở thư viện",
+        category_name="custom_docs",
+        category_name_vi="Giấy tờ / Thẻ",
+    )
+    assert is_card_candidate(
+        label="object",
+        title="Nhặt được đồ ở thư viện",
+        category_name="documents",
+        category_name_vi="Giấy tờ / Thẻ",
+    )
+    # Nhãn DINO gán nhầm 'wallet' nhưng thuộc danh mục thẻ & tiêu đề là thẻ -> vẫn chạy
     assert is_card_candidate(
         label="wallet", title="Nhặt được thẻ sinh viên PTIT", category_name="documents"
     )
-    assert is_card_post_context("Nhặt được CCCD", None, "documents")
-
-
-def test_common_words_vi_and_vi_tri_do_not_suppress_card_context():
-    # 'vì' / 'vị trí' bỏ dấu thành 'vi' -> không được hiểu nhầm là 'ví'
-    assert is_card_post_context(
-        "Nhặt được đồ ở vị trí cổng trường", "Một thẻ căn cước công dân", "other"
+    # Trong danh mục thẻ, ảnh chứa cả ví + thẻ thì crop 'wallet' khi tiêu đề nhắc ví được bỏ qua
+    assert (
+        is_card_candidate(
+            label="wallet",
+            title="Nhặt được ví da và thẻ sinh viên",
+            category_name="documents",
+        )
+        is False
     )
-    assert is_card_candidate(
-        label="card",
-        title="Tìm giúp mình vì rất cần gấp",
-        description="Thẻ sinh viên PTIT",
-        category_name="other",
+    assert is_card_post_context("Nhặt được đồ", None, "documents")
+
+
+def test_non_card_categories_never_trigger_card_ocr_even_with_card_keywords():
+    assert (
+        is_card_candidate(
+            label="card",
+            title="Nhặt được thẻ nhớ máy ảnh 64GB",
+            description="Một thẻ căn cước hoặc thẻ nhớ",
+            category_name="accessories",
+        )
+        is False
+    )
+    assert (
+        is_card_candidate(
+            label="card",
+            title="Tìm giúp mình vì rất cần gấp",
+            description="Thẻ sinh viên PTIT",
+            category_name="other",
+        )
+        is False
+    )
+    assert (
+        is_card_candidate(
+            label="id card",
+            title="Nhặt được thẻ sinh viên",
+            category_name=None,
+        )
+        is False
+    )
+    assert (
+        is_card_post_context(
+            "Nhặt được thẻ giữ xe ở vị trí cổng trường",
+            "Một thẻ căn cước công dân",
+            "other",
+        )
+        is False
     )
 
 
@@ -109,7 +162,7 @@ def _card_obj(post_id):
     )
 
 
-def test_junk_ocr_without_identity_fields_and_low_confidence_is_not_saved():
+def test_junk_or_blurry_card_ocr_without_identity_saves_placeholder_needing_manual_update():
     service = OCRService()
     db = MagicMock()
     post = SimpleNamespace(
@@ -122,8 +175,11 @@ def test_junk_ocr_without_identity_fields_and_low_confidence_is_not_saved():
 
     with (
         patch("app.services.ocr_service.card_ocr_repo.get_by_object_id", return_value=None),
-        patch("app.services.ocr_service.card_ocr_repo.upsert_ocr_result") as mock_upsert,
-        patch("app.services.ocr_service.card_ocr_repo.delete_by_object_id") as mock_delete,
+        patch(
+            "app.services.ocr_service.card_ocr_repo.upsert_ocr_result",
+            return_value=SimpleNamespace(id=uuid.uuid4()),
+        ) as mock_upsert,
+        patch("app.services.ocr_service.card_ocr_repo.delete_by_object_id"),
         patch("app.services.ocr_service.storage_client.get_file_bytes", return_value=_jpeg()),
         patch("app.services.ocr_service.card_ocr_engine.extract_card", return_value=junk),
     ):
@@ -131,11 +187,15 @@ def test_junk_ocr_without_identity_fields_and_low_confidence_is_not_saved():
             db, [obj], post=post, category_name="documents", force_recompute=True
         )
 
-    mock_upsert.assert_not_called()
-    # Khi chạy lại (force_recompute) phải xóa bản ghi rác cũ còn sót trong DB
-    mock_delete.assert_called_once_with(db, obj.id)
-    assert summary["empty_skipped"] == 1
-    assert summary["processed"] == 0
+    mock_upsert.assert_called_once()
+    upsert_kwargs = mock_upsert.call_args.kwargs
+    assert upsert_kwargs["holder_name"] is None
+    assert upsert_kwargs["card_number_hash"] is None
+    assert upsert_kwargs["extracted_metadata"]["needs_manual_update"] is True
+    assert upsert_kwargs["extracted_metadata"]["ocr_status"] == "needs_manual_update"
+    assert summary["processed"] == 1
+    assert summary["empty_skipped"] == 0
+    # Tuyệt đối không ghi auto_description rác vào DetectedObject
     assert obj.auto_description is None
 
 

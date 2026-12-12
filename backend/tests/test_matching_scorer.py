@@ -51,10 +51,10 @@ def test_resolve_canonical_group_and_category_score_cases():
     assert resolve_canonical_group("object") is None
 
     # Kiểm tra trọng số chuẩn và hệ số phạt Semantic Gate
-    assert WEIGHT_IMAGE == pytest.approx(0.55)
+    assert WEIGHT_IMAGE == pytest.approx(0.45)
     assert WEIGHT_CATEGORY == pytest.approx(0.25)
-    assert WEIGHT_LOCATION == pytest.approx(0.12)
-    assert WEIGHT_TIME == pytest.approx(0.08)
+    assert WEIGHT_LOCATION == pytest.approx(0.20)
+    assert WEIGHT_TIME == pytest.approx(0.10)
     assert SEMANTIC_MISMATCH_PENALTY == pytest.approx(0.35)
 
     # TH 1: Cùng nhóm đồ vật ("tai nghe": earbuds vs earphones) và cùng category_id -> 1.0
@@ -226,7 +226,7 @@ def test_compute_match_scores_adaptive_weights():
     assert breakdown_partial["category_score"] == pytest.approx(1.0)
     assert breakdown_partial["location_score"] is None
     assert breakdown_partial["time_score"] is None
-    assert breakdown_partial["total_score"] == pytest.approx((0.55 * 0.8 + 0.25 * 1.0) / 0.80)
+    assert breakdown_partial["total_score"] == pytest.approx((0.45 * 0.8 + 0.25 * 1.0) / 0.70)
 
     breakdown_full = compute_match_scores(
         cosine_distance=0.2,
@@ -242,7 +242,7 @@ def test_compute_match_scores_adaptive_weights():
     assert breakdown_full["location_score"] == pytest.approx(1.0)
     assert breakdown_full["time_score"] == pytest.approx(1.0)
     assert breakdown_full["total_score"] == pytest.approx(
-        0.55 * 0.8 + 0.25 * 1.0 + 0.12 * 1.0 + 0.08 * 1.0
+        0.45 * 0.8 + 0.25 * 1.0 + 0.20 * 1.0 + 0.10 * 1.0
     )
 
     # Kiểm tra Semantic Gate (x0.35) khi khác nhóm vật thể cụ thể (wallet vs keys)
@@ -257,7 +257,7 @@ def test_compute_match_scores_adaptive_weights():
         lost_event_time=t_lost,
         found_event_time=t_found,
     )
-    raw_mismatch = 0.55 * 0.8 + 0.25 * 0.15 + 0.12 * 1.0 + 0.08 * 1.0
+    raw_mismatch = 0.45 * 0.8 + 0.25 * 0.15 + 0.20 * 1.0 + 0.10 * 1.0
     assert breakdown_mismatch["category_score"] == pytest.approx(0.15)
     assert breakdown_mismatch["semantic_mismatch"] is True
     assert breakdown_mismatch["total_score"] == pytest.approx(0.35 * raw_mismatch)
@@ -304,20 +304,20 @@ def test_compute_signal_combinations_group_b():
         canonical_found_group="tai nghe",
     )
     assert combos["img_only"] == pytest.approx(0.80)
-    assert combos["img_cat"] == pytest.approx((0.55 * 0.80 + 0.25 * 1.00) / (0.55 + 0.25))
-    assert combos["img_loc"] == pytest.approx((0.55 * 0.80 + 0.12 * 0.50) / (0.55 + 0.12))
-    assert combos["img_time"] == pytest.approx((0.55 * 0.80 + 0.08 * 0.60) / (0.55 + 0.08))
+    assert combos["img_cat"] == pytest.approx((0.45 * 0.80 + 0.25 * 1.00) / (0.45 + 0.25))
+    assert combos["img_loc"] == pytest.approx((0.45 * 0.80 + 0.20 * 0.50) / (0.45 + 0.20))
+    assert combos["img_time"] == pytest.approx((0.45 * 0.80 + 0.10 * 0.60) / (0.45 + 0.10))
     assert combos["img_cat_loc"] == pytest.approx(
-        (0.55 * 0.80 + 0.25 * 1.00 + 0.12 * 0.50) / (0.55 + 0.25 + 0.12)
+        (0.45 * 0.80 + 0.25 * 1.00 + 0.20 * 0.50) / (0.45 + 0.25 + 0.20)
     )
     assert combos["img_cat_time"] == pytest.approx(
-        (0.55 * 0.80 + 0.25 * 1.00 + 0.08 * 0.60) / (0.55 + 0.25 + 0.08)
+        (0.45 * 0.80 + 0.25 * 1.00 + 0.10 * 0.60) / (0.45 + 0.25 + 0.10)
     )
     assert combos["img_loc_time"] == pytest.approx(
-        (0.55 * 0.80 + 0.12 * 0.50 + 0.08 * 0.60) / (0.55 + 0.12 + 0.08)
+        (0.45 * 0.80 + 0.20 * 0.50 + 0.10 * 0.60) / (0.45 + 0.20 + 0.10)
     )
     assert combos["full_model"] == pytest.approx(
-        (0.55 * 0.80 + 0.25 * 1.00 + 0.12 * 0.50 + 0.08 * 0.60) / 1.00
+        (0.45 * 0.80 + 0.25 * 1.00 + 0.20 * 0.50 + 0.10 * 0.60) / 1.00
     )
 
     # Kiểm tra Semantic Gate (x0.35) khi lệch nhóm vật thể chuẩn ("tai nghe" vs "chuột")
@@ -330,12 +330,12 @@ def test_compute_signal_combinations_group_b():
         canonical_found_group="chuột",
     )
     assert combos_mismatch["img_only"] == pytest.approx(0.80)
-    assert combos_mismatch["img_loc"] == pytest.approx((0.55 * 0.80 + 0.12 * 0.50) / (0.55 + 0.12))
+    assert combos_mismatch["img_loc"] == pytest.approx((0.45 * 0.80 + 0.20 * 0.50) / (0.45 + 0.20))
     assert combos_mismatch["img_cat"] == pytest.approx(
-        0.35 * ((0.55 * 0.80 + 0.25 * 0.15) / (0.55 + 0.25))
+        0.35 * ((0.45 * 0.80 + 0.25 * 0.15) / (0.45 + 0.25))
     )
     assert combos_mismatch["full_model"] == pytest.approx(
-        0.35 * ((0.55 * 0.80 + 0.25 * 0.15 + 0.12 * 0.50 + 0.08 * 0.60) / 1.00)
+        0.35 * ((0.45 * 0.80 + 0.25 * 0.15 + 0.20 * 0.50 + 0.10 * 0.60) / 1.00)
     )
 
 

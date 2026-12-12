@@ -89,3 +89,83 @@ def test_hybrid_provider_falls_back_to_dinox_when_grounding_dino_unreachable():
     assert results[0].category == "keys"
     mock_gdino.assert_called_once()
     mock_dinox.assert_called_once()
+
+
+def test_grounding_dino_deduplicates_overlapping_and_nested_card_boxes():
+    client = DinoClient(
+        provider="grounding_dino",
+        gdino_service_url="http://127.0.0.1:8001",
+        bbox_threshold=0.25,
+    )
+
+    payload = (
+        b'{"status": "success", "objects": ['
+        b'{"category": "driver license", "score": 0.78, "bbox": [10.0, 10.0, 590.0, 390.0]},'
+        b'{"category": "id card", "score": 0.69, "bbox": [12.0, 14.0, 586.0, 388.0]},'
+        b'{"category": "document", "score": 0.54, "bbox": [8.0, 12.0, 592.0, 392.0]},'
+        b'{"category": "card", "score": 0.81, "bbox": [25.0, 18.0, 150.0, 90.0]}'
+        b"]}"
+    )
+
+    with patch("urllib.request.urlopen") as mock_urlopen:
+        mock_ctx = MagicMock()
+        mock_ctx.read.return_value = payload
+        mock_urlopen.return_value.__enter__.return_value = mock_ctx
+
+        results = client.detect_objects(
+            image_url_or_base64="http://localhost:9005/lost-and-found/gplx.jpg",
+            prompt_text="id card.citizen identity card.card.student card.driver license.passport.document",
+        )
+
+    assert len(results) == 1
+    assert results[0].category == "driver license"
+    assert results[0].score == pytest.approx(0.78)
+
+
+def test_grounding_dino_keeps_distinct_side_by_side_cards_and_high_contrast_inner_object():
+    client = DinoClient(
+        provider="grounding_dino",
+        gdino_service_url="http://127.0.0.1:8001",
+        bbox_threshold=0.25,
+    )
+
+    # Hai thẻ đặt cạnh nhau không giao nhau -> giữ nguyên cả 2
+    payload = (
+        b'{"status": "success", "objects": ['
+        b'{"category": "driver license", "score": 0.80, "bbox": [10.0, 20.0, 290.0, 200.0]},'
+        b'{"category": "id card", "score": 0.74, "bbox": [310.0, 20.0, 590.0, 200.0]}'
+        b"]}"
+    )
+
+    with patch("urllib.request.urlopen") as mock_urlopen:
+        mock_ctx = MagicMock()
+        mock_ctx.read.return_value = payload
+        mock_urlopen.return_value.__enter__.return_value = mock_ctx
+
+        results = client.detect_objects(
+            image_url_or_base64="http://localhost:9005/lost-and-found/two_cards.jpg",
+            prompt_text="id card.driver license.card",
+        )
+
+    assert len(results) == 2
+    assert {r.category for r in results} == {"driver license", "id card"}
+
+    # Box nền khổng lồ điểm thấp (0.28) KHÔNG được nuốt mất vật thể rõ nét bên trong (0.85)
+    bg_payload = (
+        b'{"status": "success", "objects": ['
+        b'{"category": "document", "score": 0.28, "bbox": [0.0, 0.0, 1000.0, 1000.0]},'
+        b'{"category": "wallet", "score": 0.85, "bbox": [250.0, 250.0, 550.0, 500.0]}'
+        b"]}"
+    )
+    with patch("urllib.request.urlopen") as mock_urlopen:
+        mock_ctx = MagicMock()
+        mock_ctx.read.return_value = bg_payload
+        mock_urlopen.return_value.__enter__.return_value = mock_ctx
+
+        bg_results = client.detect_objects(
+            image_url_or_base64="http://localhost:9005/lost-and-found/desk_wallet.jpg",
+            prompt_text="wallet.document",
+        )
+
+    assert len(bg_results) == 2
+    assert any(r.category == "wallet" and r.score == pytest.approx(0.85) for r in bg_results)

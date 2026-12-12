@@ -7,10 +7,10 @@ from typing import Any
 from app.ai.detection.prompt_builder import ITEM_RULES, extract_object_from_title
 
 # Trọng số chuẩn cho 4 chỉ số (tổng = 1.00)
-WEIGHT_IMAGE = 0.55
+WEIGHT_IMAGE = 0.45
 WEIGHT_CATEGORY = 0.25
-WEIGHT_LOCATION = 0.12
-WEIGHT_TIME = 0.08
+WEIGHT_LOCATION = 0.20
+WEIGHT_TIME = 0.10
 
 # Hệ số phạt cổng ngữ nghĩa (Semantic Gate) khi 2 bài đã xác định rõ nhóm vật thể chuẩn nhưng khác loại
 SEMANTIC_MISMATCH_PENALTY = 0.35
@@ -19,10 +19,10 @@ SEMANTIC_MISMATCH_PENALTY = 0.35
 IDENTITY_CONFLICT_PENALTY = 0.40
 
 # Bộ mốc min_score 2 tầng chuẩn:
-# - Tầng Lưu DB (0.45): cắt sạch vùng Semantic Gate (< 0.32) và OCR xung đột (< 0.40)
-# - Tầng Hiển thị UI (0.55): chỉ hiển thị gợi ý thực sự có khả năng khớp (trừ ca đã claim/confirmed)
-DEFAULT_DB_MIN_SCORE = 0.45
-DEFAULT_UI_MIN_SCORE = 0.55
+# - Tầng lưu DB: điểm tối thiểu để lưu cặp ghép nối mới.
+# - Tầng hiển thị: điểm tối thiểu của gợi ý thông thường; giữ cặp đã claim/confirmed.
+DEFAULT_DB_MIN_SCORE = 0.67
+DEFAULT_UI_MIN_SCORE = 0.69
 
 # Ngưỡng và hệ số thưởng đồng thuận đa góc chụp (Multi-Image Bonus)
 MULTI_VIEW_THRESHOLD = 0.70

@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -174,7 +175,7 @@ def test_ocr_service_saves_card_result_and_updates_auto_description():
     db.commit.assert_called_once()
 
 
-def test_ocr_service_is_fault_tolerant_and_skips_empty_text():
+def test_ocr_service_is_fault_tolerant_and_saves_placeholder_for_unreadable_card():
     service = OCRService()
     db = MagicMock()
     post = SimpleNamespace(id=uuid.uuid4(), title="Nhặt được thẻ nhựa", description=None)
@@ -201,20 +202,56 @@ def test_ocr_service_is_fault_tolerant_and_skips_empty_text():
 
     with (
         patch("app.services.ocr_service.card_ocr_repo.get_by_object_id", return_value=None),
-        patch("app.services.ocr_service.card_ocr_repo.upsert_ocr_result") as mock_upsert,
+        patch(
+            "app.services.ocr_service.card_ocr_repo.upsert_ocr_result",
+            return_value=SimpleNamespace(id=uuid.uuid4()),
+        ) as mock_upsert,
         patch(
             "app.services.ocr_service.storage_client.get_file_bytes",
             side_effect=[_make_jpeg_bytes(), RuntimeError("Storage timeout")],
         ),
         patch("app.services.ocr_service.card_ocr_engine.extract_card", return_value=empty_parsed),
     ):
-        summary = service.process_objects_safely(db, [obj_empty, obj_err], post=post)
+        summary = service.process_objects_safely(
+            db, [obj_empty, obj_err], post=post, category_name="documents"
+        )
 
-    mock_upsert.assert_not_called()
-    assert summary["empty_skipped"] == 1
+    mock_upsert.assert_called_once()
+    upsert_meta = mock_upsert.call_args.kwargs["extracted_metadata"]
+    assert upsert_meta["needs_manual_update"] is True
+    assert upsert_meta["ocr_status"] == "needs_manual_update"
+    assert upsert_meta["quality_reason_code"] == "ocr_unreadable"
+    assert summary["processed"] == 1
+    assert summary["empty_skipped"] == 0
     assert summary["failed"] == 1
     assert len(summary["errors"]) == 1
     db.rollback.assert_called_once()
+
+
+def test_ocr_service_skips_post_with_card_keyword_in_title_when_category_is_not_card():
+    service = OCRService()
+    db = MagicMock()
+    post = SimpleNamespace(
+        id=uuid.uuid4(),
+        title="Nhặt được thẻ nhớ máy ảnh 64GB",
+        description="Thẻ màu đen giống thẻ từ",
+    )
+    obj = SimpleNamespace(
+        id=uuid.uuid4(),
+        post_id=post.id,
+        image_id=uuid.uuid4(),
+        label="card",
+        bbox=[10, 10, 100, 100],
+        crop_image_url="http://localhost:9000/bucket/crop.jpg",
+        auto_description=None,
+    )
+
+    with patch("app.services.ocr_service.card_ocr_engine.extract_card") as mock_extract:
+        summary = service.process_objects_safely(db, [obj], post=post, category_name="accessories")
+
+    mock_extract.assert_not_called()
+    assert summary["non_card_skipped"] == 1
+    assert summary["processed"] == 0
 
 
 def _make_mock_db_for_ocr_update(post, record, detected_obj=None):
@@ -291,6 +328,146 @@ def test_update_card_ocr_record_owner_updates_fields_and_preserves_number_when_b
     assert "NGUYỄN VĂN MINH" in (obj.auto_description or "")
     db.commit.assert_called_once()
     mock_match.assert_called_once_with(db, post.id)
+
+
+def test_update_card_ocr_record_clears_needs_manual_update_and_rejects_empty_pending_submit():
+    from app.models.enums import PostStatusEnum
+    from app.schemas.ocr import CardOCRUpdateRequest
+
+    owner_id = uuid.uuid4()
+    post = SimpleNamespace(id=uuid.uuid4(), user_id=owner_id, status=PostStatusEnum.active)
+    owner = SimpleNamespace(id=owner_id, role="user", is_active=True)
+    obj = SimpleNamespace(id=uuid.uuid4(), auto_description=None)
+    record = SimpleNamespace(
+        id=uuid.uuid4(),
+        object_id=obj.id,
+        post_id=post.id,
+        card_type="other_card",
+        holder_name=None,
+        holder_name_norm=None,
+        card_number_masked=None,
+        card_number_last4=None,
+        card_number_hash=None,
+        issuer_org=None,
+        issuer_org_norm=None,
+        birth_or_expiry=None,
+        raw_ocr_text="",
+        ocr_confidence=0.0,
+        extracted_metadata={
+            "needs_manual_update": True,
+            "ocr_status": "needs_manual_update",
+            "quality_reason_code": "ocr_unreadable",
+            "quality_message": "Ảnh thẻ quá mờ",
+        },
+        created_at=datetime.now(timezone.utc),
+    )
+
+    service = OCRService()
+    db_empty = _make_mock_db_for_ocr_update(post, record, obj)
+    with pytest.raises(ValueError, match="Họ tên chủ thẻ hoặc Mã / Số thẻ"):
+        service.update_card_ocr_record(
+            db_empty,
+            post.id,
+            record.id,
+            CardOCRUpdateRequest(card_type="cccd", holder_name=""),
+            current_user=owner,
+        )
+
+    db_ok = _make_mock_db_for_ocr_update(post, record, obj)
+    with patch("app.services.matching_service.matching_service.match_post_safely") as mock_match:
+        updated = service.update_card_ocr_record(
+            db_ok,
+            post.id,
+            record.id,
+            CardOCRUpdateRequest(
+                card_type="driver_license",
+                holder_name="ĐẶNG NGỌC TRÂM",
+                card_number="790123456789",
+            ),
+            current_user=owner,
+        )
+
+    assert updated.extracted_metadata["needs_manual_update"] is False
+    assert updated.extracted_metadata["manually_edited"] is True
+    assert updated.extracted_metadata["ocr_status"] == "manually_verified"
+    assert "quality_reason_code" not in updated.extracted_metadata
+    assert "quality_message" not in updated.extracted_metadata
+    mock_match.assert_called_once_with(db_ok, post.id)
+
+
+def test_process_detected_object_sets_needs_manual_update_by_ocr_quality_for_lost_and_found():
+    service = OCRService()
+    db = MagicMock()
+    lost_post = SimpleNamespace(id=uuid.uuid4(), title="Mất bằng lái xe", description=None)
+    obj = SimpleNamespace(
+        id=uuid.uuid4(),
+        post_id=lost_post.id,
+        image_id=uuid.uuid4(),
+        label="driver license",
+        bbox=None,
+        crop_image_url="http://localhost:9000/bucket/gplx.jpg",
+        auto_description=None,
+    )
+
+    partial_gplx = ParsedCardInfo(
+        card_type="driver_license",
+        holder_name="ĐẶNG NGỌC TRÂM",
+        holder_name_norm="dang ngoc tram",
+        card_number_masked=None,
+        card_number_last4=None,
+        card_number_hash=None,
+        raw_ocr_text="GIẤY PHÉP LÁI XE\nĐẶNG NGỌC TRÂM",
+        ocr_confidence=0.84,
+        extracted_metadata={"lines": []},
+    )
+    clear_gplx = ParsedCardInfo(
+        card_type="driver_license",
+        holder_name="ĐẶNG NGỌC TRÂM",
+        holder_name_norm="dang ngoc tram",
+        card_number_masked="7901****6789",
+        card_number_last4="6789",
+        card_number_hash="hash_gplx",
+        raw_ocr_text="GIẤY PHÉP LÁI XE\nSố: 7901****6789\nĐẶNG NGỌC TRÂM",
+        ocr_confidence=0.91,
+        extracted_metadata={
+            "lines": [
+                {
+                    "bbox": [[100.0, 80.0], [380.0, 80.0], [380.0, 110.0], [100.0, 110.0]],
+                    "text": "Số/No: 7901****6789",
+                    "confidence": 0.93,
+                }
+            ]
+        },
+    )
+
+    with (
+        patch("app.services.ocr_service.card_ocr_repo.get_by_object_id", return_value=None),
+        patch(
+            "app.services.ocr_service.card_ocr_repo.upsert_ocr_result",
+            side_effect=[SimpleNamespace(id=uuid.uuid4()), SimpleNamespace(id=uuid.uuid4())],
+        ) as mock_upsert,
+        patch(
+            "app.services.ocr_service.storage_client.get_file_bytes",
+            return_value=_make_jpeg_bytes(),
+        ),
+        patch(
+            "app.services.ocr_service.card_ocr_engine.extract_card",
+            side_effect=[partial_gplx, clear_gplx],
+        ),
+    ):
+        _, st1 = service.process_detected_object(db, obj, post=lost_post, category_name="documents")
+        _, st2 = service.process_detected_object(
+            db, obj, post=lost_post, category_name="documents", force_recompute=True
+        )
+
+    assert st1 == "processed"
+    assert st2 == "processed"
+    first_meta = mock_upsert.call_args_list[0].kwargs["extracted_metadata"]
+    second_meta = mock_upsert.call_args_list[1].kwargs["extracted_metadata"]
+    assert first_meta["needs_manual_update"] is True
+    assert first_meta["quality_reason_code"] == "missing_card_number"
+    assert second_meta["needs_manual_update"] is False
+    assert second_meta["ocr_status"] == "ok"
 
 
 def test_update_card_ocr_record_rehashes_and_masks_new_cccd_and_strips_bank_expiry():

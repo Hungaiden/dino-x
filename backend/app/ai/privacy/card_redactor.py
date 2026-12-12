@@ -13,7 +13,7 @@ from app.ai.ocr.card_parser import (
     ParsedCardInfo,
     _is_valid_student_code_token,
     _repair_alnum_student_code,
-    is_card_candidate,
+    is_card_category,
     normalize_vn_text,
 )
 from app.infrastructure.storage.s3 import is_private_storage_ref, storage_client
@@ -60,14 +60,11 @@ def is_card_post_context(
     title: str | None = None,
     description: str | None = None,
     category_name: str | None = None,
+    category_name_vi: str | None = None,
 ) -> bool:
-    """Xác định bài đăng có thuộc ngữ cảnh giấy tờ / thẻ nhạy cảm hay không."""
-    return is_card_candidate(
-        label=None,
-        title=title,
-        description=description,
-        category_name=category_name,
-    )
+    """Xác định bài đăng có thuộc danh mục giấy tờ / thẻ nhạy cảm hay không."""
+    _ = (title, description)
+    return is_card_category(category_name, category_name_vi)
 
 
 def _extract_processing_status_value(img: Any) -> str | None:

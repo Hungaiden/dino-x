@@ -182,10 +182,11 @@ def test_parse_student_card_van_hien_3_digit_alphanumeric_mssv():
 
 
 def test_extract_card_info_from_lost_post_text_without_card_image():
-    # Kịch bản thực tế: Người báo mất không có ảnh thẻ nhưng mô tả rõ trong tiêu đề & nội dung
+    # Kịch bản thực tế: Người báo mất thuộc danh mục thẻ, không có ảnh thẻ nhưng mô tả rõ trong tiêu đề & nội dung
     info_sv = extract_card_info_from_post_text(
         title="Rơi thẻ sinh viên ĐH Bách Khoa tên Trần Thị Minh Thư",
         description="Em đánh rơi thẻ sinh viên MSSV 2110456 ở nhà xe H6.",
+        category_name="documents",
     )
     assert info_sv is not None
     assert info_sv.card_type == "student_card"
@@ -197,6 +198,7 @@ def test_extract_card_info_from_lost_post_text_without_card_image():
     info_bank = extract_card_info_from_post_text(
         title="Mất thẻ ngân hàng Techcombank tên PHAM MINH DUC",
         description="Thẻ ATM Techcombank 4 số cuối 9012, rơi ở thư viện.",
+        category_name="documents",
     )
     assert info_bank is not None
     assert info_bank.card_type == "bank_card"
@@ -204,23 +206,63 @@ def test_extract_card_info_from_lost_post_text_without_card_image():
     assert info_bank.holder_name_norm == "pham minh duc"
     assert info_bank.card_number_last4 == "9012"
 
-    # Bài đăng không phải thẻ (VD: mũ bảo hiểm) phải trả về None
+    # Bài đăng không thuộc danh mục thẻ (kể cả khi tiêu đề/mô tả nhắc chữ thẻ) phải trả về None
+    assert (
+        extract_card_info_from_post_text(
+            title="Rơi ví da có thẻ sinh viên tên Trần Thị Minh Thư",
+            description="Trong ví có thẻ SV MSSV 2110456.",
+            category_name="wallet",
+        )
+        is None
+    )
     assert (
         extract_card_info_from_post_text(
             title="Rơi mũ bảo hiểm Royal màu đen",
             description="Để quên trên yên xe ở cổng B.",
+            category_name="clothing",
         )
         is None
     )
 
 
 def test_is_card_candidate_filters_only_card_and_document_objects():
-    assert is_card_candidate(label="id card", title="Nhặt được CCCD") is True
-    assert is_card_candidate(label="student card", title="Thẻ sinh viên") is True
-    assert is_card_candidate(label="card", title="Mất thẻ ngân hàng MB") is True
-    assert is_card_candidate(label="object", title="Nhặt được thẻ ATM Vietcombank") is True
-    assert is_card_candidate(label="helmet", title="Mũ bảo hiểm Royal") is False
-    assert is_card_candidate(label="computer mouse", title="Chuột Logitech màu đen") is False
+    assert (
+        is_card_candidate(label="id card", title="Nhặt được CCCD", category_name="documents")
+        is True
+    )
+    assert (
+        is_card_candidate(
+            label="student card", title="Thẻ sinh viên", category_name="Giấy tờ / Thẻ"
+        )
+        is True
+    )
+    assert (
+        is_card_candidate(label="card", title="Mất thẻ ngân hàng MB", category_name="id_card")
+        is True
+    )
+    assert (
+        is_card_candidate(
+            label="object", title="Nhặt được đồ ở thư viện", category_name="documents"
+        )
+        is True
+    )
+    assert (
+        is_card_candidate(
+            label="id card", title="Nhặt được thẻ ATM Vietcombank", category_name="other"
+        )
+        is False
+    )
+    assert is_card_candidate(label="card", title="Thẻ nhớ SD", category_name="accessories") is False
+    assert (
+        is_card_candidate(label="helmet", title="Mũ bảo hiểm Royal", category_name="clothing")
+        is False
+    )
+    assert (
+        is_card_candidate(
+            label="computer mouse", title="Chuột Logitech màu đen", category_name="accessories"
+        )
+        is False
+    )
 
 
 def test_parse_real_world_ocr_noise_comma_separator_and_driver_license_masking():
@@ -558,3 +600,29 @@ def test_labeled_birth_date_repairs_18xx_ocr_blur_and_ignores_expiry_date():
     info = parse_card_ocr_lines(lines)
     assert info.birth_or_expiry == "15/05/1995"
     assert info.extracted_metadata.get("expiry_date") == "15/05/2035"
+
+
+def test_parse_gplx_ignores_bo_gtvt_agency_header_as_holder_name():
+    # Sub-crop chỉ thấy tiêu đề cơ quan cấp "BỘ GTVT / MOT" tuyệt đối không được coi là tên chủ thẻ
+    sub_crop_lines = [
+        OCRLine("BỘ GTVT", 0.95),
+        OCRLine("MOT", 0.90),
+    ]
+    sub_info = parse_card_ocr_lines(sub_crop_lines)
+    assert sub_info.holder_name is None
+
+    # Toàn bộ GPLX đầy đủ vẫn nhận diện đúng loại driver_license và tên chủ thẻ ĐẶNG NGỌC TRÂM
+    full_lines = [
+        OCRLine("BỘ GTVT", 0.94),
+        OCRLine("MOT", 0.89),
+        OCRLine("CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM", 0.96),
+        OCRLine("Độc lập - Tự do - Hạnh phúc", 0.95),
+        OCRLine("GIẤY PHÉP LÁI XE/DRIVER'S LICENSE", 0.97),
+        OCRLine("Số/No: 790123456789", 0.94),
+        OCRLine("Họ tên/Full name:", 0.92),
+        OCRLine("ĐẶNG NGỌC TRÂM", 0.95),
+        OCRLine("TUQ. GIÁM ĐỐC SỞ GTVT TP.HCM", 0.90),
+    ]
+    full_info = parse_card_ocr_lines(full_lines)
+    assert full_info.card_type == "driver_license"
+    assert full_info.holder_name == "ĐẶNG NGỌC TRÂM"
