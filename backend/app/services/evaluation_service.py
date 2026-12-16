@@ -242,10 +242,7 @@ class EvaluationService:
                 found_title=found_p.title,
             )
             loc_score = compute_location_score(lost_p.location_name, found_p.location_name)
-            time_score = compute_time_score(
-                lost_p.event_time or lost_p.created_at,
-                found_p.event_time or found_p.created_at,
-            )
+            time_score = compute_time_score(lost_p.event_time, found_p.event_time)
             c_lost_grp = resolve_canonical_group(lo_best.label, lost_p.title)
             c_found_grp = resolve_canonical_group(fo_best.label, found_p.title)
 
