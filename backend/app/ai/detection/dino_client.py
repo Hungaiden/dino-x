@@ -195,14 +195,17 @@ class DinoClient:
         image_url_or_base64: str,
         prompt_text: str,
         max_retries: int = 2,
+        *,
+        local_only: bool = False,
     ) -> list[DinoDetectionResult]:
         """
+        local_only overrides the provider and disables cloud fallback for this request.
         Dispatches object detection according to the configured DETECTION_PROVIDER:
         - 'grounding_dino' (default): Calls local Grounding DINO Microservice (:8001).
         - 'hybrid': Calls local Grounding DINO first; falls back to DINO-X if offline or 0 objects.
         - 'dinox': Calls DINO-X Cloud API.
         """
-        if self.provider == "grounding_dino":
+        if local_only or self.provider == "grounding_dino":
             results = self._detect_via_grounding_dino(
                 image_url_or_base64=image_url_or_base64,
                 prompt_text=prompt_text,

@@ -291,6 +291,7 @@ class OCRService:
                     image_url_or_base64=f"data:image/jpeg;base64,{b64_str}",
                     prompt_text=prompt_text,
                     max_retries=1,
+                    local_only=True,
                 )
                 if detections:
                     card_detections = [

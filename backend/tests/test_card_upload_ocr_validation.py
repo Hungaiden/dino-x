@@ -469,7 +469,7 @@ def test_validate_card_images_crops_detected_card_bbox_using_category_attr(monke
         patch(
             "app.services.ocr_service.dino_client.detect_objects",
             return_value=[DinoDetectionResult("student card", 0.91, [40.0, 40.0, 500.0, 340.0])],
-        ),
+        ) as card_detector,
         patch(
             "app.services.ocr_service.crop_image_bbox",
             wraps=ocr_service_module.crop_image_bbox,
@@ -483,4 +483,5 @@ def test_validate_card_images_crops_detected_card_bbox_using_category_attr(monke
             category=cat,
         )
         assert res is not None and res["is_valid"] is True
+        assert card_detector.call_args.kwargs["local_only"] is True
         spy_crop.assert_called_once()

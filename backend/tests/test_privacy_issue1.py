@@ -489,7 +489,7 @@ def test_detection_pipeline_publishes_normal_private_image_and_redacts_card_even
         patch(
             "app.services.detection_service.dino_client.detect_objects",
             return_value=[DinoDetectionResult("id card", 0.92, [10.0, 10.0, 120.0, 120.0])],
-        ),
+        ) as card_detector,
         patch("app.services.detection_service.detected_object_repo.delete_by_image_id"),
         patch(
             "app.services.detection_service.detected_object_repo.create_detected_object",
@@ -523,6 +523,7 @@ def test_detection_pipeline_publishes_normal_private_image_and_redacts_card_even
         detection_service.process_single_image(mock_db_b, img_card)
 
     mock_redact.assert_called_once()
+    assert card_detector.call_args.kwargs["local_only"] is True
     assert img_card.thumbnail_url is None
     assert img_card.blurred_url is None
 

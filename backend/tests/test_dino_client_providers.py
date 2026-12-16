@@ -5,6 +5,26 @@ import pytest
 from app.ai.detection.dino_client import DinoClient, DinoDetectionResult
 
 
+@pytest.mark.parametrize("provider", ["hybrid", "dinox"])
+@pytest.mark.parametrize("offline", [True, False])
+def test_card_local_only_never_calls_cloud(provider, offline):
+    client = DinoClient(provider=provider, token="test-token")
+    with (
+        patch.object(client, "_detect_via_grounding_dino", return_value=[]) as local,
+        patch.object(client, "_detect_via_dinox", return_value=[]) as cloud,
+    ):
+        if offline:
+            local.side_effect = TimeoutError()
+            with pytest.raises(TimeoutError):
+                client.detect_objects("card", "id card", local_only=True)
+        else:
+            assert client.detect_objects("card", "id card", local_only=True) == []
+        local.assert_called_once()
+        cloud.assert_not_called()
+        client.detect_objects("item", "bag")
+        cloud.assert_called_once()
+
+
 def test_default_provider_is_grounding_dino():
     client = DinoClient()
     assert client.provider == "grounding_dino"

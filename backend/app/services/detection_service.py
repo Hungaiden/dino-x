@@ -83,13 +83,19 @@ class DetectionService:
         if post.category_id:
             category = db.query(Category).filter(Category.id == post.category_id).first()
 
+        is_card_post = is_card_post_context(
+            post.title,
+            post.description,
+            category.name if category else None,
+            category.name_vi if category else None,
+        )
         prompt_text, is_specific_extracted = build_detection_prompt(
             category,
             title=post.title,
             description=post.description,
         )
         logger.info(
-            "Starting DINO-X detection for Image %s (Post: '%s', Category: %s, Prompt: '%s', Specific: %s)",
+            "Starting detection for Image %s (Post: '%s', Category: %s, Prompt: '%s', Specific: %s)",
             image.id,
             post.title,
             category.name if category else "None",
@@ -127,6 +133,7 @@ class DetectionService:
                     image_url_or_base64=image_input,
                     prompt_text=prompt_text,
                     max_retries=2,
+                    local_only=is_card_post,
                 )
             except Exception as detect_err:
                 logger.warning(
@@ -275,12 +282,6 @@ class DetectionService:
             # - Nếu là thẻ/giấy tờ (kể cả khi OCR fail): chạy che/blur lên bucket công khai (`blurred_url`).
             #   Nếu chưa che được thì ảnh `private://...` vẫn giữ kín trong Private Bucket (Bước 2c).
             # - Nếu là đồ vật thường ở Private Bucket: xoay EXIF + xóa GPS/EXIF và xuất bản sang Public Bucket (`thumbnail_url`, Bước 2a).
-            is_card_post = is_card_post_context(
-                post.title,
-                post.description,
-                category.name if category else None,
-                category.name_vi if category else None,
-            )
             has_card_ocr_activity = (
                 ocr_summary.get("processed", 0)
                 + ocr_summary.get("skipped", 0)
